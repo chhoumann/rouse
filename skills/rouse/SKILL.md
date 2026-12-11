@@ -14,7 +14,7 @@ rouse watch pr owner/repo#123 --target <target> --arg <key>=<value> --once-done
 ```
 
 - `--target` names a target from the user's rouse config (`rouse status` lists them). Ask the user if none fits.
-- `--arg` passes what the target needs to reach you, such as `--arg to=bot:<name>` for an Orca target. The watch fails at once if the target needs an arg you left out.
+- `--arg` passes what the target needs to reach you, such as `--arg session=orca_session_id:<uuid>` for an Orca target. The watch fails at once if the target needs an arg you left out.
 - `--once-done` stops the watch after the PR merges or closes. If it already has, you are woken once right away.
 
 The command prints the watch ID and exits:
@@ -35,7 +35,7 @@ rouse watch http https://ci.example.com/api/build/77 --field status=build.status
 
 ## When you are woken
 
-The wake carries a one-line summary, such as `github.pr:owner/repo#123: checks_state pending -> failure`, plus the full state as JSON. Act on it. If you still need to wait for something else, register another watch and stop again.
+The wake carries a one-line summary, such as `github.pr:owner/repo#123: checks_state pending -> failure`, and may carry the full state as JSON. If it does not, `rouse events --subject <subject> --json` shows it. Act on it. If you still need to wait for something else, register another watch and stop again.
 
 ## Housekeeping
 

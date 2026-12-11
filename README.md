@@ -166,7 +166,7 @@ Delivery is at least once. A crash between a target accepting a wake and rouse r
 ## Examples
 
 - [`examples/github-fork-pr.yaml`](examples/github-fork-pr.yaml) watches a fork PR, ignores review-bot acks, and caps comment wakes.
-- [`examples/orca-target.yaml`](examples/orca-target.yaml) wakes an Orca session with `orca orchestration send`.
+- [`examples/orca-target.yaml`](examples/orca-target.yaml) wakes an Orca chat with `orca agent send`, headless or over SSH.
 - [`examples/t3-target.yaml`](examples/t3-target.yaml) wakes a T3 Code thread through a webhook or a script.
 - [`examples/lookout-alerts.yaml`](examples/lookout-alerts.yaml) routes Lookout alerts and stays silent on reminders.
 - [`examples/alertmanager-alerts.yaml`](examples/alertmanager-alerts.yaml) routes Prometheus Alertmanager groups, one subject per alert.

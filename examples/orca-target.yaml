@@ -1,27 +1,40 @@
-# Wake an Orca agent by sending it a message.
+# Wake an Orca chat agent by sending it a message.
 #
-# This assumes the `orca orchestration send` CLI as of December 2026. Its
-# default --type is status, and status never wakes, so the command sends
-# --type handoff. --to takes bot:<name>, run:<id> or dispatch:<id>. The wake
-# envelope (one JSON line) arrives on stdin and becomes the message body.
+# This uses `orca agent send` as of December 2026. It works headless, from
+# systemd or launchd with no Orca terminal around it. `orca orchestration
+# send` does not: it needs a live terminal handle and fails with
+# no_active_sender_terminal. A message to an idle chat starts a turn, and a
+# busy chat queues it. Terminal agents are refused.
 #
-#   rouse watch pr acme/app#7 --target orca --arg to=bot:<name> --once-done
+#   rouse watch pr acme/app#7 --target orca --arg session=orca_session_id:<uuid> --once-done
+#
+# The command takes no `--`, so each value rides in a --flag=value argument
+# and cannot read as a flag. Leave out --retry-request: it only replays a
+# send Orca already acknowledged, and a fresh ID fails.
+#
+# rouse on an always-on Linux server can wake Orca on a Mac over SSH. The
+# envelope goes over stdin, so no value passes through a remote shell:
+#
+#   orca-mac:
+#     type: exec
+#     command: [ssh, -T, orca-mac]
+#
+# On the Mac, pin the key to one command in ~/.ssh/authorized_keys:
+#
+#   restrict,command="/usr/local/bin/rouse-wake" ssh-ed25519 AAAA... rouse@server
+#
+# /usr/local/bin/rouse-wake:
+#
+#   #!/bin/sh
+#   env=$(cat)
+#   exec /Applications/Orca.app/Contents/Resources/bin/orca agent send \
+#     "--id=$(printf '%s' "$env" | jq -r .args.session)" \
+#     "--text=rouse: $(printf '%s' "$env" | jq -r .summary)"
 
 targets:
   orca:
     type: exec
-    command:
-      - orca
-      - orchestration
-      - send
-      - --to
-      - "{{.Args.to}}"
-      - --type
-      - handoff
-      - --subject
-      - "rouse: {{.Summary}}"
-      - --body-file
-      - "-"
+    command: [orca, agent, send, "--id={{.Args.session}}", "--text=rouse: {{.Summary}}"]
     timeout: 30s
     # A session that was offline gets one message with the latest state.
     coalesce: true

@@ -2,6 +2,7 @@
 package redact
 
 import (
+	"html"
 	"net/url"
 	"regexp"
 	"strings"
@@ -22,15 +23,22 @@ func URL(raw string) string {
 }
 
 // URLSecrets are the forms in which a server can quote the credentials of
-// the URL raw it was sent: its query, raw and decoded, and its user info.
+// the URL raw it was sent: its query and each of its parameters, raw,
+// decoded and escaped for HTML, and its user info. A parameter on its own
+// catches a server that quotes the query in an order or form no whole query
+// matches, such as a relative link with "&" written as "&amp;".
 func URLSecrets(raw string) []string {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return []string{raw}
 	}
-	decoded, _ := url.QueryUnescape(u.RawQuery)
+	var secrets []string
+	for _, q := range append([]string{u.RawQuery}, strings.Split(u.RawQuery, "&")...) {
+		decoded, _ := url.QueryUnescape(q)
+		secrets = append(secrets, q, decoded, html.EscapeString(q), html.EscapeString(decoded))
+	}
 	password, _ := u.User.Password()
-	return []string{u.RawQuery, decoded, u.User.String(), password}
+	return append(secrets, u.User.String(), password)
 }
 
 var urlPattern = regexp.MustCompile(`(?i)https?://[^\s"'<>]+`)

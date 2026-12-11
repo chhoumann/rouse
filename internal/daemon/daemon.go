@@ -179,15 +179,37 @@ func lockDB(db string) (*os.File, error) {
 	return f, nil
 }
 
-// realPath resolves the symlinks in path. A database not created yet has
-// only its directory resolved.
+// realPath resolves the symlinks in path, also a last one that points at a
+// database not created yet, so every path to one database names the same
+// file before the database exists.
 func realPath(path string) (string, error) {
-	resolved, err := filepath.EvalSymlinks(path)
-	if !errors.Is(err, fs.ErrNotExist) {
-		return resolved, err
+	seen := map[string]bool{}
+	for {
+		dir, err := filepath.EvalSymlinks(filepath.Dir(path))
+		if err != nil {
+			return "", err
+		}
+		path = filepath.Join(dir, filepath.Base(path))
+		info, err := os.Lstat(path)
+		if errors.Is(err, fs.ErrNotExist) || err == nil && info.Mode()&fs.ModeSymlink == 0 {
+			return path, nil
+		}
+		if err != nil {
+			return "", err
+		}
+		if seen[path] {
+			return "", fmt.Errorf("%s: symlink loop", path)
+		}
+		seen[path] = true
+		link, err := os.Readlink(path)
+		if err != nil {
+			return "", err
+		}
+		if !filepath.IsAbs(link) {
+			link = filepath.Join(dir, link)
+		}
+		path = link
 	}
-	dir, err := filepath.EvalSymlinks(filepath.Dir(path))
-	return filepath.Join(dir, filepath.Base(path)), err
 }
 
 // Close releases the database and its lock. Serve closes on its way out.

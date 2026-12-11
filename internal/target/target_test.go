@@ -202,6 +202,30 @@ func TestValidateArgsFollowsTheTemplatePath(t *testing.T) {
 	}
 }
 
+// An arg read through a with block or a variable bound to .Args is still
+// required, while a lookup in the state stays unchecked until delivery.
+func TestValidateArgsCatchesWithBlockAndAllowsStateLookup(t *testing.T) {
+	for _, arg := range []string{"{{with .Args}}{{.to}}{{end}}", "{{$a := .Args}}{{$a.to}}"} {
+		tg, err := New("t", Config{Type: "exec", Command: []string{"notify", arg}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tg.ValidateArgs(map[string]string{"other": "1"}); err == nil || !strings.Contains(err.Error(), `"to"`) {
+			t.Errorf("%s without to: err = %v", arg, err)
+		}
+		if err := tg.ValidateArgs(map[string]string{"to": "bot:x"}); err != nil {
+			t.Errorf("%s with to: %v", arg, err)
+		}
+	}
+	tg, err := New("t", Config{Type: "exec", Command: []string{"notify", "{{.State.status}}", "{{.Before.status}}"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tg.ValidateArgs(nil); err != nil {
+		t.Errorf("state lookup rejected before delivery: %v", err)
+	}
+}
+
 func TestExecOutputIsBounded(t *testing.T) {
 	const spew = 64 << 20
 	t.Setenv("HELPER_SPEW", strconv.Itoa(spew))

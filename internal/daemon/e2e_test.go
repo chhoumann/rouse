@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"log/slog"
 	"net"
@@ -780,6 +781,46 @@ watches:
 	}
 }
 
+// A database path that is a symlink to a database not created yet locks the
+// same file as the path it points at, so a daemon on either one keeps a
+// second daemon on the other away.
+func TestSecondServeThroughADanglingSymlinkLeavesTheLiveDaemonAlone(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`{"s":1}`)) }))
+	defer srv.Close()
+	cfg := fmt.Sprintf(`
+targets:
+  a: {type: exec, command: ["true"]}
+watches:
+  - {id: keep, kind: http.json, ref: %s, fields: {s: s}, target: a}
+`, srv.URL)
+	for name, link := range map[string]bool{"live daemon on the link": true, "live daemon on the target": false} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			live, other := filepath.Join(dir, "rouse.db"), filepath.Join(dir, "real.db")
+			from, to := live, other
+			if !link {
+				from, to = other, live
+			}
+			if err := os.Symlink(to, from); err != nil {
+				t.Fatal(err)
+			}
+			h := startIn(t, dir, cfg, quiet())
+			second := testConfig(t)
+			second.DB = other
+			d, err := New(second, quiet())
+			if err == nil {
+				d.Close()
+			}
+			if err == nil || !strings.Contains(err.Error(), "another rouse") {
+				t.Errorf("second daemon on %s while one serves %s: err = %v", other, live, err)
+			}
+			if w := h.get("keep"); w.ID != "keep" || w.Status != "active" {
+				t.Fatalf("after a second daemon on %s, the live daemon's config watch is gone: %+v", other, w)
+			}
+		})
+	}
+}
+
 // A config watch retargeted in its URL query alone keeps its redacted
 // subject, but watches something else, so it starts over.
 func TestConfigWatchRetargetedInItsQueryStartsOver(t *testing.T) {
@@ -830,29 +871,41 @@ watches:
 }
 
 // An upstream error that echoes the signed request URL must not put the
-// signature into the stored error or the log.
+// signature into the stored error or the log, whether it quotes the URL
+// whole, its bare query, or a relative link with "&" escaped for HTML.
 func TestPollErrorEchoingTheURLHidesItsQuery(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusForbidden)
-		fmt.Fprintf(w, "forbidden for http://%s%s (query %s)", r.Host, r.URL, r.URL.RawQuery)
-	}))
-	defer srv.Close()
-	var logs syncBuffer
-	opts := quiet()
-	opts.Log = slog.New(slog.NewTextHandler(&logs, nil))
-	h := startIn(t, t.TempDir(), "targets:\n  a: {type: exec, command: [\"true\"]}\n", opts)
-	w := h.watch(api.WatchSpec{Kind: "http.json", Ref: srv.URL + "/status?sig=topsecret", Fields: map[string]string{"s": "s"}, Target: "a", Interval: "20ms"})
-	eventually(t, "a failed poll", func() bool { return h.get(w.ID).LastError != "" })
+	for name, echo := range map[string]func(*http.Request) string{
+		"absolute url and query": func(r *http.Request) string {
+			return fmt.Sprintf("forbidden for http://%s%s (query %s)", r.Host, r.URL, r.URL.RawQuery)
+		},
+		"html relative link": func(r *http.Request) string {
+			return fmt.Sprintf(`<a href="%s">forbidden</a>`, html.EscapeString(r.URL.RequestURI()))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusForbidden)
+				io.WriteString(w, echo(r))
+			}))
+			defer srv.Close()
+			var logs syncBuffer
+			opts := quiet()
+			opts.Log = slog.New(slog.NewTextHandler(&logs, nil))
+			h := startIn(t, t.TempDir(), "targets:\n  a: {type: exec, command: [\"true\"]}\n", opts)
+			w := h.watch(api.WatchSpec{Kind: "http.json", Ref: srv.URL + "/status?id=1&sig=topsecret", Fields: map[string]string{"s": "s"}, Target: "a", Interval: "20ms"})
+			eventually(t, "a failed poll", func() bool { return h.get(w.ID).LastError != "" })
 
-	stored, err := h.d.store.Watch(context.Background(), w.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(stored.LastError, "403 forbidden for") || strings.Contains(stored.LastError, "topsecret") {
-		t.Errorf("last_error in the database: %q", stored.LastError)
-	}
-	if log := logs.String(); !strings.Contains(log, "poll failed") || strings.Contains(log, "topsecret") {
-		t.Errorf("log:\n%s", log)
+			stored, err := h.d.store.Watch(context.Background(), w.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(stored.LastError, "403 ") || !strings.Contains(stored.LastError, "forbidden") || strings.Contains(stored.LastError, "topsecret") {
+				t.Errorf("last_error in the database: %q", stored.LastError)
+			}
+			if log := logs.String(); !strings.Contains(log, "poll failed") || strings.Contains(log, "topsecret") {
+				t.Errorf("log:\n%s", log)
+			}
+		})
 	}
 }
 

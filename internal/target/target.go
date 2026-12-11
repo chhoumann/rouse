@@ -119,11 +119,15 @@ func New(name string, cfg Config) (*Target, error) {
 
 // ValidateArgs runs the command's templates on args the way Deliver does, so
 // a watch or route missing an arg they read fails when it is added, not at
-// delivery. Only an error at an .Args field counts: the rest of the envelope
-// is known only at delivery.
+// delivery. The rest of the envelope is known only at delivery, so its maps
+// are hidden behind nil fields, and a missing map key can only be an arg.
 func (t *Target) ValidateArgs(args map[string]string) error {
+	data := struct {
+		Envelope
+		State, Before any
+	}{Envelope: Envelope{Args: args}}
 	for i, tmpl := range t.argv {
-		if err := tmpl.Execute(io.Discard, Envelope{Args: args}); err != nil && strings.Contains(err.Error(), "at <.Args.") {
+		if err := tmpl.Execute(io.Discard, data); err != nil && strings.Contains(err.Error(), "map has no entry for key") {
 			return fmt.Errorf("target %s: command[%d]: %w", t.Name, i, err)
 		}
 	}

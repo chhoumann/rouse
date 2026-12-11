@@ -7,40 +7,48 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 )
 
-// Check is a check run or workflow run.
+// Check is a check run or a workflow run. A workflow run without a
+// WorkflowID gets one derived from its name.
 type Check struct {
-	Name       string `json:"name"`
-	Status     string `json:"status"`
-	Conclusion string `json:"conclusion,omitempty"`
+	Name       string
+	Status     string
+	Conclusion string
+	WorkflowID int64
+	RunNumber  int64
+	RunAttempt int64
 }
 
-// Comment is an issue comment, review comment, or review.
+type Status struct {
+	Context, State string
+}
+
 type Comment struct {
-	ID    int64  `json:"id"`
-	User  string `json:"-"`
-	Body  string `json:"body"`
-	State string `json:"state,omitempty"`
+	ID    int64
+	User  string
+	Body  string
+	State string
 }
 
-// PR is a pull request and everything rouse reads about it.
 type PR struct {
 	State          string
 	Merged         bool
 	MergeableState string
 	HeadSHA        string
 	CheckRuns      []Check
+	Statuses       []Status
 	WorkflowRuns   []Check
 	Comments       []Comment
 	Reviews        []Comment
 }
 
-// Issue is an issue.
 type Issue struct {
 	State     string
 	Labels    []string
@@ -48,7 +56,6 @@ type Issue struct {
 	Comments  []Comment
 }
 
-// Run is a workflow run.
 type Run struct {
 	Status, Conclusion, HeadSHA string
 }
@@ -57,42 +64,55 @@ type Run struct {
 // commit, so a poll that read the old head still finds its checks after a push.
 type commit struct {
 	checkRuns, workflowRuns []Check
+	statuses                []Status
 }
 
-// Server is a fake GitHub API.
 type Server struct {
 	*httptest.Server
 	mu          sync.Mutex
-	prs         map[string]*PR // "owner/repo#n"
+	prs         map[string]*PR
 	issues      map[string]*Issue
 	runs        map[string]*Run
-	commits     map[string]commit // sha -> checks, kept after the head moves on
+	commits     map[string]commit
+	fail        string
 	pullFetches int
+	pull304s    int
 	notModified int
 }
 
-// New starts a fake GitHub API. Close it when done.
 func New() *Server {
 	s := &Server{prs: map[string]*PR{}, issues: map[string]*Issue{}, runs: map[string]*Run{}, commits: map[string]commit{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /repos/{o}/{r}/pulls/{n}", s.pull)
-	mux.HandleFunc("GET /repos/{o}/{r}/pulls/{n}/reviews", s.prList(func(p *PR) any { return comments(p.Reviews) }))
-	mux.HandleFunc("GET /repos/{o}/{r}/pulls/{n}/comments", s.prList(func(*PR) any { return []any{} }))
+	mux.HandleFunc("GET /repos/{o}/{r}/pulls/{n}/reviews", s.prList(func(p *PR) []any { return comments(p.Reviews) }))
+	mux.HandleFunc("GET /repos/{o}/{r}/pulls/{n}/comments", s.prList(func(*PR) []any { return []any{} }))
 	mux.HandleFunc("GET /repos/{o}/{r}/issues/{n}/comments", s.issueComments)
 	mux.HandleFunc("GET /repos/{o}/{r}/issues/{n}", s.issue)
-	mux.HandleFunc("GET /repos/{o}/{r}/commits/{sha}/check-runs", s.checkRuns)
-	mux.HandleFunc("GET /repos/{o}/{r}/commits/{sha}/status", func(w http.ResponseWriter, r *http.Request) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		s.write(w, r, map[string]any{"statuses": []any{}})
-	})
-	mux.HandleFunc("GET /repos/{o}/{r}/actions/runs", s.workflowRuns)
+	mux.HandleFunc("GET /repos/{o}/{r}/commits/{sha}/check-runs", s.commitList("check_runs", func(c commit) []any { return checkRuns(c.checkRuns) }))
+	mux.HandleFunc("GET /repos/{o}/{r}/commits/{sha}/status", s.commitList("statuses", func(c commit) []any { return statuses(c.statuses) }))
+	mux.HandleFunc("GET /repos/{o}/{r}/actions/runs", s.commitList("workflow_runs", func(c commit) []any { return workflowRuns(c.workflowRuns) }))
 	mux.HandleFunc("GET /repos/{o}/{r}/actions/runs/{n}", s.run)
-	s.Server = httptest.NewServer(mux)
+	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		fail := s.fail != "" && strings.Contains(r.URL.Path, s.fail)
+		s.mu.Unlock()
+		if fail {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	}))
 	return s
 }
 
-// SetPR creates or edits a pull request under the lock.
+// Fail answers 502 to every request whose path contains substr, until
+// Fail("").
+func (s *Server) Fail(substr string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.fail = substr
+}
+
 func (s *Server) SetPR(ref string, edit func(*PR)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -101,10 +121,9 @@ func (s *Server) SetPR(ref string, edit func(*PR)) {
 	}
 	p := s.prs[ref]
 	edit(p)
-	s.commits[p.HeadSHA] = commit{checkRuns: p.CheckRuns, workflowRuns: p.WorkflowRuns}
+	s.commits[p.HeadSHA] = commit{checkRuns: p.CheckRuns, workflowRuns: p.WorkflowRuns, statuses: p.Statuses}
 }
 
-// SetIssue creates or edits an issue under the lock.
 func (s *Server) SetIssue(ref string, edit func(*Issue)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -114,7 +133,6 @@ func (s *Server) SetIssue(ref string, edit func(*Issue)) {
 	edit(s.issues[ref])
 }
 
-// SetRun creates or edits a workflow run under the lock.
 func (s *Server) SetRun(ref string, edit func(*Run)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -124,18 +142,23 @@ func (s *Server) SetRun(ref string, edit func(*Run)) {
 	edit(s.runs[ref])
 }
 
-// PullFetches counts requests for pull request objects, one per PR poll.
 func (s *Server) PullFetches() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.pullFetches
 }
 
-// NotModified counts 304 responses.
 func (s *Server) NotModified() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.notModified
+}
+
+// PullNotModified counts 304 responses for pull request objects.
+func (s *Server) PullNotModified() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pull304s
 }
 
 func ref(r *http.Request) string {
@@ -151,13 +174,15 @@ func (s *Server) pull(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	s.write(w, r, map[string]any{
+	if !s.write(w, r, map[string]any{
 		"state": p.State, "merged": p.Merged, "mergeable_state": p.MergeableState,
 		"head": map[string]any{"sha": p.HeadSHA},
-	})
+	}) {
+		s.pull304s++
+	}
 }
 
-func (s *Server) prList(list func(*PR) any) http.HandlerFunc {
+func (s *Server) prList(list func(*PR) []any) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -166,7 +191,21 @@ func (s *Server) prList(list func(*PR) any) http.HandlerFunc {
 			http.NotFound(w, r)
 			return
 		}
-		s.writePage(w, r, list(p))
+		s.writePage(w, r, list(p), "")
+	}
+}
+
+// commitList serves one commit's list, keyed by the path's sha or the
+// head_sha query parameter, as pages of an object holding the list at key.
+func (s *Server) commitList(key string, list func(commit) []any) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		sha := r.PathValue("sha")
+		if sha == "" {
+			sha = r.URL.Query().Get("head_sha")
+		}
+		s.writePage(w, r, list(s.commits[sha]), key)
 	}
 }
 
@@ -174,11 +213,11 @@ func (s *Server) issueComments(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if p := s.prs[ref(r)]; p != nil {
-		s.writePage(w, r, comments(p.Comments))
+		s.writePage(w, r, comments(p.Comments), "")
 		return
 	}
 	if i := s.issues[ref(r)]; i != nil {
-		s.writePage(w, r, comments(i.Comments))
+		s.writePage(w, r, comments(i.Comments), "")
 		return
 	}
 	http.NotFound(w, r)
@@ -202,26 +241,6 @@ func (s *Server) issue(w http.ResponseWriter, r *http.Request) {
 	s.write(w, r, map[string]any{"state": i.State, "labels": labels, "assignees": assignees})
 }
 
-func (s *Server) checkRuns(w http.ResponseWriter, r *http.Request) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	runs := s.commits[r.PathValue("sha")].checkRuns
-	if runs == nil {
-		runs = []Check{}
-	}
-	s.write(w, r, map[string]any{"check_runs": runs})
-}
-
-func (s *Server) workflowRuns(w http.ResponseWriter, r *http.Request) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	runs := s.commits[r.URL.Query().Get("head_sha")].workflowRuns
-	if runs == nil {
-		runs = []Check{}
-	}
-	s.write(w, r, map[string]any{"workflow_runs": runs})
-}
-
 func (s *Server) run(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -231,6 +250,37 @@ func (s *Server) run(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.write(w, r, map[string]any{"status": run.Status, "conclusion": run.Conclusion, "head_sha": run.HeadSHA})
+}
+
+func checkRuns(list []Check) []any {
+	out := []any{}
+	for _, c := range list {
+		out = append(out, map[string]any{"name": c.Name, "status": c.Status, "conclusion": c.Conclusion})
+	}
+	return out
+}
+
+func workflowRuns(list []Check) []any {
+	out := []any{}
+	for _, c := range list {
+		id := c.WorkflowID
+		if id == 0 {
+			h := fnv.New32a()
+			h.Write([]byte(c.Name))
+			id = int64(h.Sum32())
+		}
+		out = append(out, map[string]any{"name": c.Name, "status": c.Status, "conclusion": c.Conclusion,
+			"workflow_id": id, "run_number": c.RunNumber, "run_attempt": max(c.RunAttempt, 1)})
+	}
+	return out
+}
+
+func statuses(list []Status) []any {
+	out := []any{}
+	for _, st := range list {
+		out = append(out, map[string]any{"context": st.Context, "state": st.State})
+	}
+	return out
 }
 
 func comments(list []Comment) []any {
@@ -245,9 +295,9 @@ func comments(list []Comment) []any {
 	return out
 }
 
-// writePage serves one page of a list per the per_page and page parameters.
-func (s *Server) writePage(w http.ResponseWriter, r *http.Request, list any) {
-	items := list.([]any)
+// writePage serves one page of items per the per_page and page parameters,
+// as the array itself or, with a key, inside an object.
+func (s *Server) writePage(w http.ResponseWriter, r *http.Request, items []any, key string) {
 	per, _ := strconv.Atoi(r.URL.Query().Get("per_page"))
 	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
 	if per <= 0 {
@@ -257,20 +307,26 @@ func (s *Server) writePage(w http.ResponseWriter, r *http.Request, list any) {
 		page = 1
 	}
 	lo, hi := min((page-1)*per, len(items)), min(page*per, len(items))
-	s.write(w, r, items[lo:hi])
+	if key == "" {
+		s.write(w, r, items[lo:hi])
+		return
+	}
+	s.write(w, r, map[string]any{"total_count": len(items), key: items[lo:hi]})
 }
 
-// write serves v as JSON with an ETag, answering 304 when it matches.
-func (s *Server) write(w http.ResponseWriter, r *http.Request, v any) {
+// write serves v as JSON with an ETag. It answers 304, and reports false,
+// when the ETag matches.
+func (s *Server) write(w http.ResponseWriter, r *http.Request, v any) bool {
 	body, _ := json.Marshal(v)
 	sum := sha256.Sum256(body)
 	etag := `"` + hex.EncodeToString(sum[:8]) + `"`
 	if r.Header.Get("If-None-Match") == etag {
 		s.notModified++
 		w.WriteHeader(http.StatusNotModified)
-		return
+		return false
 	}
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Content-Type", "application/json")
 	w.Write(body)
+	return true
 }

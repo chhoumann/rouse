@@ -15,7 +15,6 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// ErrNotFound reports a missing watch or outbox row.
 var ErrNotFound = errors.New("not found")
 
 // Store is a handle on the rouse database. It is safe for concurrent use.
@@ -25,10 +24,9 @@ type Store struct {
 
 // Open opens or creates the database at path and migrates it.
 //
-// busy_timeout bounds how long a writer waits for the lock. Every write
-// transaction here is a handful of row updates, so 5s only matters under
-// pathological disk stalls. _txlock=immediate takes the write lock at BEGIN,
-// so concurrent writers queue on busy_timeout instead of failing to upgrade.
+// busy_timeout bounds how long a writer waits for the lock. _txlock=immediate
+// takes the write lock at BEGIN, so concurrent writers queue on busy_timeout
+// instead of failing to upgrade.
 func Open(path string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
@@ -46,10 +44,8 @@ func Open(path string) (*Store, error) {
 	return s, nil
 }
 
-// Close closes the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-// migrations run in order; PRAGMA user_version records how many have run.
 var migrations = []string{`
 CREATE TABLE watches (
 	id           TEXT PRIMARY KEY,
@@ -118,6 +114,7 @@ CREATE TABLE outbox (
 );
 CREATE INDEX outbox_due ON outbox(status, next_attempt_at);
 CREATE INDEX outbox_group ON outbox(stream, target, id);
+CREATE INDEX outbox_lease ON outbox(lease_token) WHERE lease_token != '';
 `}
 
 func (s *Store) migrate(ctx context.Context) error {

@@ -1,6 +1,7 @@
 package target
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -11,7 +12,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,9 +28,15 @@ var env = Envelope{
 	Transition: transition.Transition{Kind: transition.Substantive, State: map[string]any{"state": "merged"}},
 }
 
-// TestMain lets the test binary act as the exec target's command: it records
-// argv, stdin and ROUSE_* env to $HELPER_OUT.
 func TestMain(m *testing.M) {
+	if n, _ := strconv.Atoi(os.Getenv("HELPER_SPEW")); n > 0 {
+		chunk := bytes.Repeat([]byte("x"), 1<<16)
+		for ; n > 0; n -= len(chunk) {
+			os.Stdout.Write(chunk[:min(n, len(chunk))])
+		}
+		os.Stderr.WriteString("target exploded")
+		os.Exit(3)
+	}
 	if out := os.Getenv("HELPER_OUT"); out != "" {
 		stdin, _ := io.ReadAll(os.Stdin)
 		var vars []string
@@ -68,7 +78,6 @@ func TestExecPassesTemplatedArgvStdinAndEnv(t *testing.T) {
 	if err := json.Unmarshal(data, &rec); err != nil {
 		t.Fatal(err)
 	}
-	// The shell metacharacters arrive as one literal argument: no shell ran.
 	want := []string{"--to", "s-1; rm -rf /", "acme/app#7: state open -> merged"}
 	if strings.Join(rec.Argv, "|") != strings.Join(want, "|") {
 		t.Fatalf("argv = %q, want %q", rec.Argv, want)
@@ -76,6 +85,9 @@ func TestExecPassesTemplatedArgvStdinAndEnv(t *testing.T) {
 	var got Envelope
 	if err := json.Unmarshal([]byte(rec.Stdin), &got); err != nil || got.EventID != 42 || got.State["state"] != "merged" {
 		t.Fatalf("stdin = %s", rec.Stdin)
+	}
+	if strings.Count(rec.Stdin, "\n") != 1 || !strings.HasSuffix(rec.Stdin, "}\n") {
+		t.Fatalf("stdin is not one JSON line: %q", rec.Stdin)
 	}
 	for _, kv := range []string{"ROUSE_EVENT_ID=42", "ROUSE_SUBJECT=acme/app#7", "ROUSE_KIND=substantive", "ROUSE_ARG_PANE_ID=p2"} {
 		if !strings.Contains(strings.Join(rec.Env, "\n"), kv) {
@@ -144,9 +156,82 @@ func TestNewRejectsBadConfig(t *testing.T) {
 		"bad url":        {Type: "webhook", URL: "ftp://x"},
 		"bad timeout":    {Type: "exec", Command: []string{"true"}, Timeout: "soon"},
 		"missing secret": {Type: "webhook", URL: "http://x", SecretEnv: "UNSET_SECRET_ENV"},
+		"templated exe":  {Type: "exec", Command: []string{"{{.Args.bin}}", "x"}},
 	} {
 		if _, err := New("x", cfg); err == nil {
 			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestValidateArgsNamesMissingArgs(t *testing.T) {
+	tg, err := New("orca", Config{Type: "exec", Command: []string{"notify", "--to", "{{.Args.to}}", "{{if .Args.quiet}}-q{{end}}", "{{.Summary}}"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tg.ValidateArgs(map[string]string{"to": "bot:x"}); err == nil || !strings.Contains(err.Error(), `"quiet"`) {
+		t.Fatalf("missing quiet: err = %v", err)
+	}
+	if err := tg.ValidateArgs(map[string]string{"to": "bot:x", "quiet": ""}); err != nil {
+		t.Fatalf("complete args rejected: %v", err)
+	}
+	hook, _ := New("bot", Config{Type: "webhook", URL: "http://x"})
+	if err := hook.ValidateArgs(nil); err != nil {
+		t.Fatalf("webhook needs no args: %v", err)
+	}
+}
+
+func TestExecOutputIsBounded(t *testing.T) {
+	const spew = 64 << 20
+	t.Setenv("HELPER_SPEW", strconv.Itoa(spew))
+	tg, _ := New("agent", Config{Type: "exec", Command: []string{os.Args[0]}, Timeout: "1m"})
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	err := tg.Deliver(context.Background(), env)
+	runtime.ReadMemStats(&after)
+	if err == nil || !strings.HasSuffix(err.Error(), "target exploded") || len(err.Error()) > 2*tailMax {
+		t.Fatalf("err = %.200q", err)
+	}
+	if grew := after.TotalAlloc - before.TotalAlloc; grew > spew/4 {
+		t.Fatalf("delivering a command with %d MiB of output allocated %d MiB: output is not bounded", spew>>20, grew>>20)
+	}
+}
+
+func TestWebhookRefusesRedirects(t *testing.T) {
+	var reached atomic.Int32
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { reached.Add(1) }))
+	defer other.Close()
+	for _, code := range []int{http.StatusFound, http.StatusTemporaryRedirect} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, other.URL, code)
+		}))
+		tg, _ := New("bot", Config{Type: "webhook", URL: srv.URL})
+		if err := tg.Deliver(context.Background(), env); err == nil {
+			t.Errorf("a %d redirect counted as delivered", code)
+		}
+		srv.Close()
+	}
+	if reached.Load() != 0 {
+		t.Fatalf("a redirect carried the wake to another origin %d times", reached.Load())
+	}
+}
+
+func TestWebhookErrorsHideSecrets(t *testing.T) {
+	t.Setenv("WAKE_TOKEN", "t0ken-abc")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		w.Write([]byte("rejected " + r.Header.Get("Authorization") + " at " + r.URL.String()))
+	}))
+	defer srv.Close()
+	tg, _ := New("bot", Config{Type: "webhook", URL: srv.URL + "/hook?key=s1gned", Headers: map[string]string{"Authorization": "Bearer ${WAKE_TOKEN}"}})
+	err := tg.Deliver(context.Background(), env)
+	if err == nil {
+		t.Fatal("401 counted as delivered")
+	}
+	for _, secret := range []string{"t0ken-abc", "s1gned"} {
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("error %q quotes %q", err, secret)
 		}
 	}
 }

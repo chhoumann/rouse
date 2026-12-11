@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -22,9 +21,6 @@ import (
 	"github.com/chhoumann/rouse/internal/fakegithub"
 )
 
-// TestBinarySmoke builds the real rouse binary, runs `rouse serve` on a temp
-// database and Unix socket, and drives it with the CLI the way an agent
-// would, checking output and exit codes.
 func TestBinarySmoke(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds and runs the binary")
@@ -93,6 +89,20 @@ targets:
 		}
 		return string(out), 0
 	}
+	stdout := func(args ...string) (string, int) {
+		t.Helper()
+		cmd := exec.Command(bin, args...)
+		cmd.Env = env
+		out, err := cmd.Output()
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			return string(out), exit.ExitCode()
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(out), 0
+	}
 	must := func(args ...string) string {
 		t.Helper()
 		out, code := rouse(args...)
@@ -115,7 +125,7 @@ targets:
 	waitFor("the daemon to answer", func() bool { _, code := rouse("status"); return code == 0 })
 
 	out := must("watch", "http", ci.URL, "--field", "status=build.status", "--target", "wake", "--interval", "50ms")
-	idPattern := regexp.MustCompile(`^(w_[0-9a-f]{8}) watching http\.json:` + regexp.QuoteMeta(ci.URL) + ` -> wake every 50ms\n$`)
+	idPattern := regexp.MustCompile(`^(w_[0-9a-f]{32}) watching http\.json:` + regexp.QuoteMeta(ci.URL) + ` -> wake every 50ms\n$`)
 	m := idPattern.FindStringSubmatch(out)
 	if m == nil {
 		t.Fatalf("watch output = %q", out)
@@ -152,17 +162,14 @@ targets:
 		return bytes.Count(data, []byte(`"event_id"`)) == 2
 	})
 	data, _ := os.ReadFile(wakes)
-	dec := json.NewDecoder(bytes.NewReader(data))
 	var summaries []string
-	for {
-		var env struct {
-			Summary string
-			Args    map[string]string
+	for _, line := range strings.SplitAfter(string(data), "\n") {
+		if line == "" {
+			continue
 		}
-		if err := dec.Decode(&env); errors.Is(err, io.EOF) {
-			break
-		} else if err != nil {
-			t.Fatalf("wake file: %v\n%s", err, data)
+		var env struct{ Summary string }
+		if err := json.Unmarshal([]byte(line), &env); err != nil || !strings.HasSuffix(line, "\n") {
+			t.Fatalf("the tee'd wake file is not JSONL: line %q: %v", line, err)
 		}
 		summaries = append(summaries, env.Summary)
 	}
@@ -188,6 +195,29 @@ targets:
 	}
 	if _, code := rouse("frobnicate"); code != 2 {
 		t.Fatalf("unknown command: exit %d, want 2", code)
+	}
+	for _, args := range [][]string{{"--help"}, {"serve", "--help"}, {"watch", "--help"}, {"watch", "pr", "-h"}, {"list", "--help"}, {"outbox", "retry", "-h"}} {
+		if out, code := stdout(args...); code != 0 || !strings.Contains(out, "Usage:") {
+			t.Errorf("rouse %s: exit %d, stdout %.60q", strings.Join(args, " "), code, out)
+		}
+	}
+	for _, args := range [][]string{
+		{"watch", "pr", "acme/app#7", "--target", "wake", "--field", "a=b"},
+		{"watch", "pr", "acme/app#7", "--target", "wake", "--ignore", ".body~x"},
+		{"watch", "pr", "acme/app#7", "--target", "wake", "--complete-when", "state="},
+		{"watch", "http", ci.URL, "--target", "wake", "--field", "=build.status"},
+	} {
+		if out, code := rouse(args...); code != 2 {
+			t.Errorf("rouse %s: exit %d, want 2\n%s", strings.Join(args, " "), code, out)
+		}
+	}
+	var cleared api.Watch
+	json.Unmarshal([]byte(must("watch", "pr", "acme/app#8", "--target", "wake", "--noisy", "", "--complete-when", " state = merged , closed ", "--json")), &cleared)
+	if cleared.Spec.Policy.Noisy == nil || len(cleared.Spec.Policy.Noisy) != 0 || strings.Join(cleared.Spec.Policy.AutoComplete["state"].In, "|") != "merged|closed" {
+		t.Fatalf("--noisy \"\" and a spaced --complete-when gave policy %+v", cleared.Spec.Policy)
+	}
+	if out := must("unwatch", cleared.ID, "--json"); !strings.Contains(out, `"removed": true`) {
+		t.Fatalf("unwatch --json = %q", out)
 	}
 	if out := must("version"); !strings.HasPrefix(out, "rouse ") {
 		t.Fatalf("version output = %q", out)

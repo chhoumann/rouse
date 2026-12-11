@@ -34,18 +34,34 @@ func newClient() *api.Client {
 	return api.NewClient(os.Getenv("ROUSE_URL"), os.Getenv("ROUSE_TOKEN"), daemon.DefaultSocket())
 }
 
-// kindAliases maps `rouse watch <alias>` to source kinds.
 var kindAliases = map[string]string{"pr": "github.pr", "issue": "github.issue", "run": "github.run", "http": "http.json"}
 
-// multi is a repeatable string flag.
-type multi []string
+type stringSliceFlag []string
 
-func (m *multi) String() string     { return strings.Join(*m, ",") }
-func (m *multi) Set(v string) error { *m = append(*m, v); return nil }
+func (m *stringSliceFlag) String() string     { return strings.Join(*m, ",") }
+func (m *stringSliceFlag) Set(v string) error { *m = append(*m, v); return nil }
+
+// commaList splits comma-separated flag values, trimming spaces and dropping
+// empty items. It never returns nil, so a given "" means "none".
+func commaList(values []string) []string {
+	out := []string{}
+	for _, v := range values {
+		for item := range strings.SplitSeq(v, ",") {
+			if item = strings.TrimSpace(item); item != "" {
+				out = append(out, item)
+			}
+		}
+	}
+	return out
+}
 
 func watch(ctx context.Context, c *api.Client, args []string, out io.Writer) error {
 	if len(args) == 0 {
 		return usagef("watch: want a kind: pr, issue, run or http")
+	}
+	switch args[0] {
+	case "-h", "-help", "--help":
+		return errHelp
 	}
 	kind, ok := kindAliases[args[0]]
 	if !ok {
@@ -53,7 +69,7 @@ func watch(ctx context.Context, c *api.Client, args []string, out io.Writer) err
 	}
 	fs := flag.NewFlagSet("watch "+args[0], flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	var argFlags, noisy, ignore, completeWhen, fields, headers multi
+	var argFlags, noisy, ignore, completeWhen, fields, headers stringSliceFlag
 	targetName := fs.String("target", "", "")
 	interval := fs.String("interval", "", "")
 	maxNoisy := fs.Int("max-noisy-wakes", -1, "")
@@ -74,6 +90,9 @@ func watch(ctx context.Context, c *api.Client, args []string, out io.Writer) err
 	if *targetName == "" {
 		return usagef("watch: --target is required")
 	}
+	if kind != "http.json" && (len(fields) > 0 || len(headers) > 0) {
+		return usagef("watch %s: --field and --header apply only to watch http", args[0])
+	}
 
 	spec := api.WatchSpec{Kind: kind, Ref: pos[0], Target: *targetName, Interval: *interval, OnceDone: *onceDone}
 	if spec.Args, err = pairs(argFlags, "="); err != nil {
@@ -87,34 +106,37 @@ func watch(ctx context.Context, c *api.Client, args []string, out io.Writer) err
 		if !found {
 			path = name
 		}
+		name, path = strings.TrimSpace(name), strings.TrimSpace(path)
+		if name == "" || path == "" {
+			return usagef("--field: want name=path, got %q", f)
+		}
 		if spec.Fields == nil {
 			spec.Fields = map[string]string{}
 		}
 		spec.Fields[name] = path
 	}
 	if len(noisy) > 0 {
-		spec.Policy.Noisy = []string{}
-		for _, n := range noisy {
-			spec.Policy.Noisy = append(spec.Policy.Noisy, strings.Split(n, ",")...)
-		}
+		spec.Policy.Noisy = commaList(noisy)
 	}
 	for _, ig := range ignore {
 		lhs, re, found := strings.Cut(ig, "~")
-		if !found {
+		field, path, _ := strings.Cut(lhs, ".")
+		field, path = strings.TrimSpace(field), strings.TrimSpace(path)
+		if !found || field == "" || path == "" || re == "" {
 			return usagef("--ignore: want field.path~regex, got %q", ig)
 		}
-		field, path, _ := strings.Cut(lhs, ".")
 		spec.Policy.Ignore = append(spec.Policy.Ignore, transition.Filter{Field: field, Match: transition.Match{path: {Regex: re}}})
 	}
 	for _, cw := range completeWhen {
 		field, values, found := strings.Cut(cw, "=")
-		if !found {
+		field, in := strings.TrimSpace(field), commaList([]string{values})
+		if !found || field == "" || len(in) == 0 {
 			return usagef("--complete-when: want field=a,b, got %q", cw)
 		}
 		if spec.Policy.AutoComplete == nil {
 			spec.Policy.AutoComplete = transition.Match{}
 		}
-		spec.Policy.AutoComplete[field] = transition.Cond{In: strings.Split(values, ",")}
+		spec.Policy.AutoComplete[field] = transition.Cond{In: in}
 	}
 	if *maxNoisy >= 0 {
 		spec.Policy.MaxNoisyWakes = maxNoisy
@@ -139,7 +161,6 @@ func watch(ctx context.Context, c *api.Client, args []string, out io.Writer) err
 	return nil
 }
 
-// pairs parses "k=v" style flags into a map.
 func pairs(list []string, sep string) (map[string]string, error) {
 	if len(list) == 0 {
 		return nil, nil
@@ -185,8 +206,7 @@ func list(ctx context.Context, c *api.Client, args []string, out io.Writer) erro
 }
 
 func unwatch(ctx context.Context, c *api.Client, args []string, out io.Writer) error {
-	fs := flag.NewFlagSet("unwatch", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs, asJSON := jsonFlag("unwatch")
 	pos, err := parseFlags(fs, args, 1)
 	if err != nil {
 		return err
@@ -196,6 +216,9 @@ func unwatch(ctx context.Context, c *api.Client, args []string, out io.Writer) e
 			return fmt.Errorf("no watch %s", pos[0])
 		}
 		return err
+	}
+	if *asJSON {
+		return printJSON(out, map[string]any{"id": pos[0], "removed": true})
 	}
 	fmt.Fprintf(out, "removed %s\n", pos[0])
 	return nil
@@ -284,8 +307,7 @@ func routes(ctx context.Context, c *api.Client, args []string, out io.Writer) er
 
 func outbox(ctx context.Context, c *api.Client, args []string, out io.Writer) error {
 	if len(args) > 0 && args[0] == "retry" {
-		fs := flag.NewFlagSet("outbox retry", flag.ContinueOnError)
-		fs.SetOutput(io.Discard)
+		fs, asJSON := jsonFlag("outbox retry")
 		pos, err := parseFlags(fs, args[1:], 1)
 		if err != nil {
 			return err
@@ -295,6 +317,9 @@ func outbox(ctx context.Context, c *api.Client, args []string, out io.Writer) er
 				return fmt.Errorf("no dead or pending outbox row %s", pos[0])
 			}
 			return err
+		}
+		if *asJSON {
+			return printJSON(out, map[string]any{"id": pos[0], "retrying": true})
 		}
 		fmt.Fprintf(out, "retrying %s\n", pos[0])
 		return nil

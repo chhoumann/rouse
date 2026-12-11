@@ -22,19 +22,15 @@ type Worker struct {
 	// Backoff after the nth failure is BackoffBase * 2^(n-1), capped at
 	// BackoffMax, with jitter down to half.
 	BackoffBase, BackoffMax time.Duration
-	// Wake is signalled when new rows are queued.
-	Wake <-chan struct{}
-	Log  *slog.Logger
+	Wake                    <-chan struct{}
+	Log                     *slog.Logger
 }
 
-// Default backoff: retry quickly at first, then every 5 minutes at most, so a
-// target that comes back is woken within 5 minutes.
 const (
 	DefaultBackoffBase = time.Second
 	DefaultBackoffMax  = 5 * time.Minute
 )
 
-// Run delivers until ctx is done.
 func (w *Worker) Run(ctx context.Context) {
 	for {
 		for {
@@ -72,23 +68,27 @@ func (w *Worker) DeliverOne(ctx context.Context) (bool, error) {
 	if err != nil || claim == nil {
 		return false, err
 	}
-	// Record the outcome even if ctx is cancelled mid-delivery.
-	rctx := context.WithoutCancel(ctx)
+	recordCtx := context.WithoutCancel(ctx)
 	last := claim.Rows[len(claim.Rows)-1]
 	t := w.Targets[last.Target]
 	if t == nil {
-		return true, w.Store.Failed(rctx, claim, w.Now(), 0, fmt.Sprintf("no target named %q in config", last.Target))
+		return true, w.Store.Failed(recordCtx, claim, w.Now(), 0, fmt.Sprintf("no target named %q in config", last.Target))
 	}
 	env, err := envelope(claim.Rows)
 	if err == nil {
 		err = t.Deliver(ctx, env)
 	}
 	if err != nil {
-		w.Log.Warn("delivery failed", "target", t.Name, "subject", last.Subject, "event", last.EventID, "attempt", last.Attempts, "err", err)
-		return true, w.Store.Failed(rctx, claim, w.Now().Add(w.backoff(last.Attempts)), t.MaxAttempts, err.Error())
+		// A row coalesced into a retrying backlog must not reset its backoff.
+		attempts := 0
+		for _, r := range claim.Rows {
+			attempts = max(attempts, r.Attempts)
+		}
+		w.Log.Warn("delivery failed", "target", t.Name, "subject", last.Subject, "event", last.EventID, "attempt", attempts, "err", err)
+		return true, w.Store.Failed(recordCtx, claim, w.Now().Add(w.backoff(attempts)), t.MaxAttempts, err.Error())
 	}
 	w.Log.Info("delivered", "target", t.Name, "subject", last.Subject, "event", last.EventID, "count", len(claim.Rows))
-	return true, w.Store.Delivered(rctx, claim, w.Now())
+	return true, w.Store.Delivered(recordCtx, claim, w.Now())
 }
 
 // lease outlasts the slowest target's timeout, so a live delivery always
@@ -111,8 +111,6 @@ func (w *Worker) backoff(attempt int) time.Duration {
 	return d/2 + rand.N(d/2+1)
 }
 
-// envelope builds one delivery from a claimed group: the newest row's
-// transition, with the older ones listed as coalesced.
 func envelope(rows []store.OutboxRow) (target.Envelope, error) {
 	last := rows[len(rows)-1]
 	env := target.Envelope{

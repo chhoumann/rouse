@@ -1,21 +1,26 @@
 package daemon
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,7 +29,6 @@ import (
 	"github.com/chhoumann/rouse/internal/target"
 )
 
-// wakeRecorder is a webhook target that can be taken down and brought back.
 type wakeRecorder struct {
 	mu    sync.Mutex
 	down  bool
@@ -82,18 +86,25 @@ type harness struct {
 	base   string
 }
 
-// start writes cfgYAML to a temp rouse.yaml, loads it the way `rouse serve`
-// does, and serves on a loopback port and a Unix socket.
-func start(t *testing.T, cfgYAML string) *harness {
-	t.Helper()
-	dir := t.TempDir()
-	// macOS caps Unix socket paths at 104 bytes; t.TempDir paths run longer.
-	sockDir, err := os.MkdirTemp("", "rouse")
+// shortSocketDir works around macOS's 104-byte cap on Unix socket paths;
+// t.TempDir paths run longer.
+func shortSocketDir(t *testing.T) string {
+	dir, err := os.MkdirTemp("", "rouse")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { os.RemoveAll(sockDir) })
-	cfgYAML += fmt.Sprintf("\ndb: %s\nunix_socket: %s\nlisten: 127.0.0.1:0\n", filepath.Join(dir, "rouse.db"), filepath.Join(sockDir, "s"))
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	return dir
+}
+
+func quiet() Options {
+	return Options{Version: "test", Log: slog.New(slog.DiscardHandler), BackoffBase: 50 * time.Millisecond, BackoffMax: 200 * time.Millisecond}
+}
+
+func start(t *testing.T, cfgYAML string) *harness {
+	t.Helper()
+	dir := t.TempDir()
+	cfgYAML += fmt.Sprintf("\ndb: %s\nunix_socket: %s\nlisten: 127.0.0.1:0\n", filepath.Join(dir, "rouse.db"), filepath.Join(shortSocketDir(t), "s"))
 	path := filepath.Join(dir, "rouse.yaml")
 	if err := os.WriteFile(path, []byte(cfgYAML), 0o600); err != nil {
 		t.Fatal(err)
@@ -102,7 +113,7 @@ func start(t *testing.T, cfgYAML string) *harness {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d, err := New(cfg, Options{Version: "test", Log: slog.New(slog.DiscardHandler), BackoffBase: 50 * time.Millisecond, BackoffMax: 200 * time.Millisecond})
+	d, err := New(cfg, quiet())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,17 +132,41 @@ func start(t *testing.T, cfgYAML string) *harness {
 	return &harness{t: t, d: d, client: api.NewClient("", "", cfg.UnixSocket), base: "http://" + d.HTTPAddr()}
 }
 
+// events lists a subject's events oldest first.
 func (h *harness) events(subject string) []api.Event {
 	h.t.Helper()
 	var out []api.Event
 	if err := h.client.Do(context.Background(), "GET", "/api/v1/events", map[string][]string{"subject": {subject}, "limit": {"1000"}}, nil, &out); err != nil {
 		h.t.Fatal(err)
 	}
-	// newest first from the API; oldest first is easier to assert on.
-	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
-		out[i], out[j] = out[j], out[i]
-	}
+	slices.Reverse(out)
 	return out
+}
+
+func (h *harness) watch(spec api.WatchSpec) api.Watch {
+	h.t.Helper()
+	var w api.Watch
+	if err := h.client.Do(context.Background(), "POST", "/api/v1/watches", nil, spec, &w); err != nil {
+		h.t.Fatal(err)
+	}
+	return w
+}
+
+func (h *harness) get(id string) api.Watch {
+	h.t.Helper()
+	var w api.Watch
+	if err := h.client.Do(context.Background(), "GET", "/api/v1/watches/"+id, nil, nil, &w); err != nil {
+		h.t.Fatal(err)
+	}
+	return w
+}
+
+// polled waits until a poll of the watch that started after the call has
+// committed, so it saw every change made before the call.
+func (h *harness) polled(id string) {
+	h.t.Helper()
+	since := time.Now()
+	eventually(h.t, "a poll after "+since.Format(time.StampMicro), func() bool { return h.get(id).LastPollAt.After(since) })
 }
 
 func (h *harness) post(path string, header http.Header, body string) (int, map[string]any) {
@@ -148,6 +183,12 @@ func (h *harness) post(path string, header http.Header, body string) (int, map[s
 	return resp.StatusCode, out
 }
 
+func (h *harness) hasPoller(id string) bool {
+	h.d.mu.Lock()
+	defer h.d.mu.Unlock()
+	return h.d.pollers[id] != nil
+}
+
 func summaries(events []api.Event) []string {
 	var out []string
 	for _, e := range events {
@@ -156,14 +197,19 @@ func summaries(events []api.Event) []string {
 	return out
 }
 
-// TestForkPRWatch drives a fork PR through its life against a fake GitHub:
-// 304 polls, maintainer approval needed, a bot ack, a comment storm, a new
-// push and the merge.
+func wantEvents(t *testing.T, got []api.Event, want ...string) {
+	t.Helper()
+	if g := summaries(got); strings.Join(g, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("events:\n%s\nwant:\n%s", strings.Join(g, "\n"), strings.Join(want, "\n"))
+	}
+}
+
 func TestForkPRWatch(t *testing.T) {
 	gh := fakegithub.New()
 	defer gh.Close()
 	gh.SetPR("acme/app#7", func(p *fakegithub.PR) { p.HeadSHA = "a1" })
 	agent := newWakeRecorder(t)
+	t.Setenv("GITHUB_TOKEN", "test-token")
 	h := start(t, fmt.Sprintf(`
 github_api_url: %s
 targets:
@@ -177,31 +223,18 @@ defaults:
           author: {regex: '\[bot\]$'}
           body: {regex: '(?i)review (triggered|in progress)'}
 `, gh.URL, agent.srv.URL))
-	t.Setenv("GITHUB_TOKEN", "test-token")
 
-	var watch api.Watch
-	err := h.client.Do(context.Background(), "POST", "/api/v1/watches", nil, api.WatchSpec{
+	watch := h.watch(api.WatchSpec{
 		Kind: "github.pr", Ref: "acme/app#7", Target: "agent", Interval: "20ms", OnceDone: true,
 		Args: map[string]string{"session": "s-1"},
-	}, &watch)
-	if err != nil {
-		t.Fatal(err)
-	}
+	})
 	subject := "github.pr:acme/app#7"
 	if watch.Subject != subject {
 		t.Fatalf("subject = %q", watch.Subject)
 	}
 
-	// polled waits until a poll that started after the last change has fully
-	// applied: polls of one watch never overlap, so two more pull fetches
-	// means the first of them finished.
-	polled := func() {
-		n := gh.PullFetches()
-		eventually(t, "two more polls", func() bool { return gh.PullFetches() >= n+2 })
-	}
-
-	polled()
-	polled()
+	h.polled(watch.ID)
+	h.polled(watch.ID)
 	if n := gh.NotModified(); n == 0 {
 		t.Fatal("unchanged polls got no 304s")
 	}
@@ -212,32 +245,28 @@ defaults:
 	gh.SetPR("acme/app#7", func(p *fakegithub.PR) {
 		p.WorkflowRuns = []fakegithub.Check{{Name: "CI", Status: "completed", Conclusion: "action_required"}}
 	})
-	polled()
+	h.polled(watch.ID)
 	gh.SetPR("acme/app#7", func(p *fakegithub.PR) {
 		p.Comments = append(p.Comments, fakegithub.Comment{ID: 1, User: "coderabbitai[bot]", Body: "Review triggered."})
 	})
-	polled()
+	h.polled(watch.ID)
 	for i := range 5 {
 		gh.SetPR("acme/app#7", func(p *fakegithub.PR) {
 			p.Comments = append(p.Comments, fakegithub.Comment{ID: int64(10 + i), User: "maintainer", Body: fmt.Sprintf("nit %d", i)})
 		})
-		polled()
+		h.polled(watch.ID)
 	}
 	gh.SetPR("acme/app#7", func(p *fakegithub.PR) {
 		p.HeadSHA = "b2"
 		p.WorkflowRuns = []fakegithub.Check{{Name: "CI", Status: "completed", Conclusion: "success"}}
 	})
-	polled()
+	h.polled(watch.ID)
 	gh.SetPR("acme/app#7", func(p *fakegithub.PR) {
 		p.Comments = append(p.Comments, fakegithub.Comment{ID: 99, User: "maintainer", Body: "lgtm"})
 	})
-	polled()
+	h.polled(watch.ID)
 	gh.SetPR("acme/app#7", func(p *fakegithub.PR) { p.State, p.Merged = "closed", true })
-	eventually(t, "the watch to complete", func() bool {
-		var w api.Watch
-		h.client.Do(context.Background(), "GET", "/api/v1/watches/"+watch.ID, nil, nil, &w)
-		return w.Status == "completed"
-	})
+	eventually(t, "the watch to complete", func() bool { return h.get(watch.ID).Status == "completed" })
 
 	want := []string{
 		"substantive: github.pr:acme/app#7: checks changed, checks_state none -> action_required",
@@ -247,10 +276,7 @@ defaults:
 		"noisy: github.pr:acme/app#7: comments changed (noisy wake 1)",
 		"substantive: github.pr:acme/app#7: state open -> merged (completed)",
 	}
-	got := summaries(h.events(subject))
-	if strings.Join(got, "\n") != strings.Join(want, "\n") {
-		t.Fatalf("events:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
-	}
+	wantEvents(t, h.events(subject), want...)
 
 	eventually(t, "every wake delivered", func() bool { return len(agent.got()) == len(want) })
 	last := agent.got()[len(want)-1]
@@ -262,6 +288,211 @@ defaults:
 	time.Sleep(100 * time.Millisecond)
 	if gh.PullFetches() != fetches {
 		t.Fatal("a completed watch kept polling")
+	}
+	if h.hasPoller(watch.ID) {
+		t.Fatal("a completed watch kept its poll cache")
+	}
+}
+
+func TestOnceDoneOnAnAlreadyMergedPRWakes(t *testing.T) {
+	gh := fakegithub.New()
+	defer gh.Close()
+	gh.SetPR("acme/app#8", func(p *fakegithub.PR) { p.HeadSHA, p.State, p.Merged = "a1", "closed", true })
+	agent := newWakeRecorder(t)
+	t.Setenv("GITHUB_TOKEN", "test-token")
+	h := start(t, fmt.Sprintf("github_api_url: %s\ntargets:\n  agent: {type: webhook, url: %s}\n", gh.URL, agent.srv.URL))
+
+	w := h.watch(api.WatchSpec{Kind: "github.pr", Ref: "acme/app#8", Target: "agent", Interval: "20ms", OnceDone: true})
+	eventually(t, "the watch to complete", func() bool { return h.get(w.ID).Status == "completed" })
+	eventually(t, "a wake", func() bool { return len(agent.got()) == 1 })
+	if wake := agent.got()[0]; !wake.Completed || wake.Summary != "github.pr:acme/app#8: first observation (completed)" {
+		t.Fatalf("wake = %+v", wake)
+	}
+}
+
+// Individual checks finishing while the rollup stays pending must not wake,
+// nor spend the noisy budget that comments get.
+func TestPRCheckDetailsDoNotSpendTheCommentBudget(t *testing.T) {
+	gh := fakegithub.New()
+	defer gh.Close()
+	pending := func(n int) []fakegithub.Check {
+		var out []fakegithub.Check
+		for i := range n {
+			out = append(out, fakegithub.Check{Name: fmt.Sprintf("job-%d", i), Status: "in_progress"})
+		}
+		return out
+	}
+	gh.SetPR("acme/app#9", func(p *fakegithub.PR) { p.HeadSHA, p.CheckRuns = "a1", pending(4) })
+	t.Setenv("GITHUB_TOKEN", "test-token")
+	h := start(t, fmt.Sprintf("github_api_url: %s\ntargets:\n  a: {type: exec, command: [\"true\"]}\n", gh.URL))
+	w := h.watch(api.WatchSpec{Kind: "github.pr", Ref: "acme/app#9", Target: "a", Interval: "20ms"})
+	h.polled(w.ID)
+
+	for i := range 3 {
+		gh.SetPR("acme/app#9", func(p *fakegithub.PR) {
+			p.CheckRuns[i] = fakegithub.Check{Name: p.CheckRuns[i].Name, Status: "completed", Conclusion: "success"}
+		})
+		h.polled(w.ID)
+	}
+	for i := range 3 {
+		gh.SetPR("acme/app#9", func(p *fakegithub.PR) {
+			p.Comments = append(p.Comments, fakegithub.Comment{ID: int64(i + 1), User: "human", Body: "q"})
+		})
+		h.polled(w.ID)
+	}
+	wantEvents(t, h.events("github.pr:acme/app#9"),
+		"noisy: github.pr:acme/app#9: comments changed (noisy wake 1)",
+		"noisy: github.pr:acme/app#9: comments changed (noisy wake 2)",
+		"noisy: github.pr:acme/app#9: comments changed (noisy wake 3)",
+	)
+}
+
+// A poll that fails part way must not cache what it read, or the next poll
+// sees 304s and never reports the change.
+func TestFailedPollStillReportsTheChangeLater(t *testing.T) {
+	gh := fakegithub.New()
+	defer gh.Close()
+	gh.SetPR("acme/app#10", func(p *fakegithub.PR) { p.HeadSHA = "a1" })
+	t.Setenv("GITHUB_TOKEN", "test-token")
+	h := start(t, fmt.Sprintf("github_api_url: %s\ntargets:\n  a: {type: exec, command: [\"true\"]}\n", gh.URL))
+	w := h.watch(api.WatchSpec{Kind: "github.pr", Ref: "acme/app#10", Target: "a", Interval: "20ms"})
+	h.polled(w.ID)
+
+	gh.Fail("/comments")
+	gh.SetPR("acme/app#10", func(p *fakegithub.PR) {
+		p.CheckRuns = []fakegithub.Check{{Name: "test", Status: "completed", Conclusion: "failure"}}
+	})
+	eventually(t, "a failed poll", func() bool { return h.get(w.ID).LastError != "" })
+	gh.Fail("")
+	eventually(t, "the check failure to wake", func() bool { return len(h.events("github.pr:acme/app#10")) == 1 })
+	wantEvents(t, h.events("github.pr:acme/app#10"), "substantive: github.pr:acme/app#10: checks changed, checks_state none -> failure")
+}
+
+// While GitHub recomputes mergeability it says "unknown". The last known
+// value holds, and the pull request keeps answering 304.
+func TestUnknownMergeableStateHoldsAndStaysCached(t *testing.T) {
+	gh := fakegithub.New()
+	defer gh.Close()
+	gh.SetPR("acme/app#11", func(p *fakegithub.PR) { p.HeadSHA = "a1" })
+	t.Setenv("GITHUB_TOKEN", "test-token")
+	h := start(t, fmt.Sprintf("github_api_url: %s\ntargets:\n  a: {type: exec, command: [\"true\"]}\n", gh.URL))
+	w := h.watch(api.WatchSpec{Kind: "github.pr", Ref: "acme/app#11", Target: "a", Interval: "20ms"})
+	h.polled(w.ID)
+
+	gh.SetPR("acme/app#11", func(p *fakegithub.PR) { p.HeadSHA, p.MergeableState = "b2", "unknown" })
+	h.polled(w.ID)
+	cached := gh.PullNotModified()
+	h.polled(w.ID)
+	h.polled(w.ID)
+	if gh.PullNotModified() == cached {
+		t.Fatal("while mergeability was unknown the pull request never answered 304")
+	}
+	gh.SetPR("acme/app#11", func(p *fakegithub.PR) { p.MergeableState = "clean" })
+	h.polled(w.ID)
+	gh.SetPR("acme/app#11", func(p *fakegithub.PR) { p.MergeableState = "dirty" })
+	h.polled(w.ID)
+	wantEvents(t, h.events("github.pr:acme/app#11"),
+		"substantive: github.pr:acme/app#11: head_sha a1 -> b2",
+		"substantive: github.pr:acme/app#11: mergeable_state clean -> dirty",
+	)
+}
+
+func TestAPIWatchHeadersAreSentAsWritten(t *testing.T) {
+	t.Setenv("SECRET_TOKEN", "hunter2")
+	var mu sync.Mutex
+	got := map[string]string{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		got[r.URL.Path] = r.Header.Get("X-Token")
+		mu.Unlock()
+		w.Write([]byte(`{"s":"ok"}`))
+	}))
+	defer srv.Close()
+	h := start(t, fmt.Sprintf(`
+targets:
+  a: {type: exec, command: ["true"]}
+watches:
+  - {id: from-config, kind: http.json, ref: %s/config, fields: {s: s}, target: a, interval: 20ms, headers: {X-Token: "${SECRET_TOKEN}"}}
+`, srv.URL))
+	w := h.watch(api.WatchSpec{Kind: "http.json", Ref: srv.URL + "/api?key=s1gned", Fields: map[string]string{"s": "s"}, Target: "a", Interval: "20ms",
+		Headers: map[string]string{"X-Token": "${SECRET_TOKEN}"}})
+	if w.Subject != "http.json:"+srv.URL+"/api?redacted" {
+		t.Fatalf("subject %q carries the URL's query", w.Subject)
+	}
+	eventually(t, "both watches polled", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(got) == 2
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	if got["/api"] != "${SECRET_TOKEN}" {
+		t.Fatalf("an API watch sent the daemon's $SECRET_TOKEN: X-Token %q", got["/api"])
+	}
+	if got["/config"] != "hunter2" {
+		t.Fatalf("a config watch did not expand its header: X-Token %q", got["/config"])
+	}
+}
+
+func TestWatchMissingATargetArgIsRejected(t *testing.T) {
+	h := start(t, "targets:\n  orca: {type: exec, command: [\"true\", --to, \"{{.Args.to}}\"]}\n")
+	spec := api.WatchSpec{Kind: "http.json", Ref: "http://127.0.0.1:1/x", Fields: map[string]string{"s": "s"}, Target: "orca"}
+	err := h.client.Do(context.Background(), "POST", "/api/v1/watches", nil, spec, nil)
+	var apiErr *api.APIError
+	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusBadRequest || !strings.Contains(apiErr.Message, `"to"`) {
+		t.Fatalf("watch without --arg to: err = %v, want 400 naming to", err)
+	}
+	spec.Args = map[string]string{"to": "bot:x"}
+	if err := h.client.Do(context.Background(), "POST", "/api/v1/watches", nil, spec, nil); err != nil {
+		t.Fatalf("watch with its arg: %v", err)
+	}
+}
+
+// A webhook that nudges a watch mid-poll gets a fresh poll right after, not
+// a full interval later.
+func TestFoldDuringAPollPollsAgain(t *testing.T) {
+	var state atomic.Value
+	state.Store("A")
+	arrived, release := make(chan struct{}, 10), make(chan struct{})
+	var first atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s := state.Load().(string)
+		arrived <- struct{}{}
+		if first.CompareAndSwap(false, true) {
+			<-release
+		}
+		fmt.Fprintf(w, `{"s":%q}`, s)
+	}))
+	defer srv.Close()
+	h := start(t, `
+targets:
+  a: {type: exec, command: ["true"]}
+routes:
+  - {name: nudge, auth: {type: none}, subject: "{{.subject}}", fields: {x: x}, targets: [a], fold: true}
+`)
+	w := h.watch(api.WatchSpec{Kind: "http.json", Ref: srv.URL, Fields: map[string]string{"s": "s"}, Target: "a", Interval: "1h"})
+	<-arrived
+	state.Store("B")
+	if code, out := h.post("/hooks/nudge", http.Header{}, fmt.Sprintf(`{"subject":%q}`, w.Subject)); code != http.StatusAccepted || out["nudged"] != 1.0 {
+		t.Fatalf("nudge: %d %v", code, out)
+	}
+	close(release)
+	eventually(t, "the change seen by a second poll", func() bool { return len(h.events(w.Subject)) == 1 })
+	wantEvents(t, h.events(w.Subject), "substantive: "+w.Subject+": s A -> B")
+}
+
+func TestDeletedWatchDropsItsPoller(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`{"s":1}`)) }))
+	defer srv.Close()
+	h := start(t, "targets:\n  a: {type: exec, command: [\"true\"]}\n")
+	w := h.watch(api.WatchSpec{Kind: "http.json", Ref: srv.URL, Fields: map[string]string{"s": "s"}, Target: "a", Interval: "20ms"})
+	h.polled(w.ID)
+	if err := h.client.Do(context.Background(), "DELETE", "/api/v1/watches/"+w.ID, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if h.hasPoller(w.ID) {
+		t.Fatal("a deleted watch kept its poll cache")
 	}
 }
 
@@ -275,8 +506,6 @@ func hmacHeader(secret, delivery, body string) http.Header {
 	}
 }
 
-// TestAlertRoute sends Lookout-style alerts through an HMAC-signed route:
-// firing wakes, a replayed delivery and a reminder do not, resolved does.
 func TestAlertRoute(t *testing.T) {
 	t.Setenv("LOOKOUT_SECRET", "hook-secret")
 	bot := newWakeRecorder(t)
@@ -331,9 +560,73 @@ routes:
 	}
 }
 
-// TestOfflineTargetGetsOneCoalescedWake: the target is down (a laptop
-// asleep) while transitions pile up; when it returns it gets one wake with
-// the latest state and the backlog summarized.
+// Without a delivery ID, identical payloads are separate occurrences: an
+// alert that fires, resolves and fires again wakes three times.
+func TestAlertFlapWithoutDeliveryIDsWakesEveryTime(t *testing.T) {
+	t.Setenv("HOOK_TOKEN", "t0k")
+	h := start(t, `
+targets:
+  a: {type: exec, command: ["true"]}
+routes:
+  - {name: alerts, auth: {type: bearer, secret_env: HOOK_TOKEN}, subject: "{{.rule}}", fields: {status: status}, targets: [a]}
+`)
+	for i, status := range []string{"firing", "resolved", "firing"} {
+		code, out := h.post("/hooks/alerts", http.Header{"Authorization": {"Bearer t0k"}}, fmt.Sprintf(`{"rule":"cpu","status":%q}`, status))
+		if code != http.StatusAccepted || out["transitions"] != 1.0 {
+			t.Fatalf("delivery %d (%s): %d %v", i+1, status, code, out)
+		}
+	}
+}
+
+// An ID read from the signed payload dedupes even when the unsigned header
+// that a replay could change differs.
+func TestDeliveryFieldDedupesReplays(t *testing.T) {
+	t.Setenv("LOOKOUT_SECRET", "hook-secret")
+	h := start(t, `
+targets:
+  a: {type: exec, command: ["true"]}
+routes:
+  - name: lookout
+    auth: {type: hmac-sha256, header: X-Lookout-Signature, prefix: "sha256=", secret_env: LOOKOUT_SECRET}
+    delivery_field: id
+    subject: "{{.rule}}"
+    fields: {status: status}
+    targets: [a]
+`)
+	body := `{"id":"evt-1","rule":"cpu","status":"firing"}`
+	if code, out := h.post("/hooks/lookout", hmacHeader("hook-secret", "h1", body), body); code != http.StatusAccepted {
+		t.Fatalf("first: %d %v", code, out)
+	}
+	if code, out := h.post("/hooks/lookout", hmacHeader("hook-secret", "h2", body), body); code != http.StatusOK || out["duplicate"] != true {
+		t.Fatalf("replay under a new header id: %d %v", code, out)
+	}
+}
+
+func TestBadCredentialsAreRefusedBeforeTheBody(t *testing.T) {
+	t.Setenv("HOOK_TOKEN", "t0k")
+	h := start(t, `
+targets:
+  a: {type: exec, command: ["true"]}
+routes:
+  - {name: hook, auth: {type: bearer, secret_env: HOOK_TOKEN}, subject: x, fields: {x: x}, targets: [a]}
+`)
+	conn, err := net.Dial("tcp", h.d.HTTPAddr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	fmt.Fprint(conn, "POST /hooks/hook HTTP/1.1\r\nHost: rouse\r\nAuthorization: Bearer wrong\r\nContent-Length: 1000000\r\n\r\n{\"x\":")
+	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("a bad token with a body still arriving got no answer: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("status %d, want 401", resp.StatusCode)
+	}
+}
+
 func TestOfflineTargetGetsOneCoalescedWake(t *testing.T) {
 	t.Setenv("DEPLOY_TOKEN", "t0k")
 	laptop := newWakeRecorder(t)
@@ -379,6 +672,7 @@ routes:
 }
 
 func TestAPIOverHTTPNeedsToken(t *testing.T) {
+	t.Setenv("ROUSE_TOKEN", "")
 	h := start(t, "targets:\n  a: {type: exec, command: [\"true\"]}\n")
 	resp, err := http.Get(h.base + "/api/v1/status")
 	if err != nil {
@@ -394,4 +688,110 @@ func TestAPIOverHTTPNeedsToken(t *testing.T) {
 	if !bytes.Contains(body, []byte(`"ok":true`)) {
 		t.Fatalf("healthz = %s", body)
 	}
+}
+
+func TestAPIOverHTTPNeedsTheBearerScheme(t *testing.T) {
+	t.Setenv("ROUSE_TOKEN", "s3cret")
+	h := start(t, "targets:\n  a: {type: exec, command: [\"true\"]}\n")
+	for auth, want := range map[string]int{"s3cret": http.StatusUnauthorized, "Bearer s3cret": http.StatusOK, "Bearer nope": http.StatusUnauthorized} {
+		req, _ := http.NewRequest("GET", h.base+"/api/v1/status", nil)
+		req.Header.Set("Authorization", auth)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Errorf("Authorization %q: %d, want %d", auth, resp.StatusCode, want)
+		}
+	}
+}
+
+func testConfig(t *testing.T) Config {
+	return Config{
+		DB:         filepath.Join(t.TempDir(), "rouse.db"),
+		UnixSocket: filepath.Join(shortSocketDir(t), "s"),
+		Targets:    map[string]target.Config{"a": {Type: "exec", Command: []string{"true"}}},
+	}
+}
+
+// A second `rouse serve` on a live daemon's database must fail before it
+// prunes or rewrites anything the live one serves.
+func TestSecondServeLeavesTheLiveDaemonAlone(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`{"s":1}`)) }))
+	defer srv.Close()
+	h := start(t, fmt.Sprintf(`
+targets:
+  a: {type: exec, command: ["true"]}
+watches:
+  - {id: keep, kind: http.json, ref: %s, fields: {s: s}, target: a}
+`, srv.URL))
+	cfg := testConfig(t)
+	cfg.DB = h.d.cfg.DB
+	if _, err := New(cfg, quiet()); err == nil || !strings.Contains(err.Error(), "another rouse") {
+		t.Fatalf("second daemon on a live database: err = %v", err)
+	}
+	if w := h.get("keep"); w.ID != "keep" || w.Status != "active" {
+		t.Fatalf("the live daemon's config watch is gone: %+v", w)
+	}
+}
+
+func TestListenNeverRemovesAFileThatIsNotASocket(t *testing.T) {
+	cfg := testConfig(t)
+	if err := os.WriteFile(cfg.UnixSocket, []byte("precious"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d, err := New(cfg, quiet())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if err := d.Listen(); err == nil {
+		t.Fatal("listened over a regular file")
+	}
+	if data, err := os.ReadFile(cfg.UnixSocket); err != nil || string(data) != "precious" {
+		t.Fatalf("the file at unix_socket was removed or changed: %q %v", data, err)
+	}
+}
+
+func TestNewRejectsBadConfig(t *testing.T) {
+	t.Setenv("HOOK_TOKEN", "x")
+	cases := map[string]func(*Config){
+		"unknown defaults kind": func(c *Config) { c.Defaults = map[string]api.PolicySpec{"github.pull": {}} },
+		"bad defaults policy":   func(c *Config) { c.Defaults = map[string]api.PolicySpec{"github.pr": {Cooldown: "soon"}} },
+		"duplicate watch ids": func(c *Config) {
+			w := api.WatchSpec{ID: "w", Kind: "github.pr", Ref: "a/b#1", Target: "a"}
+			c.Watches = []api.WatchSpec{w, w}
+		},
+		"auth none on a public listener": func(c *Config) {
+			c.Listen = "0.0.0.0:0"
+			c.Routes = []RouteConfig{{Name: "r", Targets: []string{"a"}}}
+			c.Routes[0].Auth.Type, c.Routes[0].Subject, c.Routes[0].Fields = "none", "x", map[string]string{"x": "x"}
+		},
+		"route missing a target arg": func(c *Config) {
+			c.Targets["b"] = target.Config{Type: "exec", Command: []string{"true", "{{.Args.to}}"}}
+			c.Routes = []RouteConfig{{Name: "r", Targets: []string{"b"}}}
+			c.Routes[0].Auth.Type, c.Routes[0].Auth.SecretEnv, c.Routes[0].Subject, c.Routes[0].Fields = "bearer", "HOOK_TOKEN", "x", map[string]string{"x": "x"}
+		},
+		"github watch with fields": func(c *Config) {
+			c.Watches = []api.WatchSpec{{ID: "w", Kind: "github.pr", Ref: "a/b#1", Target: "a", Fields: map[string]string{"x": "x"}}}
+		},
+	}
+	for name, edit := range cases {
+		cfg := testConfig(t)
+		edit(&cfg)
+		if d, err := New(cfg, quiet()); err == nil {
+			d.Close()
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	cfg := testConfig(t)
+	cfg.Listen = "127.0.0.1:0"
+	cfg.Routes = []RouteConfig{{Name: "r", Targets: []string{"a"}}}
+	cfg.Routes[0].Auth.Type, cfg.Routes[0].Subject, cfg.Routes[0].Fields = "none", "x", map[string]string{"x": "x"}
+	d, err := New(cfg, quiet())
+	if err != nil {
+		t.Fatalf("auth none on loopback: %v", err)
+	}
+	d.Close()
 }

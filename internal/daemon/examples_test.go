@@ -6,8 +6,6 @@ import (
 	"testing"
 )
 
-// TestExamplesLoad starts a daemon from every example config, so the
-// examples in the repo stay valid as the schema changes.
 func TestExamplesLoad(t *testing.T) {
 	for _, env := range []string{
 		"T3_WAKE_URL", "T3_TOKEN", "T3_WAKE_SECRET", "BOT_WAKE_SECRET", "LOOKOUT_WEBHOOK_SECRET", "ALERTMANAGER_TOKEN",
@@ -29,7 +27,7 @@ func TestExamplesLoad(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			d.store.Close()
+			d.Close()
 		})
 	}
 }

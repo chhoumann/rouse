@@ -15,7 +15,6 @@ import (
 	"github.com/chhoumann/rouse/internal/target"
 )
 
-// Config is the rouse.yaml schema.
 type Config struct {
 	// Listen is an optional TCP address for webhooks, and for the API when
 	// the token env var is set.
@@ -47,8 +46,7 @@ type RouteConfig struct {
 	Fold bool `json:"fold"`
 }
 
-// LoadConfig reads a YAML (or JSON) config. Unknown keys are errors, so a
-// typo cannot silently disable a setting.
+// LoadConfig reads a YAML (or JSON) config. Unknown keys are errors.
 func LoadConfig(path string) (Config, error) {
 	var cfg Config
 	raw, err := os.ReadFile(path)
@@ -87,7 +85,6 @@ func Home() string {
 	return filepath.Join(dir, ".rouse")
 }
 
-// expandHome expands a leading "~/" in a config path.
 func expandHome(path string) string {
 	rest, ok := strings.CutPrefix(path, "~/")
 	if !ok {

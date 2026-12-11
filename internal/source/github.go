@@ -1,6 +1,7 @@
 package source
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -27,7 +28,6 @@ func (r Ref) String() string { return fmt.Sprintf("%s/%s#%d", r.Owner, r.Repo, r
 
 var refPattern = regexp.MustCompile(`^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)#([0-9]+)$`)
 
-// ParseRef parses owner/repo#number.
 func ParseRef(s string) (Ref, error) {
 	m := refPattern.FindStringSubmatch(s)
 	if m == nil {
@@ -41,11 +41,16 @@ func ParseRef(s string) (Ref, error) {
 }
 
 // GitHub polls the GitHub REST API with conditional requests. 304 responses
-// do not count against the rate limit, so an idle watch costs nothing.
+// do not count against the rate limit, so an idle watch costs nothing. A
+// rate limit pauses every watch that shares it.
 type GitHub struct {
 	BaseURL string
 	Fetcher *Fetcher
 	Token   *Token
+
+	mu       sync.Mutex
+	cooldown time.Time
+	strikes  int
 }
 
 // perPage is GitHub's maximum page size.
@@ -66,8 +71,26 @@ func (g *GitHub) repoURL(r Ref, format string, args ...any) string {
 	return fmt.Sprintf("%s/repos/%s/%s/", strings.TrimSuffix(g.BaseURL, "/"), r.Owner, r.Repo) + fmt.Sprintf(format, args...)
 }
 
-// poll runs one conditional fetch session. It tracks whether anything
-// changed and drops the token after a 401 so the next poll resolves a new one.
+// limit pauses every watch until GitHub's rate limit lifts. Without a time
+// from GitHub, its docs say to wait at least a minute and back off
+// exponentially. The wait stops doubling at an hour, the primary rate limit
+// window.
+func (g *GitHub) limit(rl *RateLimitError) *RateLimitError {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	until := rl.Until
+	if until.IsZero() {
+		g.strikes++
+		until = g.Fetcher.Now().Add(min(time.Minute<<min(g.strikes-1, 6), time.Hour))
+	}
+	if until.After(g.cooldown) {
+		g.cooldown = until
+	}
+	return &RateLimitError{Until: g.cooldown}
+}
+
+// poll runs one conditional fetch session. After the first error every
+// fetch is a no-op and err holds it.
 type poll struct {
 	g      *GitHub
 	ctx    context.Context
@@ -78,11 +101,18 @@ type poll struct {
 }
 
 func (g *GitHub) start(ctx context.Context, cache *Cache) *poll {
-	return &poll{g: g, ctx: ctx, cache: cache, header: g.header(ctx)}
+	p := &poll{g: g, ctx: ctx, cache: cache}
+	g.mu.Lock()
+	until := g.cooldown
+	g.mu.Unlock()
+	if g.Fetcher.Now().Before(until) {
+		p.err = &RateLimitError{Until: until}
+		return p
+	}
+	p.header = g.header(ctx)
+	return p
 }
 
-// object fetches one JSON document into out. After the first error every
-// call is a no-op and p.err holds it.
 func (p *poll) object(url string, out any) {
 	if p.err != nil {
 		return
@@ -94,30 +124,40 @@ func (p *poll) object(url string, out any) {
 	p.note(fresh, err)
 }
 
-func (p *poll) list(url string) []any {
+// list fetches every page of url. key names the array in an object page.
+func (p *poll) list(url, key string) []any {
 	if p.err != nil {
 		return nil
 	}
-	items, fresh, err := p.g.Fetcher.GetPages(p.ctx, p.cache, url, p.header, perPage)
+	items, fresh, err := p.g.Fetcher.GetPages(p.ctx, p.cache, url, p.header, perPage, key)
 	p.note(fresh, err)
 	return items
 }
 
+// note drops the token after a 401, so the next poll resolves a new one.
 func (p *poll) note(fresh bool, err error) {
 	p.fresh = p.fresh || fresh
-	if err != nil {
-		var se *StatusError
-		if errors.As(err, &se) && se.Code == http.StatusUnauthorized {
-			p.g.Token.Reset()
-		}
-		p.err = err
+	if err == nil {
+		return
 	}
+	var rl *RateLimitError
+	var se *StatusError
+	switch {
+	case errors.As(err, &rl):
+		err = p.g.limit(rl)
+	case errors.As(err, &se) && se.Code == http.StatusUnauthorized:
+		p.g.Token.Reset()
+	}
+	p.err = err
 }
 
 func (p *poll) result(obs transition.Observation) (transition.Observation, bool, error) {
 	if p.err != nil {
 		return nil, false, p.err
 	}
+	p.g.mu.Lock()
+	p.g.strikes = 0
+	p.g.mu.Unlock()
 	return obs, p.fresh, nil
 }
 
@@ -125,16 +165,13 @@ func (p *poll) result(obs transition.Observation) (transition.Observation, bool,
 //
 //	state            open | closed | merged
 //	head_sha         head commit
-//	mergeable_state  GitHub's mergeable_state; "dirty" means a merge conflict
+//	mergeable_state  GitHub's mergeable_state; "dirty" means a merge conflict, "unknown" that GitHub is computing it
 //	checks           check name -> pending | success | failure | action_required | ...
 //	checks_state     rollup of checks: none | pending | success | failure | action_required
-//	reviews          reviewer -> latest APPROVED | CHANGES_REQUESTED | DISMISSED | COMMENTED
-//	comments         issue comments, review comments and review bodies
+//	reviews          reviewer -> latest APPROVED | CHANGES_REQUESTED | DISMISSED
+//	comments         issue comments, review comments and review bodies; a COMMENTED review counts only here
 func (g *GitHub) PR(ctx context.Context, cache *Cache, r Ref) (transition.Observation, bool, error) {
 	p := g.start(ctx, cache)
-	pullURL := g.repoURL(r, "pulls/%d", r.Number)
-	prevPull, hadPull := cache.load(pullURL)
-
 	var pull struct {
 		State          string `json:"state"`
 		Merged         bool   `json:"merged"`
@@ -143,46 +180,13 @@ func (g *GitHub) PR(ctx context.Context, cache *Cache, r Ref) (transition.Observ
 			SHA string `json:"sha"`
 		} `json:"head"`
 	}
-	p.object(pullURL, &pull)
-	if p.err == nil && pull.MergeableState == "unknown" && hadPull {
-		// GitHub computes mergeability in the background and says "unknown"
-		// meanwhile. Keep the last known value instead of waking on the
-		// round trip through "unknown", and do not cache this response.
-		var prev struct {
-			MergeableState string `json:"mergeable_state"`
-		}
-		if transition.Decode(prevPull.body, &prev) == nil {
-			pull.MergeableState = prev.MergeableState
-		}
-		cache.store(pullURL, prevPull)
-	}
-
+	p.object(g.repoURL(r, "pulls/%d", r.Number), &pull)
 	sha := pull.Head.SHA
-	var runs struct {
-		CheckRuns []struct {
-			Name       string `json:"name"`
-			Status     string `json:"status"`
-			Conclusion string `json:"conclusion"`
-		} `json:"check_runs"`
-	}
-	var status struct {
-		Statuses []struct {
-			Context string `json:"context"`
-			State   string `json:"state"`
-		} `json:"statuses"`
-	}
-	var workflows struct {
-		WorkflowRuns []struct {
-			Name       string `json:"name"`
-			Status     string `json:"status"`
-			Conclusion string `json:"conclusion"`
-		} `json:"workflow_runs"`
-	}
-	p.object(g.repoURL(r, "commits/%s/check-runs?per_page=%d", sha, perPage), &runs)
-	p.object(g.repoURL(r, "commits/%s/status?per_page=%d", sha, perPage), &status)
+	runs := p.list(g.repoURL(r, "commits/%s/check-runs", sha), "check_runs")
+	statuses := p.list(g.repoURL(r, "commits/%s/status", sha), "statuses")
 	// Workflow runs from forks that wait for maintainer approval show up only
 	// here, as conclusion action_required, before any check run exists.
-	p.object(g.repoURL(r, "actions/runs?head_sha=%s&per_page=%d", sha, perPage), &workflows)
+	workflows := p.list(g.repoURL(r, "actions/runs?head_sha=%s", sha), "workflow_runs")
 
 	checks := map[string]any{}
 	add := func(name, state string) {
@@ -191,26 +195,26 @@ func (g *GitHub) PR(ctx context.Context, cache *Cache, r Ref) (transition.Observ
 		}
 		checks[name] = state
 	}
-	for _, c := range runs.CheckRuns {
-		add(c.Name, runState(c.Status, c.Conclusion))
+	for _, c := range runs {
+		add(str(c, "name"), runState(str(c, "status"), str(c, "conclusion")))
 	}
-	for _, s := range status.Statuses {
-		add(s.Context, s.State)
+	for _, s := range statuses {
+		add(str(s, "context"), str(s, "state"))
 	}
-	for _, w := range workflows.WorkflowRuns {
-		add("workflow:"+w.Name, runState(w.Status, w.Conclusion))
+	for _, w := range latestRuns(workflows) {
+		add("workflow:"+str(w, "name"), runState(str(w, "status"), str(w, "conclusion")))
 	}
 
-	reviews := p.list(g.repoURL(r, "pulls/%d/reviews", r.Number))
-	comments := projectComments(p.list(g.repoURL(r, "issues/%d/comments", r.Number)), "comment")
-	comments = append(comments, projectComments(p.list(g.repoURL(r, "pulls/%d/comments", r.Number)), "review_comment")...)
+	reviews := p.list(g.repoURL(r, "pulls/%d/reviews", r.Number), "")
+	comments := projectComments(p.list(g.repoURL(r, "issues/%d/comments", r.Number), ""), "comment")
+	comments = append(comments, projectComments(p.list(g.repoURL(r, "pulls/%d/comments", r.Number), ""), "review_comment")...)
 	reviewStates := map[string]any{}
 	for _, rv := range reviews {
 		login, state, body := str(rv, "user.login"), str(rv, "state"), str(rv, "body")
-		if state == "PENDING" {
+		switch state {
+		case "PENDING":
 			continue
-		}
-		if state != "COMMENTED" || reviewStates[login] == nil {
+		case "APPROVED", "CHANGES_REQUESTED", "DISMISSED":
 			reviewStates[login] = state
 		}
 		if body != "" {
@@ -233,6 +237,35 @@ func (g *GitHub) PR(ctx context.Context, cache *Cache, r Ref) (transition.Observ
 	})
 }
 
+// latestRuns keeps the newest run of each workflow, so a re-run that passed
+// replaces the failed run before it.
+func latestRuns(runs []any) []any {
+	newest := map[string]any{}
+	for _, run := range runs {
+		id := transition.String(at(run, "workflow_id"))
+		if cur, ok := newest[id]; !ok || newer(run, cur) {
+			newest[id] = run
+		}
+	}
+	out := make([]any, 0, len(newest))
+	for _, run := range newest {
+		out = append(out, run)
+	}
+	return out
+}
+
+func newer(a, b any) bool {
+	if an, bn := num(a, "run_number"), num(b, "run_number"); an != bn {
+		return an > bn
+	}
+	return num(a, "run_attempt") > num(b, "run_attempt")
+}
+
+func num(v any, path string) int64 {
+	n, _ := strconv.ParseInt(transition.String(at(v, path)), 10, 64)
+	return n
+}
+
 // Issue observes an issue: state, labels, assignees and comments.
 func (g *GitHub) Issue(ctx context.Context, cache *Cache, r Ref) (transition.Observation, bool, error) {
 	p := g.start(ctx, cache)
@@ -246,7 +279,7 @@ func (g *GitHub) Issue(ctx context.Context, cache *Cache, r Ref) (transition.Obs
 		} `json:"assignees"`
 	}
 	p.object(g.repoURL(r, "issues/%d", r.Number), &issue)
-	comments := projectComments(p.list(g.repoURL(r, "issues/%d/comments", r.Number)), "comment")
+	comments := projectComments(p.list(g.repoURL(r, "issues/%d/comments", r.Number), ""), "comment")
 
 	var labels, assignees []string
 	for _, l := range issue.Labels {
@@ -263,8 +296,8 @@ func (g *GitHub) Issue(ctx context.Context, cache *Cache, r Ref) (transition.Obs
 	})
 }
 
-// Run observes a workflow run: status (pending | waiting | completed),
-// conclusion and head_sha.
+// Run observes a workflow run: status (pending | waiting | action_required |
+// completed), conclusion and head_sha.
 func (g *GitHub) Run(ctx context.Context, cache *Cache, r Ref) (transition.Observation, bool, error) {
 	p := g.start(ctx, cache)
 	var run struct {
@@ -273,27 +306,26 @@ func (g *GitHub) Run(ctx context.Context, cache *Cache, r Ref) (transition.Obser
 		HeadSHA    string `json:"head_sha"`
 	}
 	p.object(g.repoURL(r, "actions/runs/%d", r.Number), &run)
-	status := run.Status
-	if status != "completed" && status != "waiting" {
-		status = "pending"
-	}
-	return p.result(transition.Observation{"status": status, "conclusion": run.Conclusion, "head_sha": run.HeadSHA})
+	return p.result(transition.Observation{"status": runStatus(run.Status), "conclusion": run.Conclusion, "head_sha": run.HeadSHA})
 }
 
-// runState folds GitHub's in-flight statuses into "pending", so a check
+// runStatus folds GitHub's in-flight statuses into "pending", so a run
 // moving from queued to in_progress is not a change.
-func runState(status, conclusion string) string {
-	switch {
-	case status == "completed" && conclusion != "":
-		return conclusion
-	case status == "waiting", status == "action_required":
+func runStatus(status string) string {
+	switch status {
+	case "completed", "waiting", "action_required":
 		return status
-	default:
-		return "pending"
 	}
+	return "pending"
 }
 
-// rank orders check states by how much they need attention.
+func runState(status, conclusion string) string {
+	if s := runStatus(status); s != "completed" {
+		return s
+	}
+	return cmp.Or(conclusion, "pending")
+}
+
 func rank(state string) int {
 	switch state {
 	case "failure", "error", "timed_out", "cancelled", "startup_failure":
@@ -302,7 +334,7 @@ func rank(state string) int {
 		return 3
 	case "pending", "waiting", "requested", "queued", "in_progress":
 		return 2
-	default: // success, neutral, skipped, stale
+	default:
 		return 1
 	}
 }
@@ -351,29 +383,33 @@ func sortedAny(list []string) []any {
 }
 
 // Token resolves a GitHub token from GITHUB_TOKEN, GH_TOKEN, or `gh auth
-// token`, so fork PRs work with plain user auth. It caches the result until
-// Reset.
+// token`, and caches it until Reset. After a miss it looks again at most once
+// per default poll interval, so a later login is picked up without running gh
+// on every poll.
 type Token struct {
-	mu       sync.Mutex
-	token    string
-	resolved bool
+	mu      sync.Mutex
+	token   string
+	retryAt time.Time
 }
+
+const tokenRetry = time.Minute
 
 // Get returns the token, or "" to poll unauthenticated.
 func (t *Token) Get(ctx context.Context) string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if !t.resolved {
-		t.token, t.resolved = resolveToken(ctx), true
+	if t.token == "" && !time.Now().Before(t.retryAt) {
+		if t.token = resolveToken(ctx); t.token == "" {
+			t.retryAt = time.Now().Add(tokenRetry)
+		}
 	}
 	return t.token
 }
 
-// Reset forgets the cached token.
 func (t *Token) Reset() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.resolved = false
+	t.token, t.retryAt = "", time.Time{}
 }
 
 func resolveToken(ctx context.Context) string {

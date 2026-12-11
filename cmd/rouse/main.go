@@ -1,4 +1,3 @@
-// Command rouse watches for state transitions and wakes agents when they happen.
 package main
 
 import (
@@ -28,25 +27,30 @@ Usage:
   rouse watch issue <owner/repo#number> --target <name> [options]
   rouse watch run <owner/repo#run_id> --target <name> [options]
   rouse watch http <url> --field <name=path>... --target <name> [options]
-  rouse list | unwatch <id> | status | routes | version
-  rouse events [--subject <subject>] [--limit N]
-  rouse outbox [list [--status S]] | outbox retry <id>
+  rouse list | status | routes [--json]
+  rouse unwatch <id> [--json]
+  rouse events [--subject <subject>] [--limit N] [--json]
+  rouse outbox [list] [--status S] [--limit N] [--json]
+  rouse outbox retry <id> [--json]
+  rouse version | help
 
 Watch options:
   --arg k=v             value passed to the target (repeatable)
   --interval 60s        poll interval
   --max-noisy-wakes 3   noisy-only wakes allowed between substantive changes
-  --noisy f1,f2         fields whose changes are noisy (replaces the kind's default)
+  --noisy f1,f2         fields whose changes are noisy (replaces the kind's default, "" for none)
   --ignore f.path~re    drop items of list field f whose path matches re (repeatable)
   --cooldown 10m        minimum gap between noisy wakes
   --emit-initial        wake on the first observation too
   --once-done           stop after the terminal state (merged/closed PR, closed issue, completed run)
   --complete-when f=a,b stop once field f is a or b (repeatable)
-  --header 'K: V'       http: request header, values expand ${ENV} (repeatable)
+  --field name=path     http: field to extract, a dot path into the response (repeatable)
+  --header 'K: V'       http: request header, sent as written (repeatable)
   --json                print the API response as JSON
 
 Client commands reach the daemon over $ROUSE_SOCKET (default ~/.rouse/rouse.sock),
 or over HTTP when $ROUSE_URL is set, with bearer token $ROUSE_TOKEN.
+Exit code 2 means bad usage, 1 that the command failed.
 `
 
 func main() {
@@ -65,7 +69,19 @@ type usageError struct{ error }
 
 func usagef(format string, args ...any) error { return usageError{fmt.Errorf(format, args...)} }
 
+// errHelp asks for the usage text on stdout and exit code 0.
+var errHelp = errors.New("help requested")
+
 func run(args []string, out io.Writer) error {
+	err := dispatch(args, out)
+	if errors.Is(err, errHelp) {
+		fmt.Fprint(out, usage)
+		return nil
+	}
+	return err
+}
+
+func dispatch(args []string, out io.Writer) error {
 	if len(args) == 0 {
 		return usagef("missing command")
 	}
@@ -76,9 +92,8 @@ func run(args []string, out io.Writer) error {
 	case "version":
 		fmt.Fprintf(out, "rouse %s (%s %s/%s)\n", buildVersion(), runtime.Version(), runtime.GOOS, runtime.GOARCH)
 		return nil
-	case "help", "-h", "--help":
-		fmt.Fprint(out, usage)
-		return nil
+	case "help", "-h", "-help", "--help":
+		return errHelp
 	}
 	if c, ok := clientCommands[cmd]; ok {
 		return c(context.Background(), newClient(), rest, out)
@@ -138,6 +153,7 @@ func serve(args []string) error {
 		return err
 	}
 	if err := d.Listen(); err != nil {
+		d.Close()
 		return err
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -150,12 +166,12 @@ func fileExists(path string) bool {
 	return err == nil
 }
 
-// parseFlags parses flags wherever they appear among the positional
-// arguments and requires exactly want positionals.
 func parseFlags(fs *flag.FlagSet, args []string, want int) ([]string, error) {
 	var pos []string
 	for {
-		if err := fs.Parse(args); err != nil {
+		if err := fs.Parse(args); errors.Is(err, flag.ErrHelp) {
+			return nil, errHelp
+		} else if err != nil {
 			return nil, usageError{err}
 		}
 		if fs.NArg() == 0 {

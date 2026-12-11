@@ -7,11 +7,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"strings"
 	"time"
 )
 
-// Outbox row statuses.
 const (
 	Pending    = "pending"
 	Delivering = "delivering"
@@ -19,7 +17,6 @@ const (
 	Dead       = "dead"
 )
 
-// OutboxRow is one queued wake for one target, joined with its event.
 type OutboxRow struct {
 	ID            int64
 	EventID       int64
@@ -77,6 +74,16 @@ type queryer interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
+// heads are the oldest undelivered row of each (stream, target) and when each
+// becomes claimable. Only a head is ever claimed, so each stream delivers to
+// each target in order.
+const heads = `SELECT o.id, o.stream, o.target,
+		CASE o.status WHEN 'pending' THEN o.next_attempt_at ELSE o.lease_until END AS due
+	FROM outbox o
+	WHERE o.status IN ('pending', 'delivering')
+	  AND NOT EXISTS (SELECT 1 FROM outbox p WHERE p.stream = o.stream AND p.target = o.target
+	                  AND p.id < o.id AND p.status IN ('pending', 'delivering'))`
+
 // Claim is a leased group of outbox rows for one (stream, target), oldest
 // first. The last row carries the latest state.
 type Claim struct {
@@ -84,46 +91,35 @@ type Claim struct {
 	Rows  []OutboxRow
 }
 
-// Claim leases the oldest due row whose (stream, target) has no older
-// undelivered row, so each stream delivers to each target in order. When
-// coalesce reports true for the target, every undelivered row of the group
-// joins the claim. A lease that expires (a crash mid-delivery) makes its rows
-// claimable again. Claim returns nil when nothing is due.
+// Claim leases the head that has been due longest. When coalesce reports true
+// for its target, every undelivered row of its (stream, target) joins the
+// claim. A lease that expires (a crash mid-delivery) makes its rows claimable
+// again. Claim returns nil when nothing is due.
 func (s *Store) Claim(ctx context.Context, now time.Time, lease time.Duration, coalesce func(target string) bool) (*Claim, error) {
 	var claim *Claim
 	err := s.tx(ctx, func(tx *sql.Tx) error {
 		var id int64
 		var stream, target string
-		err := tx.QueryRowContext(ctx, `
-			SELECT o.id, o.stream, o.target FROM outbox o
-			WHERE ((o.status = ? AND o.next_attempt_at <= ?) OR (o.status = ? AND o.lease_until <= ?))
-			  AND NOT EXISTS (SELECT 1 FROM outbox p WHERE p.stream = o.stream AND p.target = o.target
-			                  AND p.id < o.id AND p.status IN (?, ?))
-			ORDER BY o.next_attempt_at, o.id LIMIT 1`,
-			Pending, ms(now), Delivering, ms(now), Pending, Delivering).Scan(&id, &stream, &target)
+		err := tx.QueryRowContext(ctx, `SELECT id, stream, target FROM (`+heads+`) WHERE due <= ? ORDER BY due, id LIMIT 1`,
+			ms(now)).Scan(&id, &stream, &target)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
-		where, args := `WHERE o.id = ?`, []any{id}
+		where, args := `id = ?`, []any{id}
 		if coalesce(target) {
-			where, args = `WHERE o.stream = ? AND o.target = ? AND o.status IN (?, ?)`, []any{stream, target, Pending, Delivering}
-		}
-		rows, err := s.queryOutbox(ctx, tx, where+` ORDER BY o.id`, args...)
-		if err != nil {
-			return err
+			where, args = `stream = ? AND target = ? AND status IN (?, ?)`, []any{stream, target, Pending, Delivering}
 		}
 		token := newToken()
-		ids := idList(rows)
-		if _, err := tx.ExecContext(ctx, `UPDATE outbox SET status = ?, lease_until = ?, lease_token = ?, attempts = attempts + 1 WHERE id IN (`+placeholders(len(ids))+`)`,
-			append([]any{Delivering, ms(now.Add(lease)), token}, ids...)...); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE outbox SET status = ?, lease_until = ?, lease_token = ?, attempts = attempts + 1 WHERE `+where,
+			append([]any{Delivering, ms(now.Add(lease)), token}, args...)...); err != nil {
 			return err
 		}
-		for i := range rows {
-			rows[i].Status = Delivering
-			rows[i].Attempts++
+		rows, err := s.queryOutbox(ctx, tx, `WHERE o.lease_token = ? ORDER BY o.id`, token)
+		if err != nil {
+			return err
 		}
 		claim = &Claim{Token: token, Rows: rows}
 		return nil
@@ -134,37 +130,27 @@ func (s *Store) Claim(ctx context.Context, now time.Time, lease time.Duration, c
 // Delivered marks every row of the claim delivered. Rows whose lease was
 // taken over by a later claim are left alone.
 func (s *Store) Delivered(ctx context.Context, c *Claim, now time.Time) error {
-	ids := idList(c.Rows)
-	_, err := s.db.ExecContext(ctx, `UPDATE outbox SET status = ?, delivered_at = ?, last_error = '', lease_token = '' WHERE lease_token = ? AND id IN (`+placeholders(len(ids))+`)`,
-		append([]any{Delivered, ms(now), c.Token}, ids...)...)
+	_, err := s.db.ExecContext(ctx, `UPDATE outbox SET status = ?, delivered_at = ?, last_error = '', lease_token = '' WHERE lease_token = ?`,
+		Delivered, ms(now), c.Token)
 	return err
 }
 
 // Failed returns the claim's rows to the queue at retryAt, or marks a row
 // dead once it has used maxAttempts.
 func (s *Store) Failed(ctx context.Context, c *Claim, retryAt time.Time, maxAttempts int, errMsg string) error {
-	return s.tx(ctx, func(tx *sql.Tx) error {
-		for _, r := range c.Rows {
-			status := Pending
-			if r.Attempts >= maxAttempts {
-				status = Dead
-			}
-			if _, err := tx.ExecContext(ctx, `UPDATE outbox SET status = ?, next_attempt_at = ?, last_error = ?, lease_token = '' WHERE id = ? AND lease_token = ?`,
-				status, ms(retryAt), truncate(errMsg), r.ID, c.Token); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE outbox SET status = CASE WHEN attempts >= ? THEN ? ELSE ? END,
+			next_attempt_at = ?, last_error = ?, lease_token = ''
+		WHERE lease_token = ?`,
+		maxAttempts, Dead, Pending, ms(retryAt), truncate(errMsg), c.Token)
+	return err
 }
 
-// NextAttemptAt is when the earliest pending or leased row becomes claimable.
+// NextAttemptAt is when the next head becomes claimable. ok is false when
+// nothing is undelivered.
 func (s *Store) NextAttemptAt(ctx context.Context) (at time.Time, ok bool, err error) {
 	var v sql.NullInt64
-	err = s.db.QueryRowContext(ctx, `
-		SELECT MIN(t) FROM (
-			SELECT next_attempt_at AS t FROM outbox WHERE status = ?
-			UNION ALL SELECT lease_until FROM outbox WHERE status = ?)`, Pending, Delivering).Scan(&v)
+	err = s.db.QueryRowContext(ctx, `SELECT MIN(due) FROM (`+heads+`)`).Scan(&v)
 	return fromMS(v.Int64), v.Valid, err
 }
 
@@ -187,18 +173,6 @@ func (s *Store) Retry(ctx context.Context, id int64, now time.Time) error {
 		return ErrNotFound
 	}
 	return nil
-}
-
-func idList(rows []OutboxRow) []any {
-	ids := make([]any, len(rows))
-	for i, r := range rows {
-		ids[i] = r.ID
-	}
-	return ids
-}
-
-func placeholders(n int) string {
-	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
 }
 
 func newToken() string {

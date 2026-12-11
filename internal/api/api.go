@@ -21,8 +21,9 @@ import (
 // optional so layers can stack: a watch's own policy over the config's
 // defaults for its kind, over the kind's built-in defaults.
 type PolicySpec struct {
-	// Noisy replaces the inherited noisy field list. null inherits; [] means none.
+	// Noisy and Quiet replace the inherited field lists. null inherits; [] means none.
 	Noisy []string `json:"noisy"`
+	Quiet []string `json:"quiet"`
 	// Ignore adds to the inherited filters.
 	Ignore        []transition.Filter `json:"ignore,omitempty"`
 	EmitInitial   *bool               `json:"emit_initial,omitempty"`
@@ -33,11 +34,13 @@ type PolicySpec struct {
 	AutoComplete  transition.Match    `json:"auto_complete,omitempty"`
 }
 
-// Over layers p over base.
 func (p PolicySpec) Over(base PolicySpec) PolicySpec {
 	out := base
 	if p.Noisy != nil {
 		out.Noisy = p.Noisy
+	}
+	if p.Quiet != nil {
+		out.Quiet = p.Quiet
 	}
 	out.Ignore = append(append([]transition.Filter(nil), base.Ignore...), p.Ignore...)
 	if p.EmitInitial != nil {
@@ -66,6 +69,7 @@ func (p PolicySpec) Over(base PolicySpec) PolicySpec {
 func (p PolicySpec) Policy() (transition.Policy, error) {
 	out := transition.Policy{
 		Noisy:        p.Noisy,
+		Quiet:        p.Quiet,
 		Ignore:       p.Ignore,
 		EmitWhen:     p.EmitWhen,
 		SuppressWhen: p.SuppressWhen,
@@ -87,7 +91,6 @@ func (p PolicySpec) Policy() (transition.Policy, error) {
 	return out, out.Validate()
 }
 
-// WatchSpec registers a polled watch.
 type WatchSpec struct {
 	// ID is chosen by the daemon for API watches and required for config watches.
 	ID string `json:"id,omitempty"`
@@ -101,7 +104,9 @@ type WatchSpec struct {
 	Interval string `json:"interval,omitempty"`
 	// Fields (http.json) maps field names to dot paths in the response.
 	Fields map[string]string `json:"fields,omitempty"`
-	// Headers (http.json) are sent with each poll. Values expand ${ENV}.
+	// Headers (http.json) are sent with each poll. Values expand ${ENV} only
+	// in watches the config file declares. API watches send them as written,
+	// so an API client cannot read the daemon's environment.
 	Headers map[string]string `json:"headers,omitempty"`
 	// OnceDone completes the watch at the kind's terminal state (merged or
 	// closed PR, closed issue, completed run) unless the policy sets auto_complete.
@@ -109,7 +114,6 @@ type WatchSpec struct {
 	Policy   PolicySpec `json:"policy"`
 }
 
-// Watch is a registered watch.
 type Watch struct {
 	ID         string    `json:"id"`
 	Subject    string    `json:"subject"`
@@ -122,7 +126,6 @@ type Watch struct {
 	CreatedAt  time.Time `json:"created_at"`
 }
 
-// Event is one emitted transition.
 type Event struct {
 	ID         int64           `json:"id"`
 	Subject    string          `json:"subject"`
@@ -134,7 +137,6 @@ type Event struct {
 	CreatedAt  time.Time       `json:"created_at"`
 }
 
-// OutboxRow is one queued or finished wake.
 type OutboxRow struct {
 	ID            int64     `json:"id"`
 	EventID       int64     `json:"event_id"`
@@ -149,7 +151,6 @@ type OutboxRow struct {
 	DeliveredAt   time.Time `json:"delivered_at,omitzero"`
 }
 
-// Route is a configured webhook route.
 type Route struct {
 	Name           string    `json:"name"`
 	Path           string    `json:"path"`
@@ -160,7 +161,6 @@ type Route struct {
 	LastDeliveryAt time.Time `json:"last_delivery_at,omitzero"`
 }
 
-// Status describes the running daemon.
 type Status struct {
 	Version   string         `json:"version"`
 	StartedAt time.Time      `json:"started_at"`
@@ -174,33 +174,30 @@ type Status struct {
 	Events    int            `json:"events"`
 }
 
-// Error is the body of every non-2xx response.
 type Error struct {
 	Error string `json:"error"`
 }
 
-// Client calls the control API over a Unix socket or HTTP.
 type Client struct {
-	base  string
-	token string
-	where string // for errors: the socket path or URL
-	http  *http.Client
+	base     string
+	token    string
+	endpoint string
+	http     *http.Client
 }
 
 // NewClient talks to baseURL with token when baseURL is set, else to the
 // daemon's Unix socket.
 func NewClient(baseURL, token, socket string) *Client {
 	if baseURL != "" {
-		return &Client{base: baseURL, token: token, where: baseURL, http: &http.Client{Timeout: 30 * time.Second}}
+		return &Client{base: baseURL, token: token, endpoint: baseURL, http: &http.Client{Timeout: 30 * time.Second}}
 	}
 	tr := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		var d net.Dialer
 		return d.DialContext(ctx, "unix", socket)
 	}}
-	return &Client{base: "http://rouse", where: socket, http: &http.Client{Transport: tr, Timeout: 30 * time.Second}}
+	return &Client{base: "http://rouse", endpoint: socket, http: &http.Client{Transport: tr, Timeout: 30 * time.Second}}
 }
 
-// APIError is a non-2xx response.
 type APIError struct {
 	Code    int
 	Message string
@@ -236,7 +233,7 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 		if errors.As(err, &uerr) {
 			err = uerr.Err
 		}
-		return fmt.Errorf("cannot reach the rouse daemon at %s (is rouse serve running?): %w", c.where, err)
+		return fmt.Errorf("cannot reach the rouse daemon at %s (is rouse serve running?): %w", c.endpoint, err)
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(resp.Body)
@@ -256,7 +253,6 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 	return json.Unmarshal(data, out)
 }
 
-// IsNotFound reports a 404 from the API.
 func IsNotFound(err error) bool {
 	var e *APIError
 	return errors.As(err, &e) && e.Code == http.StatusNotFound

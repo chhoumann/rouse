@@ -2,12 +2,10 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"time"
 )
 
-// Event is one emitted transition in the audit log.
 type Event struct {
 	ID         int64
 	Stream     string
@@ -45,7 +43,6 @@ func (s *Store) Events(ctx context.Context, subject string, limit int) ([]Event,
 	return out, rows.Err()
 }
 
-// RouteStats is a configured webhook route and its delivery counters.
 type RouteStats struct {
 	Name           string
 	Deliveries     int64
@@ -53,23 +50,6 @@ type RouteStats struct {
 	LastDeliveryAt time.Time
 }
 
-// SyncRoutes makes the route table hold exactly names, keeping the counters
-// of routes that stay.
-func (s *Store) SyncRoutes(ctx context.Context, names []string) error {
-	return s.tx(ctx, func(tx *sql.Tx) error {
-		keep := make([]any, len(names))
-		for i, name := range names {
-			keep[i] = name
-			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO webhook_routes (name) VALUES (?)`, name); err != nil {
-				return err
-			}
-		}
-		_, err := tx.ExecContext(ctx, `DELETE FROM webhook_routes WHERE name NOT IN (`+placeholders(len(keep))+`)`, keep...)
-		return err
-	})
-}
-
-// Routes lists configured routes by name.
 func (s *Store) Routes(ctx context.Context) ([]RouteStats, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT name, deliveries, duplicates, last_delivery_at FROM webhook_routes ORDER BY name`)
 	if err != nil {
@@ -89,14 +69,12 @@ func (s *Store) Routes(ctx context.Context) ([]RouteStats, error) {
 	return out, rows.Err()
 }
 
-// Counts summarizes the database for status output.
 type Counts struct {
-	Watches map[string]int // by status
-	Outbox  map[string]int // by status
+	Watches map[string]int
+	Outbox  map[string]int
 	Events  int
 }
 
-// Counts returns row counts by status.
 func (s *Store) Counts(ctx context.Context) (Counts, error) {
 	c := Counts{Watches: map[string]int{}, Outbox: map[string]int{}}
 	for table, into := range map[string]map[string]int{"watches": c.Watches, "outbox": c.Outbox} {
@@ -119,7 +97,6 @@ func (s *Store) Counts(ctx context.Context) (Counts, error) {
 	return c, err
 }
 
-// PruneDeliveries forgets webhook delivery IDs seen before cutoff.
 func (s *Store) PruneDeliveries(ctx context.Context, cutoff time.Time) (int64, error) {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM seen_deliveries WHERE seen_at < ?`, ms(cutoff))
 	if err != nil {

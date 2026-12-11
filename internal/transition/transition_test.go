@@ -17,7 +17,6 @@ func comment(id int, author, body string) map[string]any {
 
 func itoa(i int) string { b, _ := json.Marshal(i); return string(b) }
 
-// prPolicy is the policy a GitHub PR watch with a bot-ack filter would use.
 var prPolicy = Policy{
 	Noisy:         []string{"comments"},
 	MaxNoisyWakes: 2,
@@ -37,14 +36,11 @@ func pr(state, head string, comments ...any) Observation {
 
 func step(t *testing.T, snap Snapshot, obs Observation, p Policy, at time.Time) (Snapshot, *Transition) {
 	t.Helper()
-	next, ts := Evaluate(snap, obs, p, at)
-	if len(ts) > 1 {
-		t.Fatalf("got %d transitions, want at most 1", len(ts))
+	next, tr, err := Evaluate(snap, obs, p, at)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(ts) == 1 {
-		return next, &ts[0]
-	}
-	return next, nil
+	return next, tr
 }
 
 func TestBaselineIsSilentUnlessEmitInitial(t *testing.T) {
@@ -138,8 +134,6 @@ func TestCooldownSpacesNoisyWakes(t *testing.T) {
 	}
 }
 
-// An alert route: wake on firing and on resolution of something that fired,
-// never on reminders.
 func TestAlertLifecycle(t *testing.T) {
 	p := Policy{
 		Noisy:       []string{"reminder"},
@@ -209,7 +203,7 @@ func TestCanonicalIsKeyOrderIndependent(t *testing.T) {
 	if err := Decode([]byte(`{"a":{"x":"<&>","y":[1,2]},"b":1}`), &b); err != nil {
 		t.Fatal(err)
 	}
-	if Fingerprint(a) != Fingerprint(b) {
+	if fingerprint(t, a) != fingerprint(t, b) {
 		t.Fatal("same document in another key order fingerprints differently")
 	}
 	got, _ := Canonical(a)
@@ -233,3 +227,98 @@ func TestLookup(t *testing.T) {
 }
 
 func must(v any, _ bool) any { return v }
+
+func fingerprint(t *testing.T, v any) string {
+	t.Helper()
+	fp, err := Fingerprint(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fp
+}
+
+func TestBaselineThatIsAlreadyTerminalWakes(t *testing.T) {
+	snap, tr := step(t, Snapshot{}, pr("merged", "a"), prPolicy, t0)
+	if tr == nil || tr.Kind != Initial || !tr.Completed || !snap.Completed {
+		t.Fatalf("a subject already terminal on its first poll completed silently: transition=%+v completed=%v", tr, snap.Completed)
+	}
+	if got := Summary("acme/app#7", *tr); got != "acme/app#7: first observation (completed)" {
+		t.Fatalf("summary = %q", got)
+	}
+	gated := prPolicy
+	gated.EmitWhen = Match{"state": {Equals: ptr("open")}}
+	if _, tr = step(t, Snapshot{}, pr("merged", "a"), gated, t0); tr != nil {
+		t.Fatal("emit_when did not gate the terminal baseline wake")
+	}
+}
+
+func TestQuietFieldsNeverWakeAlone(t *testing.T) {
+	p := Policy{Noisy: []string{"comments"}, Quiet: []string{"checks"}, MaxNoisyWakes: 1}
+	obs := func(rollup string, checks map[string]any, comments ...any) Observation {
+		if comments == nil {
+			comments = []any{}
+		}
+		return Observation{"checks_state": rollup, "checks": checks, "comments": comments}
+	}
+	snap, _ := step(t, Snapshot{}, obs("pending", map[string]any{"a": "pending", "b": "pending"}), p, t0)
+	snap, tr := step(t, snap, obs("pending", map[string]any{"a": "success", "b": "pending"}), p, t0)
+	if tr != nil {
+		t.Fatalf("one check finishing while the rollup stayed pending woke: %+v", tr)
+	}
+	if snap.NoisyWakes != 0 || String(snap.Fields["checks"]) != `{"a":"success","b":"pending"}` {
+		t.Fatalf("quiet change was not stored silently: %+v", snap)
+	}
+	snap, tr = step(t, snap, obs("pending", map[string]any{"a": "success", "b": "pending"}, comment(1, "alice", "hi")), p, t0)
+	if tr == nil || tr.Kind != Noisy || tr.NoisyWakes != 1 {
+		t.Fatalf("the first comment after quiet changes did not get the noisy budget: %+v", tr)
+	}
+	_, tr = step(t, snap, obs("failure", map[string]any{"a": "success", "b": "failure"}, comment(1, "alice", "hi")), p, t0)
+	if tr == nil || tr.Kind != Substantive || !reflect.DeepEqual(tr.Changed, []string{"checks", "checks_state"}) {
+		t.Fatalf("rollup change: got %+v, want a substantive wake carrying the checks", tr)
+	}
+	if (Policy{Noisy: []string{"x"}, Quiet: []string{"x"}}).Validate() == nil {
+		t.Fatal("a field both noisy and quiet was accepted")
+	}
+}
+
+func TestNumbersCompareByValue(t *testing.T) {
+	decode := func(s string) any {
+		var v any
+		if err := Decode([]byte(s), &v); err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	for _, same := range [][]string{
+		{"1", "1.0", "1e0", "10e-1", "0.1e1", "1.000"},
+		{"0", "-0", "0.0", "0e5"},
+		{"97.2", "97.20", "9.72e1"},
+		{"1e21", "1000000000000000000000"},
+		{"0.0000001", "1e-7"},
+	} {
+		want := fingerprint(t, decode(same[0]))
+		for _, s := range same[1:] {
+			if got := fingerprint(t, decode(s)); got != want {
+				t.Errorf("%s and %s fingerprint differently", same[0], s)
+			}
+		}
+	}
+	if fingerprint(t, decode("12345678901234567890")) == fingerprint(t, decode("12345678901234567891")) {
+		t.Fatal("large integer IDs collapsed: precision lost")
+	}
+	if got := String(decode("1.50")); got != "1.5" {
+		t.Fatalf("String(1.50) = %q", got)
+	}
+
+	p := Policy{EmitInitial: true}
+	snap, _ := step(t, Snapshot{}, Observation{"v": decode("1")}, p, t0)
+	if _, tr := step(t, snap, Observation{"v": decode("1.0")}, p, t0); tr != nil {
+		t.Fatalf("1 -> 1.0 woke: %+v", tr)
+	}
+}
+
+func TestEvaluateRejectsNonJSONValues(t *testing.T) {
+	if _, _, err := Evaluate(Snapshot{}, Observation{"c": make(chan int)}, Policy{}, t0); err == nil {
+		t.Fatal("a channel in an observation was accepted")
+	}
+}

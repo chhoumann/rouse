@@ -7,15 +7,6 @@ import (
 	"time"
 )
 
-// TestEngineProperties drives the engine with random observation sequences and
-// checks every step against an independent model of the rules:
-//
-//   - an observation equal to the stored state (after dropping ignored items)
-//     never wakes and never changes the snapshot;
-//   - a substantive change wakes and resets the noisy budget;
-//   - noisy wakes between substantive changes never exceed the cap;
-//   - ignored items never change the fingerprint;
-//   - evaluating the same observation twice is a no-op.
 func TestEngineProperties(t *testing.T) {
 	for seed := range uint64(200) {
 		rng := rand.New(rand.NewPCG(seed, 99))
@@ -26,7 +17,7 @@ func TestEngineProperties(t *testing.T) {
 		}
 		var snap Snapshot
 		var model struct {
-			state      map[string]any // last stored fields, ignored items removed
+			state      map[string]any
 			noisyWakes int
 		}
 		now := t0
@@ -34,27 +25,30 @@ func TestEngineProperties(t *testing.T) {
 			now = now.Add(time.Minute)
 			obs, kept := randomObservation(rng)
 
-			next, ts := Evaluate(snap, obs, p, now)
+			next, tr, err := Evaluate(snap, obs, p, now)
+			if err != nil {
+				t.Fatal(err)
+			}
 
 			switch {
 			case model.state == nil:
-				if len(ts) != 0 {
+				if tr != nil {
 					t.Fatalf("seed %d step %d: baseline woke", seed, i)
 				}
 			case reflect.DeepEqual(model.state, kept):
-				if len(ts) != 0 || !reflect.DeepEqual(next, snap) {
+				if tr != nil || !reflect.DeepEqual(next, snap) {
 					t.Fatalf("seed %d step %d: unchanged state woke or moved the snapshot", seed, i)
 				}
 			case model.state["s"] != kept["s"]:
-				if len(ts) != 1 || ts[0].Kind != Substantive || next.NoisyWakes != 0 {
-					t.Fatalf("seed %d step %d: substantive change gave %+v, noisy_wakes=%d", seed, i, ts, next.NoisyWakes)
+				if tr == nil || tr.Kind != Substantive || next.NoisyWakes != 0 {
+					t.Fatalf("seed %d step %d: substantive change gave %+v, noisy_wakes=%d", seed, i, tr, next.NoisyWakes)
 				}
 				model.noisyWakes = 0
 			default:
 				wantWake := model.noisyWakes < p.MaxNoisyWakes
-				if (len(ts) == 1) != wantWake {
+				if (tr != nil) != wantWake {
 					t.Fatalf("seed %d step %d: noisy change woke=%v, want %v (wakes so far %d, cap %d)",
-						seed, i, len(ts) == 1, wantWake, model.noisyWakes, p.MaxNoisyWakes)
+						seed, i, tr != nil, wantWake, model.noisyWakes, p.MaxNoisyWakes)
 				}
 				if wantWake {
 					model.noisyWakes++
@@ -63,10 +57,10 @@ func TestEngineProperties(t *testing.T) {
 			if model.noisyWakes > p.MaxNoisyWakes || next.NoisyWakes > p.MaxNoisyWakes {
 				t.Fatalf("seed %d step %d: noisy wakes %d exceed cap %d", seed, i, next.NoisyWakes, p.MaxNoisyWakes)
 			}
-			if next.Fingerprint != Fingerprint(kept) {
+			if next.Fingerprint != fingerprint(t, kept) {
 				t.Fatalf("seed %d step %d: ignored items changed the fingerprint", seed, i)
 			}
-			if again, ts := Evaluate(next, obs, p, now); len(ts) != 0 || !reflect.DeepEqual(again, next) {
+			if again, tr, _ := Evaluate(next, obs, p, now); tr != nil || !reflect.DeepEqual(again, next) {
 				t.Fatalf("seed %d step %d: re-evaluating the same observation was not a no-op", seed, i)
 			}
 			model.state = kept
@@ -75,8 +69,6 @@ func TestEngineProperties(t *testing.T) {
 	}
 }
 
-// randomObservation returns an observation and the same observation with the
-// ignored items removed, built independently of the engine.
 func randomObservation(rng *rand.Rand) (Observation, map[string]any) {
 	s := []string{"open", "closed"}[rng.IntN(2)]
 	n := rng.IntN(3)

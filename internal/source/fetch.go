@@ -3,24 +3,31 @@
 package source
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
+	"github.com/chhoumann/rouse/internal/redact"
 	"github.com/chhoumann/rouse/internal/transition"
 )
 
-// Cache holds conditional-GET validators and the last body per URL for one
-// subject. It lives in memory: after a restart the first poll refetches, and
-// the engine sees unchanged state, so nothing wakes.
+// MaxBody bounds a polled response and a webhook payload: 25 MiB, GitHub's
+// documented webhook payload cap.
+const MaxBody = 25 << 20
+
+// Cache holds one subject's conditional-GET validators and bodies by URL.
+// A poll works on the cache Next returns. The caller keeps that cache only
+// once the poll's result is committed, so a failed poll never moves a
+// validator past a change it did not report.
 type Cache struct {
-	mu      sync.Mutex
-	entries map[string]entry
+	prev, entries map[string]entry
 }
 
 type entry struct {
@@ -28,30 +35,45 @@ type entry struct {
 	body               []byte
 }
 
+// Next starts a poll that reads c, which may be nil.
+func (c *Cache) Next() *Cache {
+	next := &Cache{}
+	if c != nil {
+		next.prev = c.entries
+	}
+	return next
+}
+
+// Seal drops the entries the poll did not visit, such as the checks of a
+// head commit the PR has moved past.
+func (c *Cache) Seal() { c.prev = nil }
+
 func (c *Cache) load(url string) (entry, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	e, ok := c.entries[url]
+	if e, ok := c.entries[url]; ok {
+		return e, true
+	}
+	e, ok := c.prev[url]
 	return e, ok
 }
 
 func (c *Cache) store(url string, e entry) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.entries == nil {
 		c.entries = map[string]entry{}
 	}
 	c.entries[url] = e
 }
 
-// RateLimitError means the upstream asked us to wait until Until.
+// RateLimitError means the upstream asked us to wait until Until. A zero
+// Until means it gave no time.
 type RateLimitError struct{ Until time.Time }
 
 func (e *RateLimitError) Error() string {
+	if e.Until.IsZero() {
+		return "rate limited"
+	}
 	return "rate limited until " + e.Until.Format(time.RFC3339)
 }
 
-// StatusError is an unexpected HTTP status.
 type StatusError struct {
 	URL  string
 	Code int
@@ -62,22 +84,35 @@ func (e *StatusError) Error() string {
 	return fmt.Sprintf("GET %s: %d %s", e.URL, e.Code, e.Body)
 }
 
-// Fetcher performs conditional GETs.
 type Fetcher struct {
 	Client *http.Client
 	Now    func() time.Time
 }
 
-// maxBody bounds a polled response. It matches the webhook bound: 25 MiB,
-// GitHub's documented webhook payload cap, far above any API page we read.
-const maxBody = 25 << 20
+// NewFetcher returns a Fetcher whose client follows redirects only within
+// one origin, so a redirect never carries request headers to another host.
+func NewFetcher(timeout time.Duration, now func() time.Time) *Fetcher {
+	return &Fetcher{Now: now, Client: &http.Client{Timeout: timeout, CheckRedirect: sameOrigin}}
+}
+
+func sameOrigin(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 { // net/http's own limit
+		return errors.New("stopped after 10 redirects")
+	}
+	if from := via[0].URL; req.URL.Scheme != from.Scheme || req.URL.Host != from.Host {
+		return fmt.Errorf("refusing a redirect to another origin: %s", redact.URL(req.URL.String()))
+	}
+	return nil
+}
 
 // Get fetches url, sending the cached validators. fresh is false on 304 Not
-// Modified, and body is then the cached body.
+// Modified, and body is then the cached body. Errors name url without its
+// credentials and never quote a credential the request sent.
 func (f *Fetcher) Get(ctx context.Context, cache *Cache, url string, header http.Header) (body []byte, fresh bool, err error) {
+	shown := redact.URL(url)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil, false, err
+		return nil, false, fmt.Errorf("GET %s: bad request", shown)
 	}
 	for k, vs := range header {
 		req.Header[k] = vs
@@ -93,39 +128,67 @@ func (f *Fetcher) Get(ctx context.Context, cache *Cache, url string, header http
 	}
 	resp, err := f.Client.Do(req)
 	if err != nil {
-		return nil, false, err
+		return nil, false, fmt.Errorf("GET %s: %w", shown, unwrapURL(err))
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNotModified && cached {
+		cache.store(url, prev)
 		return prev.body, false, nil
 	}
-	if until, limited := f.rateLimit(resp); limited {
+	body, err = io.ReadAll(io.LimitReader(resp.Body, MaxBody+1))
+	if err != nil {
+		return nil, false, fmt.Errorf("GET %s: %w", shown, err)
+	}
+	if len(body) > MaxBody {
+		return nil, false, fmt.Errorf("GET %s: body exceeds %d bytes", shown, MaxBody)
+	}
+	if until, limited := f.rateLimit(resp, body); limited {
 		return nil, false, &RateLimitError{Until: until}
 	}
-	body, err = io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
-	if err != nil {
-		return nil, false, err
-	}
-	if len(body) > maxBody {
-		return nil, false, fmt.Errorf("GET %s: body exceeds %d bytes", url, maxBody)
-	}
 	if resp.StatusCode/100 != 2 {
-		return nil, false, &StatusError{URL: url, Code: resp.StatusCode, Body: strings.TrimSpace(string(body[:min(len(body), 200)]))}
+		return nil, false, &StatusError{URL: shown, Code: resp.StatusCode, Body: excerpt(body, header)}
 	}
 	cache.store(url, entry{etag: resp.Header.Get("ETag"), lastModified: resp.Header.Get("Last-Modified"), body: body})
 	return body, true, nil
 }
 
-// rateLimit reads Retry-After and the X-RateLimit-* convention on 403 and 429.
-func (f *Fetcher) rateLimit(resp *http.Response) (time.Time, bool) {
+func unwrapURL(err error) error {
+	var uerr *url.Error
+	if errors.As(err, &uerr) {
+		return uerr.Err
+	}
+	return err
+}
+
+// excerpt is the start of an error body with every request header value
+// redacted, and the credential after an auth scheme such as "Bearer".
+func excerpt(body []byte, header http.Header) string {
+	s := strings.TrimSpace(string(body[:min(len(body), 200)]))
+	for name, vs := range header {
+		if protocolHeaders[name] {
+			continue
+		}
+		for _, v := range vs {
+			_, credential, _ := strings.Cut(v, " ")
+			s = redact.Secrets(s, v, credential)
+		}
+	}
+	return s
+}
+
+var protocolHeaders = map[string]bool{"Accept": true, "User-Agent": true, "X-Github-Api-Version": true}
+
+// rateLimit reads Retry-After and the X-RateLimit-* convention on 403 and
+// 429. A 429, or a 403 whose body speaks of a rate limit, with neither is
+// still a rate limit, with no time given.
+func (f *Fetcher) rateLimit(resp *http.Response, body []byte) (time.Time, bool) {
 	if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusForbidden {
 		return time.Time{}, false
 	}
-	now := f.Now()
 	if s := resp.Header.Get("Retry-After"); s != "" {
 		if secs, err := strconv.Atoi(s); err == nil {
-			return now.Add(time.Duration(secs) * time.Second), true
+			return f.Now().Add(time.Duration(secs) * time.Second), true
 		}
 		if at, err := http.ParseTime(s); err == nil {
 			return at, true
@@ -136,14 +199,17 @@ func (f *Fetcher) rateLimit(resp *http.Response) (time.Time, bool) {
 			return time.Unix(reset, 0), true
 		}
 	}
-	return time.Time{}, false
+	limited := resp.StatusCode == http.StatusTooManyRequests || bytes.Contains(bytes.ToLower(body), []byte("rate limit"))
+	return time.Time{}, limited
 }
 
-// GetPages fetches every page of a JSON array endpoint by page number, each page conditional on its own
-// validators, and returns the items in order. A full page always means
-// another page is fetched, so a new item on a later page is never hidden
-// behind a 304 on an earlier one. fresh is true if any page changed.
-func (f *Fetcher) GetPages(ctx context.Context, cache *Cache, url string, header http.Header, perPage int) (items []any, fresh bool, err error) {
+// GetPages fetches every page of a list endpoint by page number, each page
+// conditional on its own validators, and returns the items in order. key
+// names the array in an object page, such as "check_runs", and "" means the
+// page is the array. A full page always means another page is fetched, so a
+// new item on a later page is never hidden behind a 304 on an earlier one.
+// fresh is true if any page changed.
+func (f *Fetcher) GetPages(ctx context.Context, cache *Cache, url string, header http.Header, perPage int, key string) (items []any, fresh bool, err error) {
 	sep := "?"
 	if strings.Contains(url, "?") {
 		sep = "&"
@@ -153,9 +219,14 @@ func (f *Fetcher) GetPages(ctx context.Context, cache *Cache, url string, header
 		if err != nil {
 			return nil, false, err
 		}
-		var batch []any
-		if err := transition.Decode(body, &batch); err != nil {
-			return nil, false, fmt.Errorf("GET %s: %w", url, err)
+		var doc any
+		if err := transition.Decode(body, &doc); err != nil {
+			return nil, false, fmt.Errorf("GET %s: %w", redact.URL(url), err)
+		}
+		list, _ := transition.Lookup(doc, key)
+		batch, ok := list.([]any)
+		if !ok {
+			return nil, false, fmt.Errorf("GET %s: page %d has no list %q", redact.URL(url), page, key)
 		}
 		items = append(items, batch...)
 		fresh = fresh || pageFresh

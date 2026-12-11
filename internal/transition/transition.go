@@ -24,19 +24,14 @@ type Snapshot struct {
 	Completed     bool           `json:"completed,omitempty"`
 }
 
-// Kind classifies a transition.
 type Kind string
 
 const (
-	// Initial is the first observation of a subject.
-	Initial Kind = "initial"
-	// Substantive means at least one substantive field changed.
+	Initial     Kind = "initial"
 	Substantive Kind = "substantive"
-	// Noisy means only noisy fields changed.
-	Noisy Kind = "noisy"
+	Noisy       Kind = "noisy"
 )
 
-// Transition is an emitted state change: the wake.
 type Transition struct {
 	Kind        Kind           `json:"kind"`
 	Changed     []string       `json:"changed,omitempty"`
@@ -48,10 +43,13 @@ type Transition struct {
 	At          time.Time      `json:"at"`
 }
 
-// Policy decides which changes wake.
 type Policy struct {
-	// Noisy names fields whose changes are noisy. Every other field is substantive.
+	// Noisy names fields whose changes are noisy. Fields in neither Noisy nor
+	// Quiet are substantive.
 	Noisy []string `json:"noisy"`
+	// Quiet names fields whose changes never wake on their own. They are
+	// stored, and ride along when another field wakes.
+	Quiet []string `json:"quiet"`
 	// Ignore drops list items before fingerprinting, so they never count as change.
 	Ignore []Filter `json:"ignore"`
 	// EmitInitial wakes on the first observation instead of silently taking a baseline.
@@ -64,7 +62,8 @@ type Policy struct {
 	EmitWhen Match `json:"emit_when,omitempty"`
 	// SuppressWhen, when set and holding, stops a change from waking.
 	SuppressWhen Match `json:"suppress_when,omitempty"`
-	// AutoComplete, when set and holding, marks the subject completed.
+	// AutoComplete, when set and holding, marks the subject completed. A first
+	// observation that completes the subject wakes even without EmitInitial.
 	AutoComplete Match `json:"auto_complete,omitempty"`
 }
 
@@ -74,13 +73,17 @@ type Filter struct {
 	Match Match  `json:"match"`
 }
 
-// Validate reports a malformed policy. Call it where a policy enters the system.
 func (p Policy) Validate() error {
 	if p.MaxNoisyWakes < 0 {
 		return fmt.Errorf("max_noisy_wakes must be >= 0, got %d", p.MaxNoisyWakes)
 	}
 	if p.Cooldown < 0 {
 		return fmt.Errorf("cooldown must be >= 0, got %s", p.Cooldown)
+	}
+	for _, name := range p.Quiet {
+		if slices.Contains(p.Noisy, name) {
+			return fmt.Errorf("%q cannot be both noisy and quiet", name)
+		}
 	}
 	for i, f := range p.Ignore {
 		if f.Field == "" || len(f.Match) == 0 {
@@ -90,28 +93,35 @@ func (p Policy) Validate() error {
 			return fmt.Errorf("ignore[%d]: %w", i, err)
 		}
 	}
-	for name, m := range map[string]Match{"emit_when": p.EmitWhen, "suppress_when": p.SuppressWhen, "auto_complete": p.AutoComplete} {
-		if err := m.Validate(); err != nil {
-			return fmt.Errorf("%s: %w", name, err)
+	for _, pred := range []struct {
+		name string
+		m    Match
+	}{{"emit_when", p.EmitWhen}, {"suppress_when", p.SuppressWhen}, {"auto_complete", p.AutoComplete}} {
+		if err := pred.m.Validate(); err != nil {
+			return fmt.Errorf("%s: %w", pred.name, err)
 		}
 	}
 	return nil
 }
 
 // Evaluate folds the observation next into prev under policy p. It returns the
-// snapshot to store and at most one transition to deliver. Evaluating the same
-// observation twice returns prev unchanged and no transition.
+// snapshot to store and the transition to deliver, or nil. Evaluating the same
+// observation twice returns prev unchanged and no transition. It fails only
+// when an observation holds a value that is not JSON.
 //
 // Predicates (EmitWhen, SuppressWhen, AutoComplete) see the new fields, plus
 // the previous fields under "prev".
-func Evaluate(prev Snapshot, next Observation, p Policy, now time.Time) (Snapshot, []Transition) {
+func Evaluate(prev Snapshot, next Observation, p Policy, now time.Time) (Snapshot, *Transition, error) {
 	if prev.Completed {
-		return prev, nil
+		return prev, nil, nil
 	}
 	fields := p.filter(next)
-	fp := Fingerprint(fields)
+	fp, err := Fingerprint(fields)
+	if err != nil {
+		return prev, nil, err
+	}
 	if fp == prev.Fingerprint {
-		return prev, nil
+		return prev, nil, nil
 	}
 
 	snap := Snapshot{Fields: fields, Fingerprint: fp, NoisyWakes: prev.NoisyWakes, LastNoisyWake: prev.LastNoisyWake}
@@ -121,30 +131,31 @@ func Evaluate(prev Snapshot, next Observation, p Policy, now time.Time) (Snapsho
 	var kind Kind
 	var changed []string
 	var wake bool
-	switch {
-	case prev.Fingerprint == "":
-		kind, wake = Initial, p.EmitInitial
-	default:
-		changed = changedFields(prev.Fields, fields)
-		if slices.ContainsFunc(changed, func(name string) bool { return !slices.Contains(p.Noisy, name) }) {
+	if prev.Fingerprint == "" {
+		kind, wake = Initial, p.EmitInitial || snap.Completed
+	} else {
+		if changed, err = changedFields(prev.Fields, fields); err != nil {
+			return prev, nil, err
+		}
+		switch {
+		case slices.ContainsFunc(changed, p.substantive):
 			kind, wake = Substantive, true
 			snap.NoisyWakes = 0
-		} else {
+		case slices.ContainsFunc(changed, p.noisy):
 			kind = Noisy
 			cooled := p.Cooldown == 0 || prev.LastNoisyWake.IsZero() || now.Sub(prev.LastNoisyWake) >= p.Cooldown
 			wake = snap.NoisyWakes < p.MaxNoisyWakes && cooled
 		}
 	}
-	wake = wake && p.allows(env)
-	if !wake {
-		return snap, nil
+	if !wake || !p.allows(env) {
+		return snap, nil, nil
 	}
 	if kind == Noisy {
 		snap.NoisyWakes++
 		snap.LastNoisyWake = now
 	}
 
-	t := Transition{
+	t := &Transition{
 		Kind:        kind,
 		Changed:     changed,
 		State:       fields,
@@ -161,7 +172,13 @@ func Evaluate(prev Snapshot, next Observation, p Policy, now time.Time) (Snapsho
 			}
 		}
 	}
-	return snap, []Transition{t}
+	return snap, t, nil
+}
+
+func (p Policy) noisy(name string) bool { return slices.Contains(p.Noisy, name) }
+
+func (p Policy) substantive(name string) bool {
+	return !p.noisy(name) && !slices.Contains(p.Quiet, name)
 }
 
 func (p Policy) allows(env map[string]any) bool {
@@ -171,8 +188,6 @@ func (p Policy) allows(env map[string]any) bool {
 	return len(p.SuppressWhen) == 0 || !p.SuppressWhen.Holds(env)
 }
 
-// filter returns the observation with ignored list items removed. It never
-// mutates next.
 func (p Policy) filter(next Observation) map[string]any {
 	out := make(map[string]any, len(next))
 	for k, v := range next {
@@ -203,13 +218,23 @@ func predicateEnv(fields, prev map[string]any) map[string]any {
 	return env
 }
 
-// changedFields lists, sorted, the fields whose canonical values differ. A
-// missing field differs from any present one.
-func changedFields(a, b map[string]any) []string {
+func changedFields(a, b map[string]any) ([]string, error) {
 	var out []string
 	for k, av := range a {
 		bv, ok := b[k]
-		if !ok || !equal(av, bv) {
+		if !ok {
+			out = append(out, k)
+			continue
+		}
+		ak, err := valueKey(av)
+		if err != nil {
+			return nil, err
+		}
+		bk, err := valueKey(bv)
+		if err != nil {
+			return nil, err
+		}
+		if string(ak) != string(bk) {
 			out = append(out, k)
 		}
 	}
@@ -219,15 +244,16 @@ func changedFields(a, b map[string]any) []string {
 		}
 	}
 	slices.Sort(out)
-	return out
+	return out, nil
 }
 
-func equal(a, b any) bool {
-	return string(mustCanonical(a)) == string(mustCanonical(b))
-}
-
-// Fingerprint is the hex SHA-256 of the canonical JSON of v.
-func Fingerprint(v any) string {
-	sum := sha256.Sum256(mustCanonical(v))
-	return hex.EncodeToString(sum[:])
+// Fingerprint is the hex SHA-256 of v's canonical JSON with numbers compared
+// by value, so 1, 1.0 and 1e0 fingerprint alike.
+func Fingerprint(v any) (string, error) {
+	b, err := valueKey(v)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:]), nil
 }

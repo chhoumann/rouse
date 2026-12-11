@@ -16,9 +16,8 @@ import (
 	"github.com/chhoumann/rouse/internal/transition"
 )
 
-// handler serves /healthz, /hooks/{route} and /api/v1. Over TCP the API needs
-// the bearer token and is off without one; over the Unix socket, file
-// permissions are the access control.
+// Over TCP the API needs the bearer token and is off without one. Over the
+// Unix socket, file permissions are the access control.
 func (d *Daemon) handler(tcp bool) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -51,8 +50,8 @@ func (d *Daemon) requireToken(next http.Handler) http.Handler {
 			writeError(w, http.StatusForbidden, fmt.Errorf("the API over HTTP is off: set $%s on the daemon", d.cfg.APITokenEnv))
 			return
 		}
-		got, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if subtle.ConstantTimeCompare([]byte(got), []byte(d.token)) != 1 {
+		got, found := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !found || subtle.ConstantTimeCompare([]byte(got), []byte(d.token)) != 1 {
 			writeError(w, http.StatusUnauthorized, errors.New("bad or missing bearer token"))
 			return
 		}
@@ -60,16 +59,23 @@ func (d *Daemon) requireToken(next http.Handler) http.Handler {
 	})
 }
 
-// hook turns one webhook delivery into one atomic batch.
 func (d *Daemon) hook(w http.ResponseWriter, r *http.Request) {
 	rt := d.routes[r.PathValue("route")]
 	if rt == nil {
 		writeError(w, http.StatusNotFound, errors.New("no such route"))
 		return
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, source.MaxWebhookBody))
+	if err := rt.route.Authorize(r.Header); err != nil {
+		writeError(w, http.StatusUnauthorized, err)
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, source.MaxBody))
 	if err != nil {
-		writeError(w, http.StatusRequestEntityTooLarge, err)
+		code := http.StatusBadRequest
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			code = http.StatusRequestEntityTooLarge
+		}
+		writeError(w, code, err)
 		return
 	}
 	if err := rt.route.Verify(r.Header, body); err != nil {
@@ -88,13 +94,13 @@ func (d *Daemon) hook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	now := d.now()
-	batch := store.Batch{Route: rt.cfg.Name, DeliveryID: rt.route.DeliveryID(r.Header, body)}
+	batch := store.Batch{Route: rt.cfg.Name, DeliveryID: rt.route.DeliveryID(r.Header, doc)}
 	for _, item := range items {
 		obs := item.Observation
 		batch.Updates = append(batch.Updates, store.Update{
 			Stream: store.RouteStream(rt.cfg.Name, item.Subject), Subject: item.Subject, Route: rt.cfg.Name,
 			Fold: rt.cfg.Fold, Targets: rt.cfg.Targets, Args: rt.cfg.Args,
-			Eval: func(prev transition.Snapshot) (transition.Snapshot, []transition.Transition) {
+			Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
 				return transition.Evaluate(prev, obs, rt.policy, now)
 			},
 		})
@@ -129,9 +135,14 @@ func (d *Daemon) apiAddWatch(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, errors.New("id is assigned by the daemon"))
 		return
 	}
-	watch, err := d.putWatch(r.Context(), spec, store.OriginAPI)
+	prepared, err := d.prepareWatch(spec)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	watch, err := d.insertWatch(r.Context(), spec, prepared)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, watch)
@@ -166,7 +177,7 @@ func (d *Daemon) apiDeleteWatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d.mu.Lock()
-	delete(d.caches, id)
+	delete(d.pollers, id)
 	d.mu.Unlock()
 	w.WriteHeader(http.StatusNoContent)
 }

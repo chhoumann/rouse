@@ -18,7 +18,7 @@ func enqueue(t *testing.T, s *Store, stream string, v int, at time.Time) {
 	t.Helper()
 	if _, err := s.Apply(ctx, at, Batch{Updates: []Update{{
 		Stream: stream, Subject: stream, Targets: []string{"bot"},
-		Eval: func(prev transition.Snapshot) (transition.Snapshot, []transition.Transition) {
+		Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
 			return transition.Evaluate(prev, transition.Observation{"v": v}, statusPolicy, at)
 		},
 	}}}); err != nil {
@@ -82,7 +82,7 @@ func TestLeaseRecoveryAndDeadLetter(t *testing.T) {
 	if c, _ := s.Claim(ctx, t0, time.Minute, never); c == nil {
 		t.Fatal("nothing claimed")
 	}
-	s.Close() // crash mid-delivery
+	s.Close()
 	s = open(t, path)
 	if c, _ := s.Claim(ctx, t0.Add(30*time.Second), time.Minute, never); c != nil {
 		t.Fatal("reclaimed a row before its lease expired")
@@ -106,8 +106,6 @@ func TestLeaseRecoveryAndDeadLetter(t *testing.T) {
 	}
 }
 
-// A completion from a worker whose lease was taken over must not clobber the
-// new owner's claim.
 func TestStaleLeaseCannotComplete(t *testing.T) {
 	s := open(t, tempDB(t))
 	enqueue(t, s, "a", 1, t0)
@@ -124,12 +122,14 @@ func TestStaleLeaseCannotComplete(t *testing.T) {
 	}
 }
 
-// TestOutboxSurvivesCrashes runs random interleavings of enqueues, deliveries,
-// failures, crashes (closing the database mid-delivery) and clock jumps, then
-// drains the queue and checks that
-//   - every event is delivered (alone or coalesced): nothing is lost;
-//   - a row marked delivered is never handed out again;
-//   - each delivery's last row is the newest event of its stream at claim time.
+type outcome int
+
+const (
+	outcomeDelivered outcome = iota
+	outcomeFailed
+	outcomeCrash
+)
+
 func TestOutboxSurvivesCrashes(t *testing.T) {
 	const lease = time.Minute
 	for seed := range uint64(30) {
@@ -141,10 +141,10 @@ func TestOutboxSurvivesCrashes(t *testing.T) {
 			coalesce := rng.IntN(2) == 0
 			policy := func(string) bool { return coalesce }
 
-			newest := map[string]int64{} // stream -> newest event id
+			newestEventByStream := map[string]int64{}
 			var events []int64
-			delivered := map[int64]bool{} // event ids delivered
-			doneRows := map[int64]bool{}  // outbox row ids marked delivered
+			deliveredEventIDs := map[int64]bool{}
+			deliveredRowIDs := map[int64]bool{}
 			value := 0
 
 			enq := func() {
@@ -152,10 +152,10 @@ func TestOutboxSurvivesCrashes(t *testing.T) {
 				value++
 				enqueue(t, s, stream, value, now)
 				evs, _ := s.Events(ctx, stream, 1)
-				newest[stream] = evs[0].ID
+				newestEventByStream[stream] = evs[0].ID
 				events = append(events, evs[0].ID)
 			}
-			deliver := func(outcome int) {
+			deliver := func(o outcome) {
 				c, err := s.Claim(ctx, now, lease, policy)
 				if err != nil {
 					t.Fatal(err)
@@ -164,28 +164,28 @@ func TestOutboxSurvivesCrashes(t *testing.T) {
 					return
 				}
 				for _, r := range c.Rows {
-					if doneRows[r.ID] {
+					if deliveredRowIDs[r.ID] {
 						t.Fatalf("row %d handed out again after delivery", r.ID)
 					}
 				}
 				last := c.Rows[len(c.Rows)-1]
-				if coalesce && last.EventID != newest[last.Stream] {
-					t.Fatalf("coalesced delivery ends at event %d, newest is %d", last.EventID, newest[last.Stream])
+				if coalesce && last.EventID != newestEventByStream[last.Stream] {
+					t.Fatalf("coalesced delivery ends at event %d, newest is %d", last.EventID, newestEventByStream[last.Stream])
 				}
-				switch outcome {
-				case 0: // delivered
+				switch o {
+				case outcomeDelivered:
 					if err := s.Delivered(ctx, c, now); err != nil {
 						t.Fatal(err)
 					}
 					for _, r := range c.Rows {
-						doneRows[r.ID] = true
-						delivered[r.EventID] = true
+						deliveredRowIDs[r.ID] = true
+						deliveredEventIDs[r.EventID] = true
 					}
-				case 1: // target down
+				case outcomeFailed:
 					if err := s.Failed(ctx, c, now.Add(time.Duration(rng.IntN(3))*time.Second), 1000, "down"); err != nil {
 						t.Fatal(err)
 					}
-				default: // crash before the outcome is recorded
+				case outcomeCrash:
 					s.Close()
 					s = open(t, path)
 				}
@@ -196,9 +196,9 @@ func TestOutboxSurvivesCrashes(t *testing.T) {
 				case 0, 1:
 					enq()
 				case 2:
-					deliver(rng.IntN(3))
+					deliver(outcome(rng.IntN(3)))
 				case 3:
-					deliver(0)
+					deliver(outcomeDelivered)
 				default:
 					now = now.Add(time.Duration(rng.IntN(90)) * time.Second)
 				}
@@ -212,10 +212,10 @@ func TestOutboxSurvivesCrashes(t *testing.T) {
 					t.Fatal("queue did not drain")
 				}
 				now = now.Add(lease)
-				deliver(0)
+				deliver(outcomeDelivered)
 			}
 			for _, id := range events {
-				if !delivered[id] {
+				if !deliveredEventIDs[id] {
 					t.Fatalf("event %d was never delivered", id)
 				}
 			}
@@ -226,7 +226,7 @@ func TestOutboxSurvivesCrashes(t *testing.T) {
 func TestOutboxRowCarriesEventData(t *testing.T) {
 	s := open(t, tempDB(t))
 	u := observe("watch:w1", transition.Observation{"v": 1}, "bot")
-	u.Subject, u.WatchID, u.Args = "acme/app#1", "", map[string]string{"session": "s1"}
+	u.Subject, u.Args = "acme/app#1", map[string]string{"session": "s1"}
 	if _, err := s.Apply(ctx, t0, Batch{Updates: []Update{u}}); err != nil {
 		t.Fatal(err)
 	}
@@ -238,5 +238,55 @@ func TestOutboxRowCarriesEventData(t *testing.T) {
 	}
 	if r.Subject != "acme/app#1" || r.Args["session"] != "s1" || r.Summary != "acme/app#1: first observation" {
 		t.Fatalf("row = %+v", r)
+	}
+}
+
+// A retrying head blocks the rows behind it, so the next attempt is the head's
+// retry time, not a blocked row's: otherwise the worker spins until then.
+func TestNextAttemptAtWaitsForTheBlockedHead(t *testing.T) {
+	s := open(t, tempDB(t))
+	enqueue(t, s, "a", 1, t0)
+	c, _ := s.Claim(ctx, t0, time.Minute, never)
+	retry := t0.Add(5 * time.Minute)
+	if err := s.Failed(ctx, c, retry, 10, "down"); err != nil {
+		t.Fatal(err)
+	}
+	enqueue(t, s, "a", 2, t0.Add(time.Second))
+	now := t0.Add(2 * time.Second)
+	if c, _ := s.Claim(ctx, now, time.Minute, never); c != nil {
+		t.Fatal("claimed a row behind a retrying head")
+	}
+	at, ok, err := s.NextAttemptAt(ctx)
+	if err != nil || !ok || !at.Equal(retry) {
+		t.Fatalf("next attempt = %v (ok %v, err %v), want the head's retry at %v", at, ok, err, retry)
+	}
+}
+
+// SQLite caps bound variables (32766 in the pinned driver), so a coalesced
+// claim must not bind one per row.
+func TestCoalescedClaimHasNoRowLimit(t *testing.T) {
+	s := open(t, tempDB(t))
+	const n = 33000
+	if _, err := s.db.Exec(`
+		WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM seq WHERE i < ?)
+		INSERT INTO events (id, stream, subject, kind, summary, transition, created_at)
+		SELECT i, 'a', 'a', 'substantive', 'v' || i, '{"kind":"substantive","state":{}}', 0 FROM seq`, n); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`INSERT INTO outbox (event_id, stream, target, status, next_attempt_at, created_at)
+		SELECT id, 'a', 'bot', 'pending', 0, 0 FROM events`); err != nil {
+		t.Fatal(err)
+	}
+	c, err := s.Claim(ctx, t0, time.Minute, always)
+	if err != nil || c == nil || len(c.Rows) != n {
+		t.Fatalf("coalesced claim of %d rows: err %v", n, err)
+	}
+	if err := s.Delivered(ctx, c, t0); err != nil {
+		t.Fatal(err)
+	}
+	var left int
+	s.db.QueryRow(`SELECT COUNT(*) FROM outbox WHERE status != ?`, Delivered).Scan(&left)
+	if left != 0 {
+		t.Fatalf("%d rows left undelivered", left)
 	}
 }

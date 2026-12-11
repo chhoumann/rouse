@@ -46,30 +46,62 @@ func newRecorder(t *testing.T) *recorder {
 	return r
 }
 
-func TestWorkerRetriesThenCoalescesBacklog(t *testing.T) {
+type rig struct {
+	t   *testing.T
+	s   *store.Store
+	rec *recorder
+	w   *Worker
+	now time.Time
+}
+
+func newRig(t *testing.T, backoffBase time.Duration) *rig {
 	s, err := store.Open(filepath.Join(t.TempDir(), "rouse.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
-	rec := newRecorder(t)
-	bot, _ := target.New("bot", target.Config{Type: "webhook", URL: rec.srv.URL, Coalesce: true})
-	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	w := &Worker{
-		Store: s, Targets: map[string]*target.Target{"bot": bot}, Now: func() time.Time { return now },
-		BackoffBase: time.Second, BackoffMax: time.Minute, Log: slog.New(slog.DiscardHandler),
+	t.Cleanup(func() { s.Close() })
+	r := &rig{t: t, s: s, rec: newRecorder(t), now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	bot, _ := target.New("bot", target.Config{Type: "webhook", URL: r.rec.srv.URL, Coalesce: true})
+	r.w = &Worker{
+		Store: s, Targets: map[string]*target.Target{"bot": bot}, Now: func() time.Time { return r.now },
+		BackoffBase: backoffBase, BackoffMax: time.Hour, Log: slog.New(slog.DiscardHandler),
 	}
-	enqueue := func(status string) {
-		_, err := s.Apply(ctx, now, store.Batch{Updates: []store.Update{{
-			Stream: "route:alerts:cpu", Subject: "cpu", Route: "alerts", Targets: []string{"bot"},
-			Eval: func(prev transition.Snapshot) (transition.Snapshot, []transition.Transition) {
-				return transition.Evaluate(prev, transition.Observation{"status": status}, transition.Policy{EmitInitial: true}, now)
-			},
-		}}})
-		if err != nil {
-			t.Fatal(err)
-		}
+	return r
+}
+
+func (r *rig) enqueue(status string) {
+	_, err := r.s.Apply(ctx, r.now, store.Batch{Updates: []store.Update{{
+		Stream: store.RouteStream("alerts", "cpu"), Subject: "cpu", Route: "alerts", Targets: []string{"bot"},
+		Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
+			return transition.Evaluate(prev, transition.Observation{"status": status}, transition.Policy{EmitInitial: true}, r.now)
+		},
+	}}})
+	if err != nil {
+		r.t.Fatal(err)
 	}
+}
+
+// A new wake joining a coalesced backlog must not reset the backlog's
+// backoff to its first step.
+func TestCoalescedRetryKeepsTheBacklogsBackoff(t *testing.T) {
+	r := newRig(t, time.Minute)
+	r.enqueue("firing")
+	for range 4 {
+		r.w.DeliverOne(ctx)
+		next, _, _ := r.s.NextAttemptAt(ctx)
+		r.now = next
+	}
+	r.enqueue("resolved")
+	r.w.DeliverOne(ctx)
+	next, _, _ := r.s.NextAttemptAt(ctx)
+	if wait := next.Sub(r.now); wait < 8*time.Minute {
+		t.Fatalf("after the 5th failure the backlog waits %s, want at least half of 16m: a new row reset the backoff", wait)
+	}
+}
+
+func TestWorkerRetriesThenCoalescesBacklog(t *testing.T) {
+	r := newRig(t, time.Second)
+	s, rec, w, enqueue := r.s, r.rec, r.w, r.enqueue
 
 	enqueue("firing")
 	if ok, err := w.DeliverOne(ctx); !ok || err != nil {
@@ -84,7 +116,7 @@ func TestWorkerRetriesThenCoalescesBacklog(t *testing.T) {
 	rec.mu.Lock()
 	rec.up = true
 	rec.mu.Unlock()
-	now = now.Add(time.Second)
+	r.now = r.now.Add(time.Second)
 	if ok, err := w.DeliverOne(ctx); !ok || err != nil {
 		t.Fatalf("after recovery: claimed=%v err=%v", ok, err)
 	}
@@ -112,7 +144,6 @@ func TestBackoffIsCappedWithJitter(t *testing.T) {
 			}
 		}
 	}
-	// Doubling a long base must cap, not overflow.
 	long := &Worker{BackoffBase: 10 * time.Second, BackoffMax: time.Hour}
 	if d := long.backoff(31); d < 30*time.Minute || d > time.Hour {
 		t.Fatalf("backoff(31) with a 10s base = %s, want within [30m, 1h]", d)
@@ -125,7 +156,7 @@ func TestUnknownTargetGoesDead(t *testing.T) {
 	now := time.Now()
 	s.Apply(ctx, now, store.Batch{Updates: []store.Update{{
 		Stream: "x", Subject: "x", Targets: []string{"gone"},
-		Eval: func(prev transition.Snapshot) (transition.Snapshot, []transition.Transition) {
+		Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
 			return transition.Evaluate(prev, transition.Observation{"v": 1}, transition.Policy{EmitInitial: true}, now)
 		},
 	}}})

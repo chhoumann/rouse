@@ -2,15 +2,43 @@
 
 rouse wakes AI coding agents when something they wait on changes state. An agent registers a watch in one command and ends its turn. rouse polls GitHub or any JSON endpoint, receives webhooks, and runs a command or posts JSON when a real transition happens. Unchanged polls and duplicate webhooks never wake anyone, and a config filter keeps review-bot noise quiet.
 
-rouse is one static Go binary with an embedded SQLite database. It needs no CGO and cross-compiles to Linux amd64 and arm64.
+rouse is one static Go binary with an embedded SQLite database. It needs no CGO and runs on Linux and macOS, amd64 and arm64.
 
-## Quickstart
+## Install
 
-Build and start the daemon with a target that appends each wake to a JSONL file:
+Download a static binary for `linux/amd64`, `linux/arm64`, `darwin/amd64`, or `darwin/arm64` from [GitHub Releases](https://github.com/chhoumann/rouse/releases), check it against `SHA256SUMS`, and put it on your `PATH`:
+
+```sh
+V=v0.1.0
+OS=$(uname -s | tr '[:upper:]' '[:lower:]')
+ARCH=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
+F=rouse_${V}_${OS}_${ARCH}.tar.gz
+curl -fsSLO "https://github.com/chhoumann/rouse/releases/download/$V/$F"
+curl -fsSL "https://github.com/chhoumann/rouse/releases/download/$V/SHA256SUMS" | grep " $F\$" | shasum -a 256 -c
+tar -xzf "$F" rouse
+sudo install rouse /usr/local/bin/
+```
+
+Or build it with Go 1.26 or later:
 
 ```sh
 go install github.com/chhoumann/rouse/cmd/rouse@latest
+```
 
+`rouse version` prints the installed version.
+
+To teach your coding agent to use rouse, copy [`skills/rouse/SKILL.md`](skills/rouse/SKILL.md) into its skills directory. For Claude Code:
+
+```sh
+mkdir -p ~/.claude/skills/rouse
+curl -fsSL https://raw.githubusercontent.com/chhoumann/rouse/main/skills/rouse/SKILL.md -o ~/.claude/skills/rouse/SKILL.md
+```
+
+## Quickstart
+
+Start the daemon with a target that appends each wake to a JSONL file:
+
+```sh
 mkdir -p ~/.rouse
 cat > ~/.rouse/rouse.yaml <<'EOF'
 targets:

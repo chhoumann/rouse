@@ -22,7 +22,8 @@ const (
 	OriginConfig = "config"
 )
 
-// Watch is a polled subject. Spec is opaque to the store.
+// Watch is a polled subject. Spec is the watch's spec as JSON. The store
+// reads only its ref, in Reconcile.
 type Watch struct {
 	ID         string
 	Subject    string
@@ -66,7 +67,9 @@ func (s *Store) InsertWatch(ctx context.Context, w Watch) (bool, error) {
 // Reconcile makes the database match the config in one transaction. The route
 // table holds exactly routes, keeping the counters of routes that stay. The
 // config watches are exactly watches: a new one is due at now, a kept one
-// keeps its status and snapshot, and one whose subject changed starts over.
+// keeps its status and snapshot, and one whose subject or ref changed starts
+// over. The subject names the kind, but can hide part of the ref, such as an
+// http.json URL's query.
 func (s *Store) Reconcile(ctx context.Context, routes []string, watches []Watch, now time.Time) error {
 	return s.tx(ctx, func(tx *sql.Tx) error {
 		keep, err := json.Marshal(append([]string{}, routes...))
@@ -119,8 +122,8 @@ func (s *Store) Reconcile(ctx context.Context, routes []string, watches []Watch,
 }
 
 func reconcileWatch(ctx context.Context, tx *sql.Tx, w Watch, now time.Time) error {
-	var subject, origin string
-	err := tx.QueryRowContext(ctx, `SELECT subject, origin FROM watches WHERE id = ?`, w.ID).Scan(&subject, &origin)
+	var subject, origin, spec string
+	err := tx.QueryRowContext(ctx, `SELECT subject, origin, spec FROM watches WHERE id = ?`, w.ID).Scan(&subject, &origin, &spec)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		_, err = tx.ExecContext(ctx, `
@@ -132,7 +135,7 @@ func reconcileWatch(ctx context.Context, tx *sql.Tx, w Watch, now time.Time) err
 		return err
 	case origin != OriginConfig:
 		return fmt.Errorf("watch %s: the id belongs to a watch added through the API", w.ID)
-	case subject == w.Subject:
+	case subject == w.Subject && specRef(spec) == specRef(string(w.Spec)):
 		_, err = tx.ExecContext(ctx, `UPDATE watches SET spec = ?, interval_ms = ? WHERE id = ?`,
 			string(w.Spec), w.Interval.Milliseconds(), w.ID)
 		return err
@@ -145,6 +148,14 @@ func reconcileWatch(ctx context.Context, tx *sql.Tx, w Watch, now time.Time) err
 	}
 	_, err = tx.ExecContext(ctx, `DELETE FROM snapshots WHERE stream = ?`, WatchStream(w.ID))
 	return err
+}
+
+func specRef(spec string) string {
+	var s struct {
+		Ref string `json:"ref"`
+	}
+	json.Unmarshal([]byte(spec), &s)
+	return s.Ref
 }
 
 func (s *Store) Watch(ctx context.Context, id string) (Watch, error) {

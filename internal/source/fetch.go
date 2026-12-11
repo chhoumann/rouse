@@ -147,7 +147,7 @@ func (f *Fetcher) Get(ctx context.Context, cache *Cache, url string, header http
 		return nil, false, &RateLimitError{Until: until}
 	}
 	if resp.StatusCode/100 != 2 {
-		return nil, false, &StatusError{URL: shown, Code: resp.StatusCode, Body: excerpt(body, header)}
+		return nil, false, &StatusError{URL: shown, Code: resp.StatusCode, Body: excerpt(body, url, header)}
 	}
 	cache.store(url, entry{etag: resp.Header.Get("ETag"), lastModified: resp.Header.Get("Last-Modified"), body: body})
 	return body, true, nil
@@ -161,20 +161,24 @@ func unwrapURL(err error) error {
 	return err
 }
 
-// excerpt is the start of an error body with every request header value
-// redacted, and the credential after an auth scheme such as "Bearer".
-func excerpt(body []byte, header http.Header) string {
-	s := strings.TrimSpace(string(body[:min(len(body), 200)]))
+// excerpt is the start of the error body for a GET of url with header. The
+// credentials it may quote are redacted: the URL's query and user info,
+// every request header value, and the credential after an auth scheme such
+// as "Bearer". The whole body is redacted before it is cut, so no secret
+// shows in part across the cut.
+func excerpt(body []byte, url string, header http.Header) string {
+	secrets := redact.URLSecrets(url)
 	for name, vs := range header {
 		if protocolHeaders[name] {
 			continue
 		}
 		for _, v := range vs {
 			_, credential, _ := strings.Cut(v, " ")
-			s = redact.Secrets(s, v, credential)
+			secrets = append(secrets, v, credential)
 		}
 	}
-	return s
+	s := redact.Secrets(strings.TrimSpace(string(body)), secrets...)
+	return strings.TrimSpace(s[:min(len(s), 200)])
 }
 
 var protocolHeaders = map[string]bool{"Accept": true, "User-Agent": true, "X-Github-Api-Version": true}

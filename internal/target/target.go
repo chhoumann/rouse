@@ -16,11 +16,9 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"slices"
 	"strconv"
 	"strings"
 	"text/template"
-	"text/template/parse"
 	"time"
 	"unicode"
 
@@ -32,7 +30,9 @@ type Config struct {
 	Type string `json:"type"` // exec | webhook
 	// Command is the exec argv. Command[0] is a literal program. Every other
 	// element is a text/template over the Envelope, such as "{{.Args.session}}"
-	// or "{{.Summary}}". No shell runs.
+	// or "{{.Summary}}". No shell runs. A watch or route must set every arg the
+	// templates read on the path its args take. Read an optional arg with
+	// index, as in {{with index .Args "quiet"}}-q{{end}}.
 	Command []string `json:"command"`
 	// URL and Headers (both expand ${ENV}) and SecretEnv (HMAC-SHA256 signing
 	// key, sent as SignatureHeader: sha256=<hex>) configure a webhook.
@@ -83,7 +83,7 @@ type Target struct {
 	Coalesce    bool
 	MaxAttempts int
 	Timeout     time.Duration
-	argKeys     []string
+	argv        []*template.Template
 	deliver     func(ctx context.Context, payload []byte, env Envelope) error
 }
 
@@ -105,7 +105,7 @@ func New(name string, cfg Config) (*Target, error) {
 	var err error
 	switch cfg.Type {
 	case "exec":
-		t.deliver, t.argKeys, err = execTarget(cfg)
+		t.deliver, t.argv, err = execTarget(cfg)
 	case "webhook":
 		t.deliver, err = webhookTarget(cfg)
 	default:
@@ -117,12 +117,14 @@ func New(name string, cfg Config) (*Target, error) {
 	return t, nil
 }
 
-// ValidateArgs reports an arg the target's command reads that args lacks, so
-// a watch or route without it fails when it is added, not at delivery.
+// ValidateArgs runs the command's templates on args the way Deliver does, so
+// a watch or route missing an arg they read fails when it is added, not at
+// delivery. Only an error at an .Args field counts: the rest of the envelope
+// is known only at delivery.
 func (t *Target) ValidateArgs(args map[string]string) error {
-	for _, key := range t.argKeys {
-		if _, ok := args[key]; !ok {
-			return fmt.Errorf("target %s needs arg %q", t.Name, key)
+	for i, tmpl := range t.argv {
+		if err := tmpl.Execute(io.Discard, Envelope{Args: args}); err != nil && strings.Contains(err.Error(), "at <.Args.") {
+			return fmt.Errorf("target %s: command[%d]: %w", t.Name, i, err)
 		}
 	}
 	return nil
@@ -138,7 +140,7 @@ func (t *Target) Deliver(ctx context.Context, env Envelope) error {
 	return t.deliver(ctx, payload, env)
 }
 
-func execTarget(cfg Config) (func(context.Context, []byte, Envelope) error, []string, error) {
+func execTarget(cfg Config) (func(context.Context, []byte, Envelope) error, []*template.Template, error) {
 	if len(cfg.Command) == 0 {
 		return nil, nil, errors.New("exec needs command")
 	}
@@ -146,14 +148,12 @@ func execTarget(cfg Config) (func(context.Context, []byte, Envelope) error, []st
 		return nil, nil, errors.New("command[0] must be a literal program, not a template")
 	}
 	argv := make([]*template.Template, len(cfg.Command))
-	keys := map[string]bool{}
 	for i, arg := range cfg.Command {
 		tmpl, err := template.New("arg").Option("missingkey=error").Parse(arg)
 		if err != nil {
 			return nil, nil, fmt.Errorf("command[%d]: %w", i, err)
 		}
 		argv[i] = tmpl
-		argKeys(tmpl.Root, keys)
 	}
 	deliver := func(ctx context.Context, payload []byte, env Envelope) error {
 		args := make([]string, len(argv))
@@ -177,56 +177,7 @@ func execTarget(cfg Config) (func(context.Context, []byte, Envelope) error, []st
 		}
 		return nil
 	}
-	sorted := make([]string, 0, len(keys))
-	for k := range keys {
-		sorted = append(sorted, k)
-	}
-	slices.Sort(sorted)
-	return deliver, sorted, nil
-}
-
-// argKeys collects the keys of every .Args.<key> a template reads.
-func argKeys(node parse.Node, keys map[string]bool) {
-	switch n := node.(type) {
-	case *parse.ListNode:
-		if n != nil {
-			for _, c := range n.Nodes {
-				argKeys(c, keys)
-			}
-		}
-	case *parse.PipeNode:
-		if n != nil {
-			for _, c := range n.Cmds {
-				argKeys(c, keys)
-			}
-		}
-	case *parse.ActionNode:
-		argKeys(n.Pipe, keys)
-	case *parse.CommandNode:
-		for _, a := range n.Args {
-			argKeys(a, keys)
-		}
-	case *parse.ChainNode:
-		argKeys(n.Node, keys)
-	case *parse.TemplateNode:
-		argKeys(n.Pipe, keys)
-	case *parse.IfNode:
-		argKeys(n.Pipe, keys)
-		argKeys(n.List, keys)
-		argKeys(n.ElseList, keys)
-	case *parse.RangeNode:
-		argKeys(n.Pipe, keys)
-		argKeys(n.List, keys)
-		argKeys(n.ElseList, keys)
-	case *parse.WithNode:
-		argKeys(n.Pipe, keys)
-		argKeys(n.List, keys)
-		argKeys(n.ElseList, keys)
-	case *parse.FieldNode:
-		if len(n.Ident) >= 2 && n.Ident[0] == "Args" {
-			keys[n.Ident[1]] = true
-		}
-	}
+	return deliver, argv, nil
 }
 
 func envVars(env Envelope) []string {
@@ -266,10 +217,7 @@ func webhookTarget(cfg Config) (func(context.Context, []byte, Envelope) error, e
 		return nil, fmt.Errorf("webhook needs an http(s) url, got %q", redact.URL(rawURL))
 	}
 	shown := redact.URL(rawURL)
-	urlSecrets := []string{rawURL}
-	if u, err := url.Parse(rawURL); err == nil {
-		urlSecrets = append(urlSecrets, u.RawQuery, u.User.String())
-	}
+	urlSecrets := redact.URLSecrets(rawURL)
 	var secret []byte
 	if cfg.SecretEnv != "" {
 		if secret = []byte(os.Getenv(cfg.SecretEnv)); len(secret) == 0 {

@@ -62,8 +62,10 @@ type Policy struct {
 	EmitWhen Match `json:"emit_when,omitempty"`
 	// SuppressWhen, when set and holding, stops a change from waking.
 	SuppressWhen Match `json:"suppress_when,omitempty"`
-	// AutoComplete, when set and holding, marks the subject completed. A first
-	// observation that completes the subject wakes even without EmitInitial.
+	// AutoComplete, when set and holding, marks the subject completed. The
+	// observation that completes the subject always wakes, unless EmitWhen or
+	// SuppressWhen gate it: a first one even without EmitInitial, and a later
+	// one as substantive even when only noisy or quiet fields changed.
 	AutoComplete Match `json:"auto_complete,omitempty"`
 }
 
@@ -138,7 +140,7 @@ func Evaluate(prev Snapshot, next Observation, p Policy, now time.Time) (Snapsho
 			return prev, nil, err
 		}
 		switch {
-		case slices.ContainsFunc(changed, p.substantive):
+		case snap.Completed || slices.ContainsFunc(changed, p.substantive):
 			kind, wake = Substantive, true
 			snap.NoisyWakes = 0
 		case slices.ContainsFunc(changed, p.noisy):

@@ -281,6 +281,25 @@ func TestQuietFieldsNeverWakeAlone(t *testing.T) {
 	}
 }
 
+// The change that completes a subject wakes even when it touches only quiet
+// fields, or noisy ones past their budget.
+func TestCompletionAlwaysWakes(t *testing.T) {
+	for _, field := range []string{"q", "n"} {
+		p := Policy{Noisy: []string{"n"}, Quiet: []string{"q"}, AutoComplete: Match{field: {Equals: ptr("1")}}}
+		base, _ := step(t, Snapshot{}, Observation{"s": "a", "n": 0, "q": 0}, p, t0)
+		done := Observation{"s": "a", "n": 0, "q": 0}
+		done[field] = 1
+		snap, tr := step(t, base, done, p, t0)
+		if !snap.Completed || tr == nil || tr.Kind != Substantive || !tr.Completed {
+			t.Errorf("a change to %s alone that completes: completed=%v transition=%+v, want a substantive completed wake", field, snap.Completed, tr)
+		}
+		p.SuppressWhen = Match{field: {Equals: ptr("1")}}
+		if snap, tr := step(t, base, done, p, t0); !snap.Completed || tr != nil {
+			t.Errorf("suppress_when did not gate the completion wake on %s: completed=%v transition=%+v", field, snap.Completed, tr)
+		}
+	}
+}
+
 func TestNumbersCompareByValue(t *testing.T) {
 	decode := func(s string) any {
 		var v any

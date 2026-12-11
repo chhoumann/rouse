@@ -39,7 +39,7 @@ rouse reads a GitHub token from `GITHUB_TOKEN`, then `GH_TOKEN`, then `gh auth t
 rouse has four primitives. Each one knows nothing about Orca, Lookout, or any other tool. Those integrations are config files in [`examples/`](examples/).
 
 1. **Sources** turn the world into observations, which are maps of named JSON fields. Pollers send conditional requests (`ETag`, `Last-Modified`). A `304 Not Modified` response does no work. A poll's validators are kept only once its result is stored, so a poll that fails part way never hides a change from the next one. Webhook routes authenticate each delivery, dedupe it by its delivery ID when it has one, and extract fields from the payload.
-2. **The transition engine** (`internal/transition`) is a pure function, `Evaluate(prev, next, policy, now)`. It drops ignored list items, fingerprints the result as canonical JSON with SHA-256 (numbers compare by value, so `1` and `1.0` match), and compares it with the stored snapshot. A change to a substantive field always wakes and resets the noisy budget. A change to noisy fields only wakes while the budget lasts (`max_noisy_wakes`, `cooldown`). A change to quiet fields alone never wakes. Predicates can gate wakes (`emit_when`, `suppress_when`) and complete a subject (`auto_complete`). A subject that is already complete on its first observation wakes once.
+2. **The transition engine** (`internal/transition`) is a pure function, `Evaluate(prev, next, policy, now)`. It drops ignored list items, fingerprints the result as canonical JSON with SHA-256 (numbers compare by value, so `1` and `1.0` match), and compares it with the stored snapshot. A change to a substantive field always wakes and resets the noisy budget. A change to noisy fields only wakes while the budget lasts (`max_noisy_wakes`, `cooldown`). A change to quiet fields alone never wakes. Predicates can gate wakes (`emit_when`, `suppress_when`) and complete a subject (`auto_complete`). The change that completes a subject wakes unless a predicate gates it, even on its first observation or when it touched only quiet fields or noisy ones past the budget.
 3. **The store** (`internal/store`) is SQLite in WAL mode. One transaction records the webhook delivery ID, the new snapshot, the audit event, and the outbox rows. A crash leaves either all of them or none.
 4. **The outbox and targets** deliver wakes. The worker leases rows, retries failures with capped exponential backoff and jitter, and marks a row dead after `max_attempts`. Each subject delivers to each target in order. With `coalesce: true`, a backlog (a laptop asleep, a target down) arrives as one wake with the latest state and a list of the earlier transitions. There are two targets: `exec` runs a command with no shell, and `webhook` posts JSON.
 
@@ -54,7 +54,7 @@ rouse has four primitives. Each one knows nothing about Orca, Lookout, or any ot
 
 GitHub states that are still in flight (`queued`, `in_progress`) read as `pending`, so a check that starts running is not a change. `checks_state` rolls the checks up into `none`, `pending`, `success`, `failure`, or `action_required`. The last one means a maintainer must approve CI for a fork PR. One check finishing while `checks_state` stays the same does not wake. The `checks` map rides along when something else wakes. rouse reads every page of check runs, statuses and workflow runs, and keeps only the newest run of each workflow, so a passing re-run replaces a failed run. `reviews` holds each reviewer's latest `APPROVED`, `CHANGES_REQUESTED` or `DISMISSED`. A `COMMENTED` review counts only as a comment, so comment filters apply to it. While GitHub recomputes mergeability, rouse keeps the last known `mergeable_state` rather than waking on `unknown`.
 
-An `http.json` subject drops the URL's query and user info, since those can carry credentials.
+An `http.json` subject drops the URL's query and user info, since those can carry credentials. Poll errors hide them too, even when the server quotes the URL back.
 
 ## CLI
 
@@ -78,7 +78,7 @@ Client commands talk to the daemon over a Unix socket (`$ROUSE_SOCKET`, default 
 
 ## Config
 
-`rouse serve` reads `--config`, or `~/.rouse/rouse.yaml` when it exists. Unknown keys are errors, and the whole file is checked before the daemon touches its database. A second `rouse serve` on the same database exits without changing it. `$ROUSE_HOME` moves `~/.rouse`.
+`rouse serve` reads `--config`, or `~/.rouse/rouse.yaml` when it exists. Unknown keys are errors, and the whole file is checked before the daemon touches its database. A second `rouse serve` on the same database, even through a symlink, exits without changing it. A config watch whose kind or ref changes starts over with a new baseline, even when only the URL query changed. `$ROUSE_HOME` moves `~/.rouse`.
 
 ```yaml
 listen: 127.0.0.1:7979        # TCP for /hooks/* and the token-protected API
@@ -133,13 +133,13 @@ watches:                      # declarative watches, kept in sync with the file
     # headers: {Authorization: "Bearer ${CI_TOKEN}"}   # http.json; config watches expand ${ENV}
 ```
 
-A policy has these keys: `noisy`, `quiet`, `ignore`, `emit_initial` (default `false` for watches and `true` for routes), `max_noisy_wakes` (default 3), `cooldown`, `emit_when`, `suppress_when`, and `auto_complete`. A condition is `{equals: x}`, `{in: [x, y]}`, or `{regex: re}`. Predicate paths read the new fields, and `prev.<field>` reads the previous ones. Auth types are `hmac-sha256`, `bearer`, `header`, and `none`. `none` is allowed only when `listen` is a loopback address. Header credentials are checked before the body is read.
+A policy has these keys: `noisy`, `quiet`, `ignore`, `emit_initial` (default `false` for watches and `true` for routes), `max_noisy_wakes` (default 3), `cooldown`, `emit_when`, `suppress_when`, and `auto_complete`. A condition is `{equals: x}`, `{in: [x, y]}`, or `{regex: re}`. Predicate paths read the new fields, and `prev.<field>` reads the previous ones. A layer's `noisy` takes its fields out of the inherited `quiet`, and the other way round, so `--noisy checks` makes a pull request's checks noisy. Auth types are `hmac-sha256`, `bearer`, `header`, and `none`. `none` is allowed only when `listen` is a loopback address. Header credentials are checked before the body is read.
 
 A delivery with an ID seen within `dedupe_ttl` changes nothing. A delivery without one is always evaluated, and a repeat of the stored state wakes no one, so an alert that fires, resolves and fires again wakes each time. An `hmac-sha256` signature covers the body and not the `delivery_header`, so a captured delivery replayed under a fresh header ID is evaluated again. When the signed payload carries an ID, use `delivery_field` instead.
 
 ## Wake envelope
 
-`exec` targets get the envelope on stdin as one JSON line, and `ROUSE_EVENT_ID`, `ROUSE_SUBJECT`, `ROUSE_WATCH_ID`, `ROUSE_ROUTE`, `ROUSE_TARGET`, `ROUSE_KIND`, `ROUSE_SUMMARY`, `ROUSE_COUNT`, and `ROUSE_ARG_<KEY>` in the environment. The program, `command[0]`, is literal. Other argv elements are Go templates over the envelope, such as `{{.Args.to}}` or `{{.Subject}}`. Put `--` before an operand that comes from the outside, so it cannot read as a flag. `webhook` targets get the envelope as the POST body. A redirect counts as a failed delivery, and errors never quote the target's URL query or credentials.
+`exec` targets get the envelope on stdin as one JSON line, and `ROUSE_EVENT_ID`, `ROUSE_SUBJECT`, `ROUSE_WATCH_ID`, `ROUSE_ROUTE`, `ROUSE_TARGET`, `ROUSE_KIND`, `ROUSE_SUMMARY`, `ROUSE_COUNT`, and `ROUSE_ARG_<KEY>` in the environment. The program, `command[0]`, is literal. Other argv elements are Go templates over the envelope, such as `{{.Args.to}}` or `{{.Subject}}`. Adding a watch or route runs them on its args, and fails if they read an arg it lacks on the path those args take. Read an optional arg with `index`, as in `{{with index .Args "quiet"}}-q{{end}}`. Put `--` before an operand that comes from the outside, so it cannot read as a flag. `webhook` targets get the envelope as the POST body. A redirect counts as a failed delivery, and errors never quote the target's URL query or credentials.
 
 ```json
 {

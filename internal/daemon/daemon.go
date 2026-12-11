@@ -157,12 +157,18 @@ func New(cfg Config, opts Options) (*Daemon, error) {
 }
 
 // lockDB takes an exclusive lock beside the database, so a second daemon on
-// it fails before it changes anything the first one serves.
+// it fails before it changes anything the first one serves. The lock sits
+// beside the database's real path, so a daemon that reaches the database
+// through a symlink finds it too.
 func lockDB(db string) (*os.File, error) {
 	if err := os.MkdirAll(filepath.Dir(db), 0o700); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(db+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	path, err := realPath(db)
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -171,6 +177,17 @@ func lockDB(db string) (*os.File, error) {
 		return nil, fmt.Errorf("another rouse is using %s", db)
 	}
 	return f, nil
+}
+
+// realPath resolves the symlinks in path. A database not created yet has
+// only its directory resolved.
+func realPath(path string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if !errors.Is(err, fs.ErrNotExist) {
+		return resolved, err
+	}
+	dir, err := filepath.EvalSymlinks(filepath.Dir(path))
+	return filepath.Join(dir, filepath.Base(path)), err
 }
 
 // Close releases the database and its lock. Serve closes on its way out.

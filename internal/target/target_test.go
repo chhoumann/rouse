@@ -181,6 +181,27 @@ func TestValidateArgsNamesMissingArgs(t *testing.T) {
 	}
 }
 
+// Only the args a command reads on the path its args take are required. An
+// arg read with index is optional, and the envelope's state is not known yet.
+func TestValidateArgsFollowsTheTemplatePath(t *testing.T) {
+	tg, err := New("t", Config{Type: "exec", Command: []string{"notify",
+		`{{if eq .Args.mode "a"}}{{.Args.a_opt}}{{else}}{{.Args.b_opt}}{{end}}`,
+		`{{with index .Args "quiet"}}-q{{end}}`,
+		"{{.State.state}}",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tg.ValidateArgs(map[string]string{"mode": "a", "a_opt": "1"}); err != nil {
+		t.Fatalf("mode a with a_opt: %v", err)
+	}
+	for args, missing := range map[string]string{"a": "a_opt", "b": "b_opt"} {
+		if err := tg.ValidateArgs(map[string]string{"mode": args}); err == nil || !strings.Contains(err.Error(), strconv.Quote(missing)) {
+			t.Errorf("mode %s without %s: err = %v", args, missing, err)
+		}
+	}
+}
+
 func TestExecOutputIsBounded(t *testing.T) {
 	const spew = 64 << 20
 	t.Setenv("HELPER_SPEW", strconv.Itoa(spew))

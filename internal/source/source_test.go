@@ -470,7 +470,7 @@ func TestPollRefusesRedirectsToAnotherOrigin(t *testing.T) {
 func TestPollErrorsHideCredentials(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprintf(w, "bad auth %s, key %s", r.Header.Get("Authorization"), r.Header.Get("X-Api-Key"))
+		fmt.Fprintf(w, "bad auth %s, key %s for http://%s%s", r.Header.Get("Authorization"), r.Header.Get("X-Api-Key"), r.Host, r.URL)
 	}))
 	defer srv.Close()
 	h := http.Header{"Authorization": {"Bearer t0ken-abc"}, "X-Api-Key": {"k3y-xyz"}}

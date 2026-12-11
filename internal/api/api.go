@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"time"
 
 	"github.com/chhoumann/rouse/internal/transition"
@@ -21,7 +22,9 @@ import (
 // optional so layers can stack: a watch's own policy over the config's
 // defaults for its kind, over the kind's built-in defaults.
 type PolicySpec struct {
-	// Noisy and Quiet replace the inherited field lists. null inherits; [] means none.
+	// Noisy and Quiet replace the inherited field lists. null inherits; [] means
+	// none. A field one of them names leaves the other's inherited list, so
+	// noisy [checks] over a quiet [checks] default makes checks noisy.
 	Noisy []string `json:"noisy"`
 	Quiet []string `json:"quiet"`
 	// Ignore adds to the inherited filters.
@@ -36,11 +39,13 @@ type PolicySpec struct {
 
 func (p PolicySpec) Over(base PolicySpec) PolicySpec {
 	out := base
-	if p.Noisy != nil {
-		out.Noisy = p.Noisy
-	}
-	if p.Quiet != nil {
-		out.Quiet = p.Quiet
+	switch {
+	case p.Noisy != nil && p.Quiet != nil:
+		out.Noisy, out.Quiet = p.Noisy, p.Quiet
+	case p.Noisy != nil:
+		out.Noisy, out.Quiet = p.Noisy, without(base.Quiet, p.Noisy)
+	case p.Quiet != nil:
+		out.Noisy, out.Quiet = without(base.Noisy, p.Quiet), p.Quiet
 	}
 	out.Ignore = append(append([]transition.Filter(nil), base.Ignore...), p.Ignore...)
 	if p.EmitInitial != nil {
@@ -62,6 +67,11 @@ func (p PolicySpec) Over(base PolicySpec) PolicySpec {
 		out.AutoComplete = p.AutoComplete
 	}
 	return out
+}
+
+// without returns a copy of list less the names in drop.
+func without(list, drop []string) []string {
+	return slices.DeleteFunc(slices.Clone(list), func(name string) bool { return slices.Contains(drop, name) })
 }
 
 // Policy resolves the spec into a validated engine policy. Unset fields take

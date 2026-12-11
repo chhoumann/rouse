@@ -27,6 +27,7 @@ import (
 	"github.com/chhoumann/rouse/internal/api"
 	"github.com/chhoumann/rouse/internal/fakegithub"
 	"github.com/chhoumann/rouse/internal/target"
+	"github.com/chhoumann/rouse/internal/transition"
 )
 
 type wakeRecorder struct {
@@ -84,6 +85,8 @@ type harness struct {
 	d      *Daemon
 	client *api.Client
 	base   string
+	// stop shuts the daemon down and waits for it. Cleanup calls it too.
+	stop func()
 }
 
 // shortSocketDir works around macOS's 104-byte cap on Unix socket paths;
@@ -103,7 +106,13 @@ func quiet() Options {
 
 func start(t *testing.T, cfgYAML string) *harness {
 	t.Helper()
-	dir := t.TempDir()
+	return startIn(t, t.TempDir(), cfgYAML, quiet())
+}
+
+// startIn serves cfgYAML with its database in dir, so a second call on the
+// same dir restarts rouse on the same database.
+func startIn(t *testing.T, dir, cfgYAML string, opts Options) *harness {
+	t.Helper()
 	cfgYAML += fmt.Sprintf("\ndb: %s\nunix_socket: %s\nlisten: 127.0.0.1:0\n", filepath.Join(dir, "rouse.db"), filepath.Join(shortSocketDir(t), "s"))
 	path := filepath.Join(dir, "rouse.yaml")
 	if err := os.WriteFile(path, []byte(cfgYAML), 0o600); err != nil {
@@ -113,7 +122,7 @@ func start(t *testing.T, cfgYAML string) *harness {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d, err := New(cfg, quiet())
+	d, err := New(cfg, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,13 +132,32 @@ func start(t *testing.T, cfgYAML string) *harness {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- d.Serve(ctx) }()
-	t.Cleanup(func() {
+	stop := sync.OnceFunc(func() {
 		cancel()
 		if err := <-done; err != nil {
 			t.Errorf("serve: %v", err)
 		}
 	})
-	return &harness{t: t, d: d, client: api.NewClient("", "", cfg.UnixSocket), base: "http://" + d.HTTPAddr()}
+	t.Cleanup(stop)
+	return &harness{t: t, d: d, client: api.NewClient("", "", cfg.UnixSocket), base: "http://" + d.HTTPAddr(), stop: stop}
+}
+
+// syncBuffer is a log sink a test can read while the daemon writes to it.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 // events lists a subject's events oldest first.
@@ -716,7 +744,8 @@ func testConfig(t *testing.T) Config {
 }
 
 // A second `rouse serve` on a live daemon's database must fail before it
-// prunes or rewrites anything the live one serves.
+// prunes or rewrites anything the live one serves, also when it reaches the
+// database through a symlink.
 func TestSecondServeLeavesTheLiveDaemonAlone(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`{"s":1}`)) }))
 	defer srv.Close()
@@ -726,13 +755,163 @@ targets:
 watches:
   - {id: keep, kind: http.json, ref: %s, fields: {s: s}, target: a}
 `, srv.URL))
-	cfg := testConfig(t)
-	cfg.DB = h.d.cfg.DB
-	if _, err := New(cfg, quiet()); err == nil || !strings.Contains(err.Error(), "another rouse") {
-		t.Fatalf("second daemon on a live database: err = %v", err)
+	db := h.d.cfg.DB
+	fileLink := filepath.Join(filepath.Dir(db), "link.db")
+	dirLink := filepath.Join(t.TempDir(), "dir")
+	if err := os.Symlink(db, fileLink); err != nil {
+		t.Fatal(err)
 	}
-	if w := h.get("keep"); w.ID != "keep" || w.Status != "active" {
-		t.Fatalf("the live daemon's config watch is gone: %+v", w)
+	if err := os.Symlink(filepath.Dir(db), dirLink); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{db, fileLink, filepath.Join(dirLink, "rouse.db")} {
+		cfg := testConfig(t)
+		cfg.DB = path
+		d, err := New(cfg, quiet())
+		if err == nil {
+			d.Close()
+		}
+		if err == nil || !strings.Contains(err.Error(), "another rouse") {
+			t.Errorf("second daemon on the live database as %s: err = %v", path, err)
+		}
+		if w := h.get("keep"); w.ID != "keep" || w.Status != "active" {
+			t.Fatalf("after a second daemon on %s, the live daemon's config watch is gone: %+v", path, w)
+		}
+	}
+}
+
+// A config watch retargeted in its URL query alone keeps its redacted
+// subject, but watches something else, so it starts over.
+func TestConfigWatchRetargetedInItsQueryStartsOver(t *testing.T) {
+	var mu sync.Mutex
+	builds := map[string]string{"17": "passed", "18": "building"}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		fmt.Fprintf(w, `{"status":%q}`, builds[r.URL.Query().Get("id")])
+	}))
+	defer srv.Close()
+	config := func(build string) string {
+		return fmt.Sprintf(`
+targets:
+  a: {type: exec, command: ["true"]}
+watches:
+  - id: build
+    kind: http.json
+    ref: %s/build?id=%s
+    fields: {status: status}
+    target: a
+    interval: 20ms
+    policy: {auto_complete: {status: {in: [passed]}}}
+`, srv.URL, build)
+	}
+	dir := t.TempDir()
+	h := startIn(t, dir, config("17"), quiet())
+	eventually(t, "build 17 to complete", func() bool { return h.get("build").Status == "completed" })
+	subject := h.get("build").Subject
+	h.stop()
+
+	h = startIn(t, dir, config("18"), quiet())
+	if w := h.get("build"); w.Status != "active" || w.Subject != subject {
+		t.Fatalf("retargeted from build 17 to build 18: status %s, subject %s, want active on %s", w.Status, w.Subject, subject)
+	}
+	h.polled("build")
+	if w := h.get("build"); w.Status != "active" {
+		t.Fatalf("build 18 is still building, but its first poll left the watch %s", w.Status)
+	}
+	mu.Lock()
+	builds["18"] = "passed"
+	mu.Unlock()
+	eventually(t, "build 18 to complete", func() bool { return h.get("build").Status == "completed" })
+	wantEvents(t, h.events(subject),
+		"initial: "+subject+": first observation (completed)",
+		"substantive: "+subject+": status building -> passed (completed)",
+	)
+}
+
+// An upstream error that echoes the signed request URL must not put the
+// signature into the stored error or the log.
+func TestPollErrorEchoingTheURLHidesItsQuery(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprintf(w, "forbidden for http://%s%s (query %s)", r.Host, r.URL, r.URL.RawQuery)
+	}))
+	defer srv.Close()
+	var logs syncBuffer
+	opts := quiet()
+	opts.Log = slog.New(slog.NewTextHandler(&logs, nil))
+	h := startIn(t, t.TempDir(), "targets:\n  a: {type: exec, command: [\"true\"]}\n", opts)
+	w := h.watch(api.WatchSpec{Kind: "http.json", Ref: srv.URL + "/status?sig=topsecret", Fields: map[string]string{"s": "s"}, Target: "a", Interval: "20ms"})
+	eventually(t, "a failed poll", func() bool { return h.get(w.ID).LastError != "" })
+
+	stored, err := h.d.store.Watch(context.Background(), w.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stored.LastError, "403 forbidden for") || strings.Contains(stored.LastError, "topsecret") {
+		t.Errorf("last_error in the database: %q", stored.LastError)
+	}
+	if log := logs.String(); !strings.Contains(log, "poll failed") || strings.Contains(log, "topsecret") {
+		t.Errorf("log:\n%s", log)
+	}
+}
+
+// A completion condition on a quiet field completes the watch with a wake,
+// though a quiet change alone never wakes.
+func TestCompleteWhenOnAQuietFieldWakes(t *testing.T) {
+	gh := fakegithub.New()
+	defer gh.Close()
+	gh.SetPR("acme/app#12", func(p *fakegithub.PR) {
+		p.HeadSHA = "a1"
+		p.CheckRuns = []fakegithub.Check{{Name: "lint", Status: "in_progress"}, {Name: "test", Status: "in_progress"}}
+	})
+	agent := newWakeRecorder(t)
+	t.Setenv("GITHUB_TOKEN", "test-token")
+	h := start(t, fmt.Sprintf("github_api_url: %s\ntargets:\n  agent: {type: webhook, url: %s}\n", gh.URL, agent.srv.URL))
+	w := h.watch(api.WatchSpec{Kind: "github.pr", Ref: "acme/app#12", Target: "agent", Interval: "20ms",
+		Policy: api.PolicySpec{AutoComplete: transition.Match{"checks.lint": {In: []string{"success"}}}}})
+	h.polled(w.ID)
+
+	gh.SetPR("acme/app#12", func(p *fakegithub.PR) {
+		p.CheckRuns[0] = fakegithub.Check{Name: "lint", Status: "completed", Conclusion: "success"}
+	})
+	eventually(t, "the watch to complete", func() bool { return h.get(w.ID).Status == "completed" })
+	wantEvents(t, h.events("github.pr:acme/app#12"), "substantive: github.pr:acme/app#12: checks changed (completed)")
+	eventually(t, "the completion wake", func() bool { return len(agent.got()) == 1 })
+	if wake := agent.got()[0]; !wake.Completed || transition.String(wake.State["checks_state"]) != "pending" {
+		t.Fatalf("wake = %+v", wake)
+	}
+}
+
+// Making checks noisy on a pull request moves it out of the kind's quiet
+// default instead of clashing with it. One policy naming a field both noisy
+// and quiet is still an error.
+func TestNoisyChecksOverrideTheQuietDefault(t *testing.T) {
+	gh := fakegithub.New()
+	defer gh.Close()
+	gh.SetPR("acme/app#13", func(p *fakegithub.PR) {
+		p.HeadSHA = "a1"
+		p.CheckRuns = []fakegithub.Check{{Name: "lint", Status: "in_progress"}, {Name: "test", Status: "in_progress"}}
+	})
+	t.Setenv("GITHUB_TOKEN", "test-token")
+	h := start(t, fmt.Sprintf("github_api_url: %s\ntargets:\n  a: {type: exec, command: [\"true\"]}\n", gh.URL))
+	spec := api.WatchSpec{Kind: "github.pr", Ref: "acme/app#13", Target: "a", Interval: "20ms", Policy: api.PolicySpec{Noisy: []string{"checks"}}}
+	var w api.Watch
+	if err := h.client.Do(context.Background(), "POST", "/api/v1/watches", nil, spec, &w); err != nil {
+		t.Fatalf("noisy checks on a pull request: %v", err)
+	}
+	h.polled(w.ID)
+	gh.SetPR("acme/app#13", func(p *fakegithub.PR) {
+		p.CheckRuns[0] = fakegithub.Check{Name: "lint", Status: "completed", Conclusion: "success"}
+	})
+	h.polled(w.ID)
+	wantEvents(t, h.events("github.pr:acme/app#13"), "noisy: github.pr:acme/app#13: checks changed (noisy wake 1)")
+
+	spec.Policy.Quiet = []string{"checks"}
+	err := h.client.Do(context.Background(), "POST", "/api/v1/watches", nil, spec, nil)
+	var apiErr *api.APIError
+	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusBadRequest || !strings.Contains(apiErr.Message, "both noisy and quiet") {
+		t.Fatalf("checks both noisy and quiet in one policy: err = %v, want 400", err)
 	}
 }
 

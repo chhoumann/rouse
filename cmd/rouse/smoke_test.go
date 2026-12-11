@@ -219,6 +219,9 @@ targets:
 	if out := must("unwatch", cleared.ID, "--json"); !strings.Contains(out, `"removed": true`) {
 		t.Fatalf("unwatch --json = %q", out)
 	}
+	if out := must("watch", "pr", "acme/app#1", "--target", "wake", "--noisy", "checks"); !strings.Contains(out, "watching github.pr:acme/app#1") {
+		t.Fatalf("watch pr --noisy checks output = %q", out)
+	}
 	if out := must("version"); !strings.HasPrefix(out, "rouse ") {
 		t.Fatalf("version output = %q", out)
 	}

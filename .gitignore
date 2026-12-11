@@ -1,0 +1,23 @@
+# Binaries
+/rouse
+*.exe
+*.out
+*.test
+
+# Coverage & profiles
+coverage.*
+*.prof
+
+# Local SQLite databases
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+
+# Local config / env
+.env
+.env.*
+.audit/
+.DS_Store

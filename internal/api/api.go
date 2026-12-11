@@ -1,0 +1,269 @@
+// Package api holds the control API's wire types and its client. The daemon
+// serves it under /api/v1 on a Unix socket, or over HTTP with a bearer token.
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"slices"
+	"time"
+
+	"github.com/chhoumann/rouse/internal/transition"
+)
+
+// PolicySpec is a transition policy as users write it. Every field is
+// optional so layers can stack: a watch's own policy over the config's
+// defaults for its kind, over the kind's built-in defaults.
+type PolicySpec struct {
+	// Noisy and Quiet replace the inherited field lists. null inherits; [] means
+	// none. A field one of them names leaves the other's inherited list, so
+	// noisy [checks] over a quiet [checks] default makes checks noisy.
+	Noisy []string `json:"noisy"`
+	Quiet []string `json:"quiet"`
+	// Ignore adds to the inherited filters.
+	Ignore        []transition.Filter `json:"ignore,omitempty"`
+	EmitInitial   *bool               `json:"emit_initial,omitempty"`
+	MaxNoisyWakes *int                `json:"max_noisy_wakes,omitempty"`
+	Cooldown      string              `json:"cooldown,omitempty"`
+	EmitWhen      transition.Match    `json:"emit_when,omitempty"`
+	SuppressWhen  transition.Match    `json:"suppress_when,omitempty"`
+	AutoComplete  transition.Match    `json:"auto_complete,omitempty"`
+}
+
+func (p PolicySpec) Over(base PolicySpec) PolicySpec {
+	out := base
+	switch {
+	case p.Noisy != nil && p.Quiet != nil:
+		out.Noisy, out.Quiet = p.Noisy, p.Quiet
+	case p.Noisy != nil:
+		out.Noisy, out.Quiet = p.Noisy, without(base.Quiet, p.Noisy)
+	case p.Quiet != nil:
+		out.Noisy, out.Quiet = without(base.Noisy, p.Quiet), p.Quiet
+	}
+	out.Ignore = append(append([]transition.Filter(nil), base.Ignore...), p.Ignore...)
+	if p.EmitInitial != nil {
+		out.EmitInitial = p.EmitInitial
+	}
+	if p.MaxNoisyWakes != nil {
+		out.MaxNoisyWakes = p.MaxNoisyWakes
+	}
+	if p.Cooldown != "" {
+		out.Cooldown = p.Cooldown
+	}
+	if p.EmitWhen != nil {
+		out.EmitWhen = p.EmitWhen
+	}
+	if p.SuppressWhen != nil {
+		out.SuppressWhen = p.SuppressWhen
+	}
+	if p.AutoComplete != nil {
+		out.AutoComplete = p.AutoComplete
+	}
+	return out
+}
+
+// without returns a copy of list less the names in drop.
+func without(list, drop []string) []string {
+	return slices.DeleteFunc(slices.Clone(list), func(name string) bool { return slices.Contains(drop, name) })
+}
+
+// Policy resolves the spec into a validated engine policy. Unset fields take
+// their zero value, so resolve a spec layered over complete defaults.
+func (p PolicySpec) Policy() (transition.Policy, error) {
+	out := transition.Policy{
+		Noisy:        p.Noisy,
+		Quiet:        p.Quiet,
+		Ignore:       p.Ignore,
+		EmitWhen:     p.EmitWhen,
+		SuppressWhen: p.SuppressWhen,
+		AutoComplete: p.AutoComplete,
+	}
+	if p.EmitInitial != nil {
+		out.EmitInitial = *p.EmitInitial
+	}
+	if p.MaxNoisyWakes != nil {
+		out.MaxNoisyWakes = *p.MaxNoisyWakes
+	}
+	if p.Cooldown != "" {
+		d, err := time.ParseDuration(p.Cooldown)
+		if err != nil {
+			return out, fmt.Errorf("cooldown: %w", err)
+		}
+		out.Cooldown = d
+	}
+	return out, out.Validate()
+}
+
+type WatchSpec struct {
+	// ID is chosen by the daemon for API watches and required for config watches.
+	ID string `json:"id,omitempty"`
+	// Kind is github.pr, github.issue, github.run or http.json.
+	Kind string `json:"kind"`
+	// Ref is owner/repo#number for GitHub kinds, a URL for http.json.
+	Ref    string            `json:"ref"`
+	Target string            `json:"target"`
+	Args   map[string]string `json:"args,omitempty"`
+	// Interval between polls, such as "60s". Default 60s.
+	Interval string `json:"interval,omitempty"`
+	// Fields (http.json) maps field names to dot paths in the response.
+	Fields map[string]string `json:"fields,omitempty"`
+	// Headers (http.json) are sent with each poll. Values expand ${ENV} only
+	// in watches the config file declares. API watches send them as written,
+	// so an API client cannot read the daemon's environment.
+	Headers map[string]string `json:"headers,omitempty"`
+	// OnceDone completes the watch at the kind's terminal state (merged or
+	// closed PR, closed issue, completed run) unless the policy sets auto_complete.
+	OnceDone bool       `json:"once_done,omitempty"`
+	Policy   PolicySpec `json:"policy"`
+}
+
+type Watch struct {
+	ID         string    `json:"id"`
+	Subject    string    `json:"subject"`
+	Status     string    `json:"status"`
+	Origin     string    `json:"origin"`
+	Spec       WatchSpec `json:"spec"`
+	NextPollAt time.Time `json:"next_poll_at,omitzero"`
+	LastPollAt time.Time `json:"last_poll_at,omitzero"`
+	LastError  string    `json:"last_error,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
+}
+
+type Event struct {
+	ID         int64           `json:"id"`
+	Subject    string          `json:"subject"`
+	WatchID    string          `json:"watch_id,omitempty"`
+	Route      string          `json:"route,omitempty"`
+	Kind       string          `json:"kind"`
+	Summary    string          `json:"summary"`
+	Transition json.RawMessage `json:"transition"`
+	CreatedAt  time.Time       `json:"created_at"`
+}
+
+type OutboxRow struct {
+	ID            int64     `json:"id"`
+	EventID       int64     `json:"event_id"`
+	Subject       string    `json:"subject"`
+	Target        string    `json:"target"`
+	Status        string    `json:"status"`
+	Attempts      int       `json:"attempts"`
+	NextAttemptAt time.Time `json:"next_attempt_at,omitzero"`
+	LastError     string    `json:"last_error,omitempty"`
+	Summary       string    `json:"summary"`
+	CreatedAt     time.Time `json:"created_at"`
+	DeliveredAt   time.Time `json:"delivered_at,omitzero"`
+}
+
+type Route struct {
+	Name           string    `json:"name"`
+	Path           string    `json:"path"`
+	Targets        []string  `json:"targets"`
+	Fold           bool      `json:"fold,omitempty"`
+	Deliveries     int64     `json:"deliveries"`
+	Duplicates     int64     `json:"duplicates"`
+	LastDeliveryAt time.Time `json:"last_delivery_at,omitzero"`
+}
+
+type Status struct {
+	Version   string         `json:"version"`
+	StartedAt time.Time      `json:"started_at"`
+	DB        string         `json:"db"`
+	Listen    string         `json:"listen,omitempty"`
+	Socket    string         `json:"socket,omitempty"`
+	Targets   []string       `json:"targets"`
+	Routes    int            `json:"routes"`
+	Watches   map[string]int `json:"watches"`
+	Outbox    map[string]int `json:"outbox"`
+	Events    int            `json:"events"`
+}
+
+type Error struct {
+	Error string `json:"error"`
+}
+
+type Client struct {
+	base     string
+	token    string
+	endpoint string
+	http     *http.Client
+}
+
+// NewClient talks to baseURL with token when baseURL is set, else to the
+// daemon's Unix socket.
+func NewClient(baseURL, token, socket string) *Client {
+	if baseURL != "" {
+		return &Client{base: baseURL, token: token, endpoint: baseURL, http: &http.Client{Timeout: 30 * time.Second}}
+	}
+	tr := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "unix", socket)
+	}}
+	return &Client{base: "http://rouse", endpoint: socket, http: &http.Client{Transport: tr, Timeout: 30 * time.Second}}
+}
+
+type APIError struct {
+	Code    int
+	Message string
+}
+
+func (e *APIError) Error() string { return e.Message }
+
+// Do sends in (if non-nil) as JSON and decodes the response into out (if non-nil).
+func (c *Client) Do(ctx context.Context, method, path string, query url.Values, in, out any) error {
+	var body io.Reader
+	if in != nil {
+		b, err := json.Marshal(in)
+		if err != nil {
+			return err
+		}
+		body = bytes.NewReader(b)
+	}
+	u := c.base + path
+	if len(query) > 0 {
+		u += "?" + query.Encode()
+	}
+	req, err := http.NewRequestWithContext(ctx, method, u, body)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		var uerr *url.Error
+		if errors.As(err, &uerr) {
+			err = uerr.Err
+		}
+		return fmt.Errorf("cannot reach the rouse daemon at %s (is rouse serve running?): %w", c.endpoint, err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode/100 != 2 {
+		var e Error
+		if json.Unmarshal(data, &e) != nil || e.Error == "" {
+			e.Error = resp.Status
+		}
+		return &APIError{Code: resp.StatusCode, Message: e.Error}
+	}
+	if out == nil || len(data) == 0 {
+		return nil
+	}
+	return json.Unmarshal(data, out)
+}
+
+func IsNotFound(err error) bool {
+	var e *APIError
+	return errors.As(err, &e) && e.Code == http.StatusNotFound
+}

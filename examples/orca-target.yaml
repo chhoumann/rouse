@@ -1,0 +1,27 @@
+# Wake an Orca agent by sending it a message.
+#
+# This assumes the `orca orchestration send` CLI as of December 2026. Its
+# default --type is status, and status never wakes, so the command sends
+# --type handoff. --to takes bot:<name>, run:<id> or dispatch:<id>. The wake
+# envelope (one JSON line) arrives on stdin and becomes the message body.
+#
+#   rouse watch pr acme/app#7 --target orca --arg to=bot:<name> --once-done
+
+targets:
+  orca:
+    type: exec
+    command:
+      - orca
+      - orchestration
+      - send
+      - --to
+      - "{{.Args.to}}"
+      - --type
+      - handoff
+      - --subject
+      - "rouse: {{.Summary}}"
+      - --body-file
+      - "-"
+    timeout: 30s
+    # A session that was offline gets one message with the latest state.
+    coalesce: true

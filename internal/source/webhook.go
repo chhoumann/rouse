@@ -1,0 +1,182 @@
+package source
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"strings"
+	"text/template"
+
+	"github.com/chhoumann/rouse/internal/transition"
+)
+
+type RouteSpec struct {
+	Auth Auth `json:"auth"`
+	// DeliveryHeader names a header with a unique delivery ID, such as
+	// X-GitHub-Delivery, and DeliveryField a dot path to one in the payload.
+	// A delivery whose ID was seen within dedupe_ttl changes nothing. Without
+	// an ID a delivery is always evaluated, and one that repeats the stored
+	// state wakes no one. An hmac-sha256 signature covers the body, not a
+	// header, so prefer DeliveryField when the signed payload carries an ID:
+	// a captured delivery replayed under a fresh header ID is evaluated again.
+	DeliveryHeader string `json:"delivery_header"`
+	DeliveryField  string `json:"delivery_field"`
+	// Items is a dot path to an array whose elements are each one observation
+	// (Alertmanager's "alerts"). Empty means the payload is one observation.
+	Items string `json:"items"`
+	// Match drops items it does not hold for.
+	Match transition.Match `json:"match"`
+	// Subject is a text/template over the item, such as "{{.rule}}:{{.subject}}".
+	Subject string `json:"subject"`
+	// Fields maps observation field names to dot paths in the item.
+	Fields map[string]string `json:"fields"`
+}
+
+// Auth verifies a delivery.
+//
+//	hmac-sha256  Header holds hex HMAC-SHA256 of the body, after Prefix (such as "sha256=")
+//	bearer       Authorization: Bearer <secret>
+//	header       Header holds the secret itself
+//	none         no check; allowed only when the TCP listener is loopback
+type Auth struct {
+	Type      string `json:"type"`
+	Header    string `json:"header"`
+	Prefix    string `json:"prefix"`
+	SecretEnv string `json:"secret_env"`
+}
+
+type Route struct {
+	spec    RouteSpec
+	secret  []byte
+	subject *template.Template
+}
+
+type Item struct {
+	Subject     string
+	Observation transition.Observation
+}
+
+var ErrUnauthorized = errors.New("unauthorized")
+
+// NewRoute validates spec and reads its secret from the environment.
+func NewRoute(spec RouteSpec) (*Route, error) {
+	r := &Route{spec: spec}
+	switch spec.Auth.Type {
+	case "none":
+	case "hmac-sha256", "header":
+		if spec.Auth.Header == "" {
+			return nil, fmt.Errorf("auth %s needs header", spec.Auth.Type)
+		}
+		fallthrough
+	case "bearer":
+		if spec.Auth.SecretEnv == "" {
+			return nil, fmt.Errorf("auth %s needs secret_env", spec.Auth.Type)
+		}
+		r.secret = []byte(os.Getenv(spec.Auth.SecretEnv))
+		if len(r.secret) == 0 {
+			return nil, fmt.Errorf("auth secret: $%s is empty", spec.Auth.SecretEnv)
+		}
+	default:
+		return nil, fmt.Errorf("auth type must be hmac-sha256, bearer, header or none, got %q", spec.Auth.Type)
+	}
+	if spec.DeliveryHeader != "" && spec.DeliveryField != "" {
+		return nil, errors.New("set delivery_header or delivery_field, not both")
+	}
+	if spec.Subject == "" {
+		return nil, errors.New("subject is required")
+	}
+	if len(spec.Fields) == 0 {
+		return nil, errors.New("fields are required")
+	}
+	if err := spec.Match.Validate(); err != nil {
+		return nil, fmt.Errorf("match: %w", err)
+	}
+	tmpl, err := template.New("subject").Option("missingkey=error").Parse(spec.Subject)
+	if err != nil {
+		return nil, fmt.Errorf("subject: %w", err)
+	}
+	r.subject = tmpl
+	return r, nil
+}
+
+// Open reports whether the route accepts deliveries without credentials.
+func (r *Route) Open() bool { return r.spec.Auth.Type == "none" }
+
+// Authorize checks credentials sent in headers (bearer, header) in constant
+// time, so a bad one is refused before the body is read.
+func (r *Route) Authorize(h http.Header) error {
+	ok := true
+	switch r.spec.Auth.Type {
+	case "bearer":
+		got, found := strings.CutPrefix(h.Get("Authorization"), "Bearer ")
+		ok = found && subtle.ConstantTimeCompare([]byte(got), r.secret) == 1
+	case "header":
+		ok = subtle.ConstantTimeCompare([]byte(h.Get(r.spec.Auth.Header)), r.secret) == 1
+	}
+	if !ok {
+		return ErrUnauthorized
+	}
+	return nil
+}
+
+// Verify checks an hmac-sha256 signature over body in constant time.
+func (r *Route) Verify(h http.Header, body []byte) error {
+	if r.spec.Auth.Type != "hmac-sha256" {
+		return nil
+	}
+	got, found := strings.CutPrefix(h.Get(r.spec.Auth.Header), r.spec.Auth.Prefix)
+	sig, err := hex.DecodeString(got)
+	mac := hmac.New(sha256.New, r.secret)
+	mac.Write(body)
+	if !found || err != nil || !hmac.Equal(sig, mac.Sum(nil)) {
+		return ErrUnauthorized
+	}
+	return nil
+}
+
+// DeliveryID is the delivery's ID for dedupe, or "" when it has none.
+func (r *Route) DeliveryID(h http.Header, doc any) string {
+	switch {
+	case r.spec.DeliveryHeader != "":
+		if id := h.Get(r.spec.DeliveryHeader); id != "" {
+			return "header:" + id
+		}
+	case r.spec.DeliveryField != "":
+		if v, ok := transition.Lookup(doc, r.spec.DeliveryField); ok && transition.String(v) != "" {
+			return "field:" + transition.String(v)
+		}
+	}
+	return ""
+}
+
+func (r *Route) Items(doc any) ([]Item, error) {
+	items := []any{doc}
+	if r.spec.Items != "" {
+		v, _ := transition.Lookup(doc, r.spec.Items)
+		list, ok := v.([]any)
+		if !ok {
+			return nil, fmt.Errorf("items: %q is not an array", r.spec.Items)
+		}
+		items = list
+	}
+	var out []Item
+	for i, item := range items {
+		if len(r.spec.Match) > 0 && !r.spec.Match.Holds(item) {
+			continue
+		}
+		var b strings.Builder
+		if err := r.subject.Execute(&b, item); err != nil {
+			return nil, fmt.Errorf("item %d: subject: %w", i, err)
+		}
+		if b.Len() == 0 {
+			return nil, fmt.Errorf("item %d: subject is empty", i)
+		}
+		out = append(out, Item{Subject: b.String(), Observation: Extract(item, r.spec.Fields)})
+	}
+	return out, nil
+}

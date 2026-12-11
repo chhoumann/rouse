@@ -1,0 +1,55 @@
+# Route Lookout alerts to a triage bot.
+#
+# The payload keys (rule, subject, status, severity, value, reminder) and the
+# X-Lookout-Signature and X-Lookout-Delivery headers are assumptions about
+# how your Lookout webhook is set up. Match them to your Lookout config. A
+# payload might look like:
+#
+#   {"rule": "high-cpu", "subject": "web-1", "status": "firing",
+#    "severity": "page", "value": 97.2, "reminder": 3}
+#
+# rouse listens on loopback, so Lookout on this host POSTs to
+# http://127.0.0.1:7979/hooks/lookout. For Lookout on another host, put a
+# reverse proxy in front of rouse, or listen on an address that host reaches.
+#
+# The signature covers the body, not the delivery header. If Lookout puts a
+# delivery ID in the payload, use delivery_field: <path> instead, so a
+# replayed delivery cannot pass under a fresh header ID.
+#
+# Each rule:subject pair is its own subject. The bot wakes when an alert
+# starts firing and when something that fired resolves. Reminders for a
+# still-firing alert change only noisy fields, and the cap of 0 keeps them
+# silent. A flap (firing, resolved, firing) wakes on each real change.
+
+listen: 127.0.0.1:7979
+
+targets:
+  bot:
+    type: webhook
+    url: https://bot.example.com/rouse
+    secret_env: BOT_WAKE_SECRET
+
+routes:
+  - name: lookout
+    auth:
+      type: hmac-sha256
+      header: X-Lookout-Signature
+      prefix: "sha256="
+      secret_env: LOOKOUT_WEBHOOK_SECRET
+    delivery_header: X-Lookout-Delivery
+    subject: "{{.rule}}:{{.subject}}"
+    fields:
+      status: status
+      severity: severity
+      value: value
+      reminder: reminder
+    targets: [bot]
+    policy:
+      noisy: [value, reminder]
+      max_noisy_wakes: 0
+      emit_when:
+        status: {in: [firing, resolved]}
+      # "resolved" for something that never fired is not news.
+      suppress_when:
+        status: {equals: resolved}
+        prev.status: {in: [ok, ""]}

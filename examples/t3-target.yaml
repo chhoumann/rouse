@@ -1,0 +1,25 @@
+# Wake a T3 Code thread.
+#
+# rouse knows nothing about T3 Code. Point one of the two core targets at
+# whatever resumes a thread in your setup: an HTTP endpoint, or a script.
+#
+#   rouse watch pr acme/app#7 --target t3 --arg thread=<thread id>
+
+targets:
+  # An HTTP endpoint that accepts the wake envelope as JSON.
+  t3:
+    type: webhook
+    url: ${T3_WAKE_URL}
+    headers:
+      Authorization: Bearer ${T3_TOKEN}
+    # Lets the receiver verify the body: X-Rouse-Signature: sha256=<hex HMAC>.
+    secret_env: T3_WAKE_SECRET
+    coalesce: true
+
+  # Or a local script that reads the envelope on stdin. ROUSE_ARG_THREAD,
+  # ROUSE_SUMMARY and the other ROUSE_* variables are set for it. The `--`
+  # keeps a thread ID that starts with a dash from reading as a flag.
+  t3-script:
+    type: exec
+    command: [/usr/local/bin/t3-wake, --, "{{.Args.thread}}"]
+    coalesce: true

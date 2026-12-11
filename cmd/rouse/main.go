@@ -1,0 +1,187 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"runtime/debug"
+	"syscall"
+
+	"github.com/chhoumann/rouse/internal/daemon"
+)
+
+// version is set at build time with -ldflags "-X main.version=v1.2.3".
+var version = "dev"
+
+const usage = `rouse: wake agents on state transitions, not polls.
+
+Usage:
+  rouse serve [--config rouse.yaml] [--listen addr] [--unix-socket path] [--db path]
+  rouse watch pr <owner/repo#number> --target <name> [options]
+  rouse watch issue <owner/repo#number> --target <name> [options]
+  rouse watch run <owner/repo#run_id> --target <name> [options]
+  rouse watch http <url> --field <name=path>... --target <name> [options]
+  rouse list | status | routes [--json]
+  rouse unwatch <id> [--json]
+  rouse events [--subject <subject>] [--limit N] [--json]
+  rouse outbox [list] [--status S] [--limit N] [--json]
+  rouse outbox retry <id> [--json]
+  rouse version | help
+
+Watch options:
+  --arg k=v             value passed to the target (repeatable)
+  --interval 60s        poll interval
+  --max-noisy-wakes 3   noisy-only wakes allowed between substantive changes
+  --noisy f1,f2         fields whose changes are noisy (replaces the kind's default, "" for none)
+  --ignore f.path~re    drop items of list field f whose path matches re (repeatable)
+  --cooldown 10m        minimum gap between noisy wakes
+  --emit-initial        wake on the first observation too
+  --once-done           stop after the terminal state (merged/closed PR, closed issue, completed run)
+  --complete-when f=a,b stop once field f is a or b (repeatable)
+  --field name=path     http: field to extract, a dot path into the response (repeatable)
+  --header 'K: V'       http: request header, sent as written (repeatable)
+  --json                print the API response as JSON
+
+Client commands reach the daemon over $ROUSE_SOCKET (default ~/.rouse/rouse.sock),
+or over HTTP when $ROUSE_URL is set, with bearer token $ROUSE_TOKEN.
+Exit code 2 means bad usage, 1 that the command failed.
+`
+
+func main() {
+	if err := run(os.Args[1:], os.Stdout); err != nil {
+		var u usageError
+		if errors.As(err, &u) {
+			fmt.Fprintf(os.Stderr, "rouse: %v\n\n%s", err, usage)
+			os.Exit(2)
+		}
+		fmt.Fprintf(os.Stderr, "rouse: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+type usageError struct{ error }
+
+func usagef(format string, args ...any) error { return usageError{fmt.Errorf(format, args...)} }
+
+// errHelp asks for the usage text on stdout and exit code 0.
+var errHelp = errors.New("help requested")
+
+func run(args []string, out io.Writer) error {
+	err := dispatch(args, out)
+	if errors.Is(err, errHelp) {
+		fmt.Fprint(out, usage)
+		return nil
+	}
+	return err
+}
+
+func dispatch(args []string, out io.Writer) error {
+	if len(args) == 0 {
+		return usagef("missing command")
+	}
+	cmd, rest := args[0], args[1:]
+	switch cmd {
+	case "serve":
+		return serve(rest)
+	case "version":
+		fmt.Fprintf(out, "rouse %s (%s %s/%s)\n", buildVersion(), runtime.Version(), runtime.GOOS, runtime.GOARCH)
+		return nil
+	case "help", "-h", "-help", "--help":
+		return errHelp
+	}
+	if c, ok := clientCommands[cmd]; ok {
+		return c(context.Background(), newClient(), rest, out)
+	}
+	return usagef("unknown command %q", cmd)
+}
+
+func buildVersion() string {
+	if version != "dev" {
+		return version
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return version
+}
+
+func serve(args []string) error {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	configPath := fs.String("config", "", "config file (default $ROUSE_HOME/rouse.yaml when present)")
+	listen := fs.String("listen", "", "TCP address for webhooks and the token-protected API")
+	socket := fs.String("unix-socket", "", "Unix socket for the API")
+	db := fs.String("db", "", "SQLite database path")
+	if _, err := parseFlags(fs, args, 0); err != nil {
+		return err
+	}
+
+	var cfg daemon.Config
+	path := *configPath
+	if path == "" {
+		if p := filepath.Join(daemon.Home(), "rouse.yaml"); fileExists(p) {
+			path = p
+		}
+	}
+	if path != "" {
+		var err error
+		if cfg, err = daemon.LoadConfig(path); err != nil {
+			return err
+		}
+	}
+	if *listen != "" {
+		cfg.Listen = *listen
+	}
+	if *socket != "" {
+		cfg.UnixSocket = *socket
+	}
+	if cfg.UnixSocket == "" {
+		cfg.UnixSocket = daemon.DefaultSocket()
+	}
+	if *db != "" {
+		cfg.DB = *db
+	}
+
+	d, err := daemon.New(cfg, daemon.Options{Version: buildVersion()})
+	if err != nil {
+		return err
+	}
+	if err := d.Listen(); err != nil {
+		d.Close()
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return d.Serve(ctx)
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+func parseFlags(fs *flag.FlagSet, args []string, want int) ([]string, error) {
+	var pos []string
+	for {
+		if err := fs.Parse(args); errors.Is(err, flag.ErrHelp) {
+			return nil, errHelp
+		} else if err != nil {
+			return nil, usageError{err}
+		}
+		if fs.NArg() == 0 {
+			break
+		}
+		pos = append(pos, fs.Arg(0))
+		args = fs.Args()[1:]
+	}
+	if len(pos) != want {
+		return nil, usagef("%s: want %d argument(s), got %d", fs.Name(), want, len(pos))
+	}
+	return pos, nil
+}

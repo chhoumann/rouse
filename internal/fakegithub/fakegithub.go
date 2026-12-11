@@ -53,6 +53,12 @@ type Run struct {
 	Status, Conclusion, HeadSHA string
 }
 
+// commit holds the checks attached to one commit. GitHub keeps them per
+// commit, so a poll that read the old head still finds its checks after a push.
+type commit struct {
+	checkRuns, workflowRuns []Check
+}
+
 // Server is a fake GitHub API.
 type Server struct {
 	*httptest.Server
@@ -60,21 +66,26 @@ type Server struct {
 	prs         map[string]*PR // "owner/repo#n"
 	issues      map[string]*Issue
 	runs        map[string]*Run
+	commits     map[string]commit // sha -> checks, kept after the head moves on
 	pullFetches int
 	notModified int
 }
 
 // New starts a fake GitHub API. Close it when done.
 func New() *Server {
-	s := &Server{prs: map[string]*PR{}, issues: map[string]*Issue{}, runs: map[string]*Run{}}
+	s := &Server{prs: map[string]*PR{}, issues: map[string]*Issue{}, runs: map[string]*Run{}, commits: map[string]commit{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /repos/{o}/{r}/pulls/{n}", s.pull)
 	mux.HandleFunc("GET /repos/{o}/{r}/pulls/{n}/reviews", s.prList(func(p *PR) any { return comments(p.Reviews) }))
 	mux.HandleFunc("GET /repos/{o}/{r}/pulls/{n}/comments", s.prList(func(*PR) any { return []any{} }))
 	mux.HandleFunc("GET /repos/{o}/{r}/issues/{n}/comments", s.issueComments)
 	mux.HandleFunc("GET /repos/{o}/{r}/issues/{n}", s.issue)
-	mux.HandleFunc("GET /repos/{o}/{r}/commits/{sha}/check-runs", s.bySHA(func(p *PR) any { return map[string]any{"check_runs": p.CheckRuns} }))
-	mux.HandleFunc("GET /repos/{o}/{r}/commits/{sha}/status", s.bySHA(func(*PR) any { return map[string]any{"statuses": []any{}} }))
+	mux.HandleFunc("GET /repos/{o}/{r}/commits/{sha}/check-runs", s.checkRuns)
+	mux.HandleFunc("GET /repos/{o}/{r}/commits/{sha}/status", func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.write(w, r, map[string]any{"statuses": []any{}})
+	})
 	mux.HandleFunc("GET /repos/{o}/{r}/actions/runs", s.workflowRuns)
 	mux.HandleFunc("GET /repos/{o}/{r}/actions/runs/{n}", s.run)
 	s.Server = httptest.NewServer(mux)
@@ -88,7 +99,9 @@ func (s *Server) SetPR(ref string, edit func(*PR)) {
 	if s.prs[ref] == nil {
 		s.prs[ref] = &PR{State: "open", MergeableState: "clean"}
 	}
-	edit(s.prs[ref])
+	p := s.prs[ref]
+	edit(p)
+	s.commits[p.HeadSHA] = commit{checkRuns: p.CheckRuns, workflowRuns: p.WorkflowRuns}
 }
 
 // SetIssue creates or edits an issue under the lock.
@@ -189,29 +202,22 @@ func (s *Server) issue(w http.ResponseWriter, r *http.Request) {
 	s.write(w, r, map[string]any{"state": i.State, "labels": labels, "assignees": assignees})
 }
 
-// bySHA serves a commit endpoint from the PR whose head is {sha}.
-func (s *Server) bySHA(view func(*PR) any) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		for _, p := range s.prs {
-			if p.HeadSHA == r.PathValue("sha") {
-				s.write(w, r, view(p))
-				return
-			}
-		}
-		s.write(w, r, view(&PR{}))
+func (s *Server) checkRuns(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	runs := s.commits[r.PathValue("sha")].checkRuns
+	if runs == nil {
+		runs = []Check{}
 	}
+	s.write(w, r, map[string]any{"check_runs": runs})
 }
 
 func (s *Server) workflowRuns(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	runs := []Check{}
-	for _, p := range s.prs {
-		if p.HeadSHA == r.URL.Query().Get("head_sha") {
-			runs = append(runs, p.WorkflowRuns...)
-		}
+	runs := s.commits[r.URL.Query().Get("head_sha")].workflowRuns
+	if runs == nil {
+		runs = []Check{}
 	}
 	s.write(w, r, map[string]any{"workflow_runs": runs})
 }

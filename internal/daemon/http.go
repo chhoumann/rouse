@@ -1,0 +1,292 @@
+package daemon
+
+import (
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/chhoumann/rouse/internal/api"
+	"github.com/chhoumann/rouse/internal/source"
+	"github.com/chhoumann/rouse/internal/store"
+	"github.com/chhoumann/rouse/internal/transition"
+)
+
+// handler serves /healthz, /hooks/{route} and /api/v1. Over TCP the API needs
+// the bearer token and is off without one; over the Unix socket, file
+// permissions are the access control.
+func (d *Daemon) handler(tcp bool) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})
+	mux.HandleFunc("POST /hooks/{route}", d.hook)
+
+	apiMux := http.NewServeMux()
+	apiMux.HandleFunc("POST /api/v1/watches", d.apiAddWatch)
+	apiMux.HandleFunc("GET /api/v1/watches", d.apiWatches)
+	apiMux.HandleFunc("GET /api/v1/watches/{id}", d.apiWatch)
+	apiMux.HandleFunc("DELETE /api/v1/watches/{id}", d.apiDeleteWatch)
+	apiMux.HandleFunc("GET /api/v1/events", d.apiEvents)
+	apiMux.HandleFunc("GET /api/v1/routes", d.apiRoutes)
+	apiMux.HandleFunc("GET /api/v1/outbox", d.apiOutbox)
+	apiMux.HandleFunc("POST /api/v1/outbox/{id}/retry", d.apiRetry)
+	apiMux.HandleFunc("GET /api/v1/status", d.apiStatus)
+
+	var apiHandler http.Handler = apiMux
+	if tcp {
+		apiHandler = d.requireToken(apiMux)
+	}
+	mux.Handle("/api/", apiHandler)
+	return mux
+}
+
+func (d *Daemon) requireToken(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if d.token == "" {
+			writeError(w, http.StatusForbidden, fmt.Errorf("the API over HTTP is off: set $%s on the daemon", d.cfg.APITokenEnv))
+			return
+		}
+		got, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if subtle.ConstantTimeCompare([]byte(got), []byte(d.token)) != 1 {
+			writeError(w, http.StatusUnauthorized, errors.New("bad or missing bearer token"))
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// hook turns one webhook delivery into one atomic batch.
+func (d *Daemon) hook(w http.ResponseWriter, r *http.Request) {
+	rt := d.routes[r.PathValue("route")]
+	if rt == nil {
+		writeError(w, http.StatusNotFound, errors.New("no such route"))
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, source.MaxWebhookBody))
+	if err != nil {
+		writeError(w, http.StatusRequestEntityTooLarge, err)
+		return
+	}
+	if err := rt.route.Verify(r.Header, body); err != nil {
+		writeError(w, http.StatusUnauthorized, err)
+		return
+	}
+	var doc any
+	if err := transition.Decode(body, &doc); err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("payload is not JSON: %w", err))
+		return
+	}
+	items, err := rt.route.Items(doc)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, err)
+		return
+	}
+
+	now := d.now()
+	batch := store.Batch{Route: rt.cfg.Name, DeliveryID: rt.route.DeliveryID(r.Header, body)}
+	for _, item := range items {
+		obs := item.Observation
+		batch.Updates = append(batch.Updates, store.Update{
+			Stream: store.RouteStream(rt.cfg.Name, item.Subject), Subject: item.Subject, Route: rt.cfg.Name,
+			Fold: rt.cfg.Fold, Targets: rt.cfg.Targets, Args: rt.cfg.Args,
+			Eval: func(prev transition.Snapshot) (transition.Snapshot, []transition.Transition) {
+				return transition.Evaluate(prev, obs, rt.policy, now)
+			},
+		})
+	}
+	res, err := d.store.Apply(r.Context(), now, batch)
+	if errors.Is(err, store.ErrDuplicate) {
+		writeJSON(w, http.StatusOK, map[string]any{"duplicate": true})
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if res.Transitions > 0 {
+		signal(d.outWake)
+	}
+	if res.Nudged > 0 {
+		signal(d.pollWake)
+	}
+	writeJSON(w, http.StatusAccepted, map[string]int{"items": len(items), "transitions": res.Transitions, "nudged": res.Nudged})
+}
+
+func (d *Daemon) apiAddWatch(w http.ResponseWriter, r *http.Request) {
+	var spec api.WatchSpec
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&spec); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	if spec.ID != "" {
+		writeError(w, http.StatusBadRequest, errors.New("id is assigned by the daemon"))
+		return
+	}
+	watch, err := d.putWatch(r.Context(), spec, store.OriginAPI)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, watch)
+}
+
+func (d *Daemon) apiWatches(w http.ResponseWriter, r *http.Request) {
+	watches, err := d.store.Watches(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	out := []api.Watch{}
+	for _, wt := range watches {
+		out = append(out, toAPIWatch(wt))
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (d *Daemon) apiWatch(w http.ResponseWriter, r *http.Request) {
+	wt, err := d.store.Watch(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, toAPIWatch(wt))
+}
+
+func (d *Daemon) apiDeleteWatch(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := d.store.DeleteWatch(r.Context(), id); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	d.mu.Lock()
+	delete(d.caches, id)
+	d.mu.Unlock()
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (d *Daemon) apiEvents(w http.ResponseWriter, r *http.Request) {
+	limit, err := limitParam(r, 20)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	events, err := d.store.Events(r.Context(), r.URL.Query().Get("subject"), limit)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	out := []api.Event{}
+	for _, e := range events {
+		out = append(out, api.Event{ID: e.ID, Subject: e.Subject, WatchID: e.WatchID, Route: e.Route, Kind: e.Kind,
+			Summary: e.Summary, Transition: e.Transition, CreatedAt: e.CreatedAt})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (d *Daemon) apiRoutes(w http.ResponseWriter, r *http.Request) {
+	stats, err := d.store.Routes(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	out := []api.Route{}
+	for _, s := range stats {
+		rt := d.routes[s.Name]
+		if rt == nil {
+			continue
+		}
+		out = append(out, api.Route{Name: s.Name, Path: "/hooks/" + s.Name, Targets: rt.cfg.Targets, Fold: rt.cfg.Fold,
+			Deliveries: s.Deliveries, Duplicates: s.Duplicates, LastDeliveryAt: s.LastDeliveryAt})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (d *Daemon) apiOutbox(w http.ResponseWriter, r *http.Request) {
+	limit, err := limitParam(r, 50)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	rows, err := d.store.Outbox(r.Context(), r.URL.Query().Get("status"), limit)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	out := []api.OutboxRow{}
+	for _, o := range rows {
+		out = append(out, api.OutboxRow{ID: o.ID, EventID: o.EventID, Subject: o.Subject, Target: o.Target, Status: o.Status,
+			Attempts: o.Attempts, NextAttemptAt: o.NextAttemptAt, LastError: o.LastError, Summary: o.Summary,
+			CreatedAt: o.CreatedAt, DeliveredAt: o.DeliveredAt})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (d *Daemon) apiRetry(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, errors.New("id must be a number"))
+		return
+	}
+	if err := d.store.Retry(r.Context(), id, d.now()); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	signal(d.outWake)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (d *Daemon) apiStatus(w http.ResponseWriter, r *http.Request) {
+	counts, err := d.store.Counts(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, api.Status{
+		Version: d.opts.Version, StartedAt: d.started, DB: d.cfg.DB, Listen: d.HTTPAddr(), Socket: d.cfg.UnixSocket,
+		Targets: d.targetNames(), Routes: len(d.routes), Watches: counts.Watches, Outbox: counts.Outbox, Events: counts.Events,
+	})
+}
+
+func toAPIWatch(w store.Watch) api.Watch {
+	var spec api.WatchSpec
+	json.Unmarshal(w.Spec, &spec)
+	return api.Watch{ID: w.ID, Subject: w.Subject, Status: w.Status, Origin: w.Origin, Spec: spec,
+		NextPollAt: w.NextPollAt, LastPollAt: w.LastPollAt, LastError: w.LastError, CreatedAt: w.CreatedAt}
+}
+
+func limitParam(r *http.Request, fallback int) (int, error) {
+	s := r.URL.Query().Get("limit")
+	if s == "" {
+		return fallback, nil
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 1 {
+		return 0, errors.New("limit must be a positive integer")
+	}
+	return n, nil
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, code int, err error) {
+	writeJSON(w, code, api.Error{Error: err.Error()})
+}
+
+func writeStoreError(w http.ResponseWriter, err error) {
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, err)
+		return
+	}
+	writeError(w, http.StatusInternalServerError, err)
+}

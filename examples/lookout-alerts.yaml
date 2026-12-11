@@ -16,7 +16,9 @@
 #
 # Each rule:subject pair is its own subject. fired wakes the bot once. A
 # reminder keeps status firing and changes only noisy fields, so it wakes no
-# one. resolved or gone flips status to resolved and wakes once.
+# one. title is noisy too, because it carries live readings such as memory
+# PSI or disk percentage. resolved or gone flips status to resolved and wakes
+# once.
 
 listen: 127.0.0.1:7979
 
@@ -42,5 +44,5 @@ routes:
       detail: detail
     targets: [bot]
     policy:
-      noisy: [event, detail]
+      noisy: [event, title, detail]
       max_noisy_wakes: 0

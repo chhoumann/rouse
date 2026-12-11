@@ -1,0 +1,51 @@
+# Always-on rouse.
+#
+#   install -m 0755 rouse /usr/local/bin/rouse
+#   install -D -m 0644 rouse.yaml /etc/rouse/rouse.yaml
+#   printf 'ROUSE_TOKEN=%s\n' "$(openssl rand -hex 32)" | install -D -m 0600 /dev/stdin /etc/rouse/env
+#   systemctl enable --now rouse
+#
+# The socket belongs to the service user. Clients on other accounts or hosts
+# use the HTTP API: set `listen:` in rouse.yaml, then ROUSE_URL and
+# ROUSE_TOKEN on the client.
+
+[Unit]
+Description=rouse transition watcher
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/rouse serve --config /etc/rouse/rouse.yaml --db /var/lib/rouse/rouse.db --unix-socket /run/rouse/rouse.sock
+EnvironmentFile=-/etc/rouse/env
+DynamicUser=yes
+StateDirectory=rouse
+RuntimeDirectory=rouse
+ConfigurationDirectory=rouse
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

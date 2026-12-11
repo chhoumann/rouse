@@ -1,0 +1,41 @@
+# Watch a PR you opened from a fork, with plain user auth.
+#
+# rouse reads GITHUB_TOKEN, then GH_TOKEN, then `gh auth token`. Fork PRs
+# need no GitHub App and no webhook on the upstream repo.
+#
+# What wakes the agent:
+#   - checks_state moves: none, pending, success, failure, or action_required
+#     (a maintainer must approve workflows for a first-time contributor)
+#   - head_sha, mergeable_state ("dirty" is a conflict), reviews, state
+#   - comments, at most 3 times between substantive changes
+# What never wakes it:
+#   - review bots acknowledging a trigger ("Review triggered", "in progress")
+#   - a check moving from queued to in_progress
+
+targets:
+  orca:
+    type: exec
+    command: [orca, orchestration, send, --to, "{{.Args.to}}", --subject, "rouse: {{.Summary}}", --body-file, "-"]
+    coalesce: true
+
+# Layered under every github.pr watch, including ones agents add with
+# `rouse watch pr`.
+defaults:
+  github.pr:
+    max_noisy_wakes: 3
+    ignore:
+      - field: comments
+        match:
+          author: {regex: '\[bot\]$'}
+          body: {regex: '(?i)(review (triggered|in progress)|auto-?review(s)? (is|are) (paused|disabled))'}
+
+# A declarative watch. Agents can add the same with:
+#   rouse watch pr upstream-org/project#1234 --target orca --arg to=<session> --once-done
+watches:
+  - id: upstream-1234
+    kind: github.pr
+    ref: upstream-org/project#1234
+    target: orca
+    args: {to: "orca_session_id:00000000-0000-0000-0000-000000000000"}
+    interval: 60s
+    once_done: true

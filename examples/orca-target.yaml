@@ -1,0 +1,23 @@
+# Wake an Orca agent session by sending it a message.
+#
+# The wake envelope (JSON) arrives on stdin and becomes the message body.
+# Register a watch with the session to wake:
+#
+#   rouse watch pr acme/app#7 --target orca --arg to=orca_session_id:<id> --once-done
+
+targets:
+  orca:
+    type: exec
+    command:
+      - orca
+      - orchestration
+      - send
+      - --to
+      - "{{.Args.to}}"
+      - --subject
+      - "rouse: {{.Summary}}"
+      - --body-file
+      - "-"
+    timeout: 30s
+    # A session that was offline gets one message with the latest state.
+    coalesce: true

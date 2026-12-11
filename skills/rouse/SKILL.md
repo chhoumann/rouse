@@ -1,0 +1,48 @@
+---
+name: rouse
+description: Wait on a GitHub PR, issue or workflow run, or any JSON endpoint, without polling. Use when you would otherwise run `gh pr checks --watch`, loop on `sleep`, or check back later on CI, reviews, merges or a deploy. Registers a watch in one command and lets you stop; rouse wakes you when the state changes.
+---
+
+# rouse
+
+rouse is a daemon that watches things for you and wakes you when they change. Register a watch, then end your turn. Do not poll, sleep, or keep a terminal open on `--watch`.
+
+## Watch a pull request
+
+```sh
+rouse watch pr owner/repo#123 --target <target> --arg <key>=<value> --once-done
+```
+
+- `--target` names a target from the user's rouse config (`rouse status` lists them). Ask the user if none fits.
+- `--arg` passes what the target needs to reach you, such as `--arg to=<your session id>` for an Orca target.
+- `--once-done` stops the watch after the PR merges or closes.
+
+The command prints the watch ID and exits:
+
+```
+w_3f9a1c2e watching github.pr:owner/repo#123 -> orca every 60s
+```
+
+You are woken when `checks_state` changes (pending, success, failure, or `action_required` when a maintainer must approve CI on a fork PR), on a new push, on a merge conflict, on a review, on merge or close, and on new comments. Comments wake you at most 3 times between those other changes. Review-bot acks never wake you if the user's config filters them.
+
+## Other things to watch
+
+```sh
+rouse watch issue owner/repo#45 --target <target> --once-done
+rouse watch run owner/repo#987654321 --target <target> --once-done
+rouse watch http https://ci.example.com/api/build/77 --field status=build.status --target <target> --complete-when status=passed,failed
+```
+
+## When you are woken
+
+The wake carries a one-line summary, such as `github.pr:owner/repo#123: checks_state pending -> failure`, plus the full state as JSON. Act on it. If you still need to wait for something else, register another watch and stop again.
+
+## Housekeeping
+
+```sh
+rouse list                    # your watches and their last poll
+rouse events --subject github.pr:owner/repo#123
+rouse unwatch <id>            # stop a watch you no longer need
+```
+
+If a command fails with "cannot reach the rouse daemon", tell the user that `rouse serve` is not running. Do not fall back to polling in a loop.

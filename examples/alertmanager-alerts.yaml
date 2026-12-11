@@ -1,0 +1,42 @@
+# Route Prometheus Alertmanager notifications.
+#
+# Alertmanager receiver:
+#
+#   receivers:
+#     - name: rouse
+#       webhook_configs:
+#         - url: http://127.0.0.1:7979/hooks/alertmanager
+#           send_resolved: true
+#           http_config:
+#             authorization:
+#               credentials_file: /etc/alertmanager/rouse-token
+#
+# One notification carries a group of alerts. Each alert is its own subject,
+# keyed by its fingerprint. Repeat notifications for an unchanged group are
+# dropped by payload hash, and the engine ignores unchanged state anyway.
+
+listen: 127.0.0.1:7979
+
+targets:
+  oncall-agent:
+    type: exec
+    command: [/usr/local/bin/triage, "{{.Subject}}"]
+    timeout: 2m
+
+routes:
+  - name: alertmanager
+    auth:
+      type: bearer
+      secret_env: ALERTMANAGER_TOKEN
+    items: alerts
+    match:
+      labels.severity: {in: [critical, page]}
+    subject: "{{.labels.alertname}}:{{.fingerprint}}"
+    fields:
+      status: status
+      instance: labels.instance
+      summary: annotations.summary
+    targets: [oncall-agent]
+    policy:
+      noisy: [summary]
+      max_noisy_wakes: 0

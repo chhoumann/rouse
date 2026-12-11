@@ -1,5 +1,182 @@
 # rouse
 
-Self-hosted transition watcher and inbound webhook router for AI coding agents.
+rouse wakes AI coding agents when something they wait on changes state. An agent registers a watch in one command and ends its turn. rouse polls GitHub or any JSON endpoint, receives webhooks, and runs a command or posts JSON when a real transition happens. Unchanged polls, duplicate webhooks, and review-bot noise never wake anyone.
 
-Built around four generic primitives: pull/push sources, a pure transition engine with substantive-vs-noisy wake budgets, a transactional SQLite outbox, and thin `exec`/`webhook` targets.
+rouse is one static Go binary with an embedded SQLite database. It needs no CGO and cross-compiles to Linux amd64 and arm64.
+
+## Quickstart
+
+Build and start the daemon with a target that runs a command:
+
+```sh
+go install github.com/chhoumann/rouse/cmd/rouse@latest
+
+mkdir -p ~/.rouse
+cat > ~/.rouse/rouse.yaml <<'EOF'
+targets:
+  log:
+    type: exec
+    command: [tee, -a, /tmp/rouse-wakes.jsonl]
+EOF
+
+rouse serve
+```
+
+In another terminal, watch a pull request until it merges or closes:
+
+```sh
+rouse watch pr chhoumann/rouse#1 --target log --once-done
+```
+
+```
+w_3f9a1c2e watching github.pr:chhoumann/rouse#1 -> log every 60s
+```
+
+rouse reads a GitHub token from `GITHUB_TOKEN`, then `GH_TOKEN`, then `gh auth token`. Fork PRs work with plain user auth.
+
+## How it works
+
+rouse has four primitives. Each one knows nothing about Orca, Lookout, or any other tool. Those integrations are config files in [`examples/`](examples/).
+
+1. **Sources** turn the world into observations, which are maps of named JSON fields. Pollers send conditional requests (`ETag`, `Last-Modified`). A `304 Not Modified` response does no work. Webhook routes authenticate each delivery, dedupe it, and extract fields from the payload.
+2. **The transition engine** (`internal/transition`) is a pure function, `Evaluate(prev, next, policy, now)`. It drops ignored list items, fingerprints the result as canonical JSON with SHA-256, and compares it with the stored snapshot. A change to a substantive field always wakes and resets the noisy budget. A change to noisy fields only wakes while the budget lasts (`max_noisy_wakes`, `cooldown`). Predicates can gate wakes (`emit_when`, `suppress_when`) and complete a subject (`auto_complete`).
+3. **The store** (`internal/store`) is SQLite in WAL mode. One transaction records the webhook delivery ID, the new snapshot, the audit event, and the outbox rows. A crash leaves either all of them or none.
+4. **The outbox and targets** deliver wakes. The worker leases rows, retries failures with capped exponential backoff and jitter, and marks a row dead after `max_attempts`. Each subject delivers to each target in order. With `coalesce: true`, a backlog (a laptop asleep, a target down) arrives as one wake with the latest state and a list of the earlier transitions. There are two targets: `exec` runs a command with no shell, and `webhook` posts JSON.
+
+## Watch kinds
+
+| Kind | Ref | Fields | Noisy by default | `--once-done` stops at |
+|---|---|---|---|---|
+| `github.pr` | `owner/repo#123` | `state`, `head_sha`, `mergeable_state`, `checks`, `checks_state`, `reviews`, `comments` | `checks`, `comments` | `state` is `merged` or `closed` |
+| `github.issue` | `owner/repo#45` | `state`, `labels`, `assignees`, `comments` | `comments` | `state` is `closed` |
+| `github.run` | `owner/repo#<run id>` | `status`, `conclusion`, `head_sha` | none | `status` is `completed` |
+| `http.json` | a URL | whatever `--field name=path` extracts | none | set `--complete-when` |
+
+GitHub states that are still in flight (`queued`, `in_progress`) read as `pending`, so a check that starts running is not a change. `checks_state` rolls the checks up into `none`, `pending`, `success`, `failure`, or `action_required`. The last one means a maintainer must approve CI for a fork PR. While GitHub recomputes mergeability, rouse keeps the last known `mergeable_state` rather than waking on `unknown`.
+
+## CLI
+
+```
+rouse serve [--config rouse.yaml] [--listen addr] [--unix-socket path] [--db path]
+rouse watch pr|issue|run <owner/repo#number> --target <name> [options]
+rouse watch http <url> --field <name=path>... --target <name> [options]
+rouse list | unwatch <id> | status | routes | version
+rouse events [--subject <subject>] [--limit N]
+rouse outbox [list [--status S]] | outbox retry <id>
+```
+
+Watch options: `--arg k=v`, `--interval 60s`, `--max-noisy-wakes N`, `--noisy f1,f2`, `--ignore 'field.path~regex'`, `--cooldown 10m`, `--emit-initial`, `--once-done`, `--complete-when 'field=a,b'`, `--header 'K: V'`, and `--json`. Run `rouse help` for details.
+
+Client commands talk to the daemon over a Unix socket (`$ROUSE_SOCKET`, default `~/.rouse/rouse.sock`). To reach a remote daemon, set `ROUSE_URL` and `ROUSE_TOKEN`. The daemon serves the API over HTTP only when the env var named by `api_token_env` (default `ROUSE_TOKEN`) is set. Exit code 2 means bad usage. Exit code 1 means the command failed.
+
+[`skills/rouse/SKILL.md`](skills/rouse/SKILL.md) teaches coding agents to register a watch and stop, instead of running `gh pr checks --watch` or a sleep loop.
+
+## Config
+
+`rouse serve` reads `--config`, or `~/.rouse/rouse.yaml` when it exists. Unknown keys are errors. `$ROUSE_HOME` moves `~/.rouse`.
+
+```yaml
+listen: 127.0.0.1:7979        # TCP for /hooks/* and the token-protected API
+unix_socket: ~/.rouse/rouse.sock
+db: ~/.rouse/rouse.db
+api_token_env: ROUSE_TOKEN
+github_api_url: https://api.github.com
+dedupe_ttl: 24h               # how long webhook delivery IDs are remembered
+
+defaults:                     # layered under every watch of a kind
+  github.pr:
+    max_noisy_wakes: 3
+    ignore:
+      - field: comments
+        match: {author: {regex: '\[bot\]$'}, body: {regex: '(?i)review triggered'}}
+
+targets:
+  agent:
+    type: exec                # or webhook
+    command: [notify, "{{.Args.to}}", "{{.Summary}}"]
+    timeout: 30s
+    coalesce: true
+    max_attempts: 300
+  bot:
+    type: webhook
+    url: https://bot.example.com/wake
+    headers: {Authorization: "Bearer ${BOT_TOKEN}"}
+    secret_env: BOT_SECRET    # signs the body: X-Rouse-Signature: sha256=<hex>
+
+routes:                       # POST /hooks/<name>
+  - name: alerts
+    auth: {type: hmac-sha256, header: X-Signature, prefix: "sha256=", secret_env: ALERT_SECRET}
+    delivery_header: X-Delivery-Id   # dedupe key; without it, the payload SHA-256
+    items: alerts                    # optional: each array element is one observation
+    match: {labels.severity: {in: [page]}}
+    subject: "{{.rule}}:{{.subject}}"
+    fields: {status: status, value: value}
+    targets: [bot]
+    fold: false               # true: poll the watch with this subject now, instead
+    policy:
+      noisy: [value]
+      max_noisy_wakes: 0
+      emit_when: {status: {in: [firing, resolved]}}
+
+watches:                      # declarative watches, kept in sync with the file
+  - id: release-pr
+    kind: github.pr
+    ref: acme/app#7
+    target: agent
+    args: {to: me}
+    once_done: true
+```
+
+A policy has these keys: `noisy`, `ignore`, `emit_initial` (default `false` for watches and `true` for routes), `max_noisy_wakes` (default 3), `cooldown`, `emit_when`, `suppress_when`, and `auto_complete`. A condition is `{equals: x}`, `{in: [x, y]}`, or `{regex: re}`. Predicate paths read the new fields, and `prev.<field>` reads the previous ones. Auth types are `hmac-sha256`, `bearer`, `header`, and `none`.
+
+## Wake envelope
+
+`exec` targets get the envelope on stdin and `ROUSE_EVENT_ID`, `ROUSE_SUBJECT`, `ROUSE_KIND`, `ROUSE_SUMMARY`, `ROUSE_COUNT`, and `ROUSE_ARG_<KEY>` in the environment. Argv elements are Go templates over the envelope, such as `{{.Args.to}}` or `{{.Subject}}`. `webhook` targets get it as the POST body.
+
+```json
+{
+  "event_id": 12,
+  "subject": "github.pr:acme/app#7",
+  "watch_id": "w_3f9a1c2e",
+  "target": "agent",
+  "args": {"to": "me"},
+  "summary": "github.pr:acme/app#7: checks_state pending -> failure (+1 earlier)",
+  "count": 2,
+  "kind": "substantive",
+  "changed": ["checks_state"],
+  "before": {"checks_state": "pending"},
+  "state": {"state": "open", "head_sha": "4f2a9c1", "checks_state": "failure"},
+  "fingerprint": "5d2c8e7b...",
+  "noisy_wakes": 0,
+  "at": "2026-12-11T14:49:21Z",
+  "coalesced": [{"event_id": 11, "kind": "noisy", "summary": "github.pr:acme/app#7: comments changed (noisy wake 1)"}]
+}
+```
+
+Delivery is at least once. A crash between a target accepting a wake and rouse recording it re-delivers that wake after its lease expires. Use `event_id` to dedupe.
+
+## Examples
+
+- [`examples/github-fork-pr.yaml`](examples/github-fork-pr.yaml) watches a fork PR, ignores review-bot acks, and caps comment wakes.
+- [`examples/orca-target.yaml`](examples/orca-target.yaml) wakes an Orca session with `orca orchestration send`.
+- [`examples/t3-target.yaml`](examples/t3-target.yaml) wakes a T3 Code thread through a webhook or a script.
+- [`examples/lookout-alerts.yaml`](examples/lookout-alerts.yaml) routes Lookout alerts and stays silent on reminders.
+- [`examples/alertmanager-alerts.yaml`](examples/alertmanager-alerts.yaml) routes Prometheus Alertmanager groups, one subject per alert.
+- [`examples/systemd/rouse.service`](examples/systemd/rouse.service) runs rouse as a hardened service.
+
+## Verification
+
+```sh
+go vet ./...
+go test -race ./...
+```
+
+The suite covers these checks:
+
+- Property tests drive the engine with random sequences against an independent model.
+- A randomized crash test interleaves enqueues, deliveries, failures, database closes, and clock jumps, then checks that no wake is lost or re-delivered after it was marked delivered.
+- `internal/daemon/e2e_test.go` runs the daemon against a fake GitHub API and real webhooks.
+- `cmd/rouse/smoke_test.go` builds the binary and drives `rouse serve` with the CLI.
+- `TestExamplesLoad` starts a daemon from every file in `examples/`.
+
+[`spec/RouseCore.tla`](spec/RouseCore.tla) models the engine, outbox, and dedupe, and TLC checks it. See [`spec/README.md`](spec/README.md) for how to run it.

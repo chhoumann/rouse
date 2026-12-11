@@ -1,98 +1,153 @@
 ----------------------------- MODULE RouseCore -----------------------------
 (***************************************************************************)
 (* rouse's core: the transition engine with its substantive-reset noisy    *)
-(* wake budget, the transactional outbox, and webhook delivery dedupe.     *)
+(* wake budget and completion, the transactional outbox, and webhook       *)
+(* delivery dedupe.                                                        *)
 (*                                                                         *)
 (* One subject, one target. A state has a substantive part s and a noisy  *)
 (* part n. The subject is observed two ways: polls read the live state,    *)
 (* and webhook deliveries carry the state at send time and may arrive any  *)
-(* number of times. Every evaluation commits snapshot, seen delivery id,   *)
-(* audit event and outbox row in one step, as store.Apply does in one      *)
-(* SQLite transaction. The worker claims every pending row at once         *)
-(* (coalescing), and a delivery can fail or its lease can lapse (a crash). *)
+(* number of times. A delivery has an ID, or NoID. A remembered ID is      *)
+(* evaluated once; IDs expire after the dedupe TTL. Every evaluation       *)
+(* commits snapshot, seen delivery ID, audit event and outbox row in one   *)
+(* step, as store.Apply does in one SQLite transaction. An emit gate       *)
+(* (emit_when, suppress_when) may close for any evaluation. The worker     *)
+(* claims every pending row at once (coalescing). A delivery can fail and  *)
+(* retry, fail for good (dead), or lose its lease to a crash.              *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS
-    SubVals,     \* values of the substantive part
-    NoisyVals,   \* values of the noisy part
-    MaxNoisy,    \* max_noisy_wakes
-    Deliveries,  \* webhook delivery ids
-    MaxChanges,  \* bound on changes to the live state
-    MaxFaults    \* bound on failed deliveries and lapsed leases
+    SubVals,      \* values of the substantive part
+    NoisyVals,    \* values of the noisy part
+    Terminal,     \* substantive values that complete the subject (auto_complete)
+    EmitInitial,  \* emit_initial
+    MaxNoisy,     \* max_noisy_wakes
+    Deliveries,   \* webhook delivery IDs
+    NoID,         \* a delivery without an ID
+    MaxChanges,   \* bound on changes to the live state
+    MaxFaults,    \* bound on failed deliveries and lapsed leases
+    MaxExpiries,  \* bound on dedupe TTL expiries per ID
+    MaxReplays    \* bound on evaluations of ID-less deliveries
+
+ASSUME Terminal \subseteq SubVals /\ EmitInitial \in BOOLEAN /\ NoID \notin Deliveries
 
 VARIABLES
-    world,    \* the subject's live state
-    snap,     \* stored snapshot: whether a baseline exists, last state, noisy wakes used
-    log,      \* audit events: [kind, prev, next]
-    outbox,   \* outbox[i] is the status of the row for log[i]
-    inbox,    \* webhook deliveries sent so far, each [id, st]
-    seen,     \* delivery ids in seen_deliveries
-    applied,  \* delivery ids evaluated, in order (history variable)
+    world,     \* the subject's live state
+    snap,      \* stored snapshot: baseline taken, last state, noisy wakes used, completed
+    log,       \* audit events: [kind, prev, next, done]
+    outbox,    \* outbox[i] is the status of the row for log[i]
+    inbox,     \* webhook deliveries sent so far, each [id, st]
+    seen,      \* delivery IDs in seen_deliveries
+    evals,     \* evaluations per delivery ID (history)
+    expiries,  \* TTL expiries per delivery ID (history)
+    lastSub,   \* Len(log) at the last substantive change, woken or silent (history)
+    doneOpen,  \* whether the gate was open when the subject completed (history)
     changes,
-    faults
+    faults,
+    replays
 
-vars == <<world, snap, log, outbox, inbox, seen, applied, changes, faults>>
+vars == <<world, snap, log, outbox, inbox, seen, evals, expiries, lastSub, doneOpen, changes, faults, replays>>
 
 States == [s : SubVals, n : NoisyVals]
 
 Init ==
     /\ world \in States
-    /\ snap = [has |-> FALSE, st |-> CHOOSE st \in States : TRUE, wakes |-> 0]
+    /\ snap = [has |-> FALSE, st |-> CHOOSE st \in States : TRUE, wakes |-> 0, done |-> FALSE]
     /\ log = <<>>
     /\ outbox = <<>>
     /\ inbox = {}
     /\ seen = {}
-    /\ applied = <<>>
+    /\ evals = [d \in Deliveries |-> 0]
+    /\ expiries = [d \in Deliveries |-> 0]
+    /\ lastSub = 0
+    /\ doneOpen = FALSE
     /\ changes = 0
     /\ faults = 0
+    /\ replays = 0
 
-(* transition.Evaluate plus the outbox insert, as one atomic step. *)
-Emit(kind, prev, obs, wakes) ==
-    /\ snap' = [has |-> TRUE, st |-> obs, wakes |-> wakes]
-    /\ log' = Append(log, [kind |-> kind, prev |-> prev, next |-> obs])
+(* transition.Evaluate with the store's event and outbox inserts, as one   *)
+(* atomic step. open is the emit gate. A substantive change resets the     *)
+(* budget even when the gate keeps it silent.                              *)
+Store(obs, wakes, done, open) ==
+    /\ snap' = [has |-> TRUE, st |-> obs, wakes |-> wakes, done |-> done]
+    /\ doneOpen' = IF done /\ ~snap.done THEN open ELSE doneOpen
+
+Emit(kind, obs, wakes, done, open) ==
+    /\ Store(obs, wakes, done, open)
+    /\ log' = Append(log, [kind |-> kind, prev |-> snap.st, next |-> obs, done |-> done])
     /\ outbox' = Append(outbox, "pending")
 
-Silent(obs, wakes) ==
-    /\ snap' = [has |-> TRUE, st |-> obs, wakes |-> wakes]
+Silent(obs, wakes, done, open) ==
+    /\ Store(obs, wakes, done, open)
     /\ UNCHANGED <<log, outbox>>
 
 Evaluate(obs) ==
-    LET prev == snap.st IN
-    CASE ~snap.has                  -> Silent(obs, 0)                       \* baseline
-      [] obs = prev                 -> UNCHANGED <<snap, log, outbox>>      \* no change
-      [] obs.s # prev.s             -> Emit("substantive", prev, obs, 0)    \* resets the budget
-      [] snap.wakes < MaxNoisy      -> Emit("noisy", prev, obs, snap.wakes + 1)
-      [] OTHER                      -> Silent(obs, snap.wakes)              \* capped
+    \E open \in BOOLEAN :
+    LET prev == snap.st
+        done == obs.s \in Terminal
+    IN
+    CASE snap.done ->
+            UNCHANGED <<snap, log, outbox, lastSub, doneOpen>>
+      [] ~snap.has ->
+            /\ IF (EmitInitial \/ done) /\ open
+               THEN Emit("initial", obs, 0, done, open)
+               ELSE Silent(obs, 0, done, open)
+            /\ lastSub' = Len(log')
+      [] obs = prev ->
+            UNCHANGED <<snap, log, outbox, lastSub, doneOpen>>
+      [] obs.s # prev.s ->
+            /\ IF open THEN Emit("substantive", obs, 0, done, open) ELSE Silent(obs, 0, done, open)
+            /\ lastSub' = Len(log')
+      [] OTHER ->
+            /\ IF snap.wakes < MaxNoisy /\ open
+               THEN Emit("noisy", obs, snap.wakes + 1, done, open)
+               ELSE Silent(obs, snap.wakes, done, open)
+            /\ UNCHANGED lastSub
 
 Change ==
     /\ changes < MaxChanges
     /\ \E st \in States : st # world /\ world' = st
     /\ changes' = changes + 1
-    /\ UNCHANGED <<snap, log, outbox, inbox, seen, applied, faults>>
+    /\ UNCHANGED <<snap, log, outbox, inbox, seen, evals, expiries, lastSub, doneOpen, faults, replays>>
 
 Poll ==
     /\ Evaluate(world)
-    /\ UNCHANGED <<world, inbox, seen, applied, changes, faults>>
+    /\ UNCHANGED <<world, inbox, seen, evals, expiries, changes, faults, replays>>
 
 Send ==
-    /\ \E d \in Deliveries \ {m.id : m \in inbox} :
+    /\ \E d \in (Deliveries \ {m.id : m \in inbox}) \cup {NoID} :
         inbox' = inbox \cup {[id |-> d, st |-> world]}
-    /\ UNCHANGED <<world, snap, log, outbox, seen, applied, changes, faults>>
+    /\ inbox' # inbox
+    /\ UNCHANGED <<world, snap, log, outbox, seen, evals, expiries, lastSub, doneOpen, changes, faults, replays>>
 
-(* A delivery may arrive any number of times, in any order. A seen id      *)
-(* changes nothing; a new one is recorded and evaluated in one step.       *)
+(* A delivery may arrive any number of times, in any order. A remembered   *)
+(* ID changes nothing (Redeliver). A new one is recorded and evaluated in  *)
+(* one step. One without an ID is evaluated every time.                    *)
 Receive ==
     \E m \in inbox :
-        /\ m.id \notin seen
-        /\ seen' = seen \cup {m.id}
-        /\ applied' = Append(applied, m.id)
+        /\ IF m.id = NoID
+           THEN /\ replays < MaxReplays
+                /\ replays' = replays + 1
+                /\ UNCHANGED <<seen, evals>>
+           ELSE /\ m.id \notin seen
+                /\ seen' = seen \cup {m.id}
+                /\ evals' = [evals EXCEPT ![m.id] = @ + 1]
+                /\ UNCHANGED replays
         /\ Evaluate(m.st)
-        /\ UNCHANGED <<world, inbox, changes, faults>>
+        /\ UNCHANGED <<world, inbox, expiries, changes, faults>>
 
 Redeliver ==
     /\ \E m \in inbox : m.id \in seen
     /\ UNCHANGED vars
+
+(* The pruner forgets an ID once the dedupe TTL passes. *)
+Expire ==
+    \E d \in seen :
+        /\ expiries[d] < MaxExpiries
+        /\ seen' = seen \ {d}
+        /\ expiries' = [expiries EXCEPT ![d] = @ + 1]
+        /\ UNCHANGED <<world, snap, log, outbox, inbox, evals, lastSub, doneOpen, changes, faults, replays>>
 
 Mark(from, to) == [i \in DOMAIN outbox |-> IF outbox[i] = from THEN to ELSE outbox[i]]
 
@@ -101,22 +156,23 @@ Claim ==
     /\ \E i \in DOMAIN outbox : outbox[i] = "pending"
     /\ ~\E i \in DOMAIN outbox : outbox[i] = "delivering"
     /\ outbox' = Mark("pending", "delivering")
-    /\ UNCHANGED <<world, snap, log, inbox, seen, applied, changes, faults>>
+    /\ UNCHANGED <<world, snap, log, inbox, seen, evals, expiries, lastSub, doneOpen, changes, faults, replays>>
 
 Deliver ==
     /\ \E i \in DOMAIN outbox : outbox[i] = "delivering"
     /\ outbox' = Mark("delivering", "delivered")
-    /\ UNCHANGED <<world, snap, log, inbox, seen, applied, changes, faults>>
+    /\ UNCHANGED <<world, snap, log, inbox, seen, evals, expiries, lastSub, doneOpen, changes, faults, replays>>
 
-(* The target refused, or the daemon died and the lease lapsed. *)
+(* The target refused (retry later, or dead once out of attempts), or the  *)
+(* daemon died and the lease lapsed.                                       *)
 Fault ==
     /\ faults < MaxFaults
     /\ \E i \in DOMAIN outbox : outbox[i] = "delivering"
-    /\ outbox' = Mark("delivering", "pending")
+    /\ \E to \in {"pending", "dead"} : outbox' = Mark("delivering", to)
     /\ faults' = faults + 1
-    /\ UNCHANGED <<world, snap, log, inbox, seen, applied, changes>>
+    /\ UNCHANGED <<world, snap, log, inbox, seen, evals, expiries, lastSub, doneOpen, changes, replays>>
 
-Next == Change \/ Poll \/ Send \/ Receive \/ Redeliver \/ Claim \/ Deliver \/ Fault
+Next == Change \/ Poll \/ Send \/ Receive \/ Redeliver \/ Expire \/ Claim \/ Deliver \/ Fault
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(Claim) /\ WF_vars(Deliver)
 
@@ -125,35 +181,42 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(Claim) /\ WF_vars(Deliver)
 TypeOK ==
     /\ world \in States
     /\ snap.wakes \in 0..MaxNoisy
-    /\ \A i \in DOMAIN outbox : outbox[i] \in {"pending", "delivering", "delivered"}
+    /\ \A i \in DOMAIN outbox : outbox[i] \in {"pending", "delivering", "delivered", "dead"}
 
-(* Every wake is a real change, of the kind it claims to be. *)
+(* Every wake after the baseline is a real change, of the kind it claims. *)
 NoWakeOnUnchangedState ==
     \A i \in DOMAIN log :
-        /\ log[i].prev # log[i].next
-        /\ log[i].kind = "noisy" <=> log[i].prev.s = log[i].next.s
+        log[i].kind # "initial" =>
+            /\ log[i].prev # log[i].next
+            /\ (log[i].kind = "noisy" <=> log[i].prev.s = log[i].next.s)
 
-(* Noisy wakes after the last substantive wake never exceed the cap. *)
-LastSubstantive ==
-    LET subs == {i \in DOMAIN log : log[i].kind = "substantive"} IN
-    IF subs = {} THEN 0 ELSE CHOOSE i \in subs : \A j \in subs : j <= i
-
+(* Noisy wakes since the last substantive change, woken or silent, never   *)
+(* exceed the cap.                                                         *)
 NoisyWakesBounded ==
-    Cardinality({i \in DOMAIN log : i > LastSubstantive /\ log[i].kind = "noisy"}) <= MaxNoisy
+    Cardinality({i \in DOMAIN log : i > lastSub /\ log[i].kind = "noisy"}) <= MaxNoisy
 
 (* Every audit event has its outbox row. *)
 NoLostTransition == Len(outbox) = Len(log)
 
-(* Each delivery id is evaluated at most once however often it arrives. *)
-IdempotentDedup ==
-    \A i, j \in DOMAIN applied : i # j => applied[i] # applied[j]
+(* A delivery ID is evaluated at most once per dedupe TTL window. *)
+DedupWithinTTL ==
+    \A d \in Deliveries : evals[d] <= expiries[d] + 1
 
-(* A delivered row is never handed out again. *)
-DeliveredIsFinal ==
-    [][\A i \in DOMAIN outbox : outbox[i] = "delivered" => outbox'[i] = "delivered"]_vars
+(* A subject that completes with the gate open wakes, even when it is      *)
+(* already terminal on its first observation.                              *)
+CompletionWakes ==
+    snap.done /\ doneOpen => \E i \in DOMAIN log : log[i].done
 
-(* Once the world goes quiet, every wake is delivered. *)
-EventuallyDelivered ==
-    <>[](\A i \in DOMAIN outbox : outbox[i] = "delivered")
+(* Nothing is evaluated after completion. *)
+CompletedIsFinal ==
+    [][snap.done => snap' = snap]_vars
+
+(* A delivered or dead row is never handed out again. *)
+SettledIsFinal ==
+    [][\A i \in DOMAIN outbox : outbox[i] \in {"delivered", "dead"} => outbox'[i] = outbox[i]]_vars
+
+(* Once the world goes quiet, every wake is delivered or dead. *)
+EventuallySettled ==
+    <>[](\A i \in DOMAIN outbox : outbox[i] \in {"delivered", "dead"})
 
 =============================================================================

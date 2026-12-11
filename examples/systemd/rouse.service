@@ -8,6 +8,9 @@
 # The socket belongs to the service user. Clients on other accounts or hosts
 # use the HTTP API: set `listen:` in rouse.yaml, then ROUSE_URL and
 # ROUSE_TOKEN on the client.
+#
+# GitHub watches need GITHUB_TOKEN=... in /etc/rouse/env. DynamicUser=yes and
+# ProtectHome=yes keep `gh auth token` from reading a user's ~/.config/gh.
 
 [Unit]
 Description=rouse transition watcher

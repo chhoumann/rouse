@@ -17,8 +17,9 @@ targets:
     coalesce: true
 
   # Or a local script that reads the envelope on stdin. ROUSE_ARG_THREAD,
-  # ROUSE_SUMMARY and the other ROUSE_* variables are set for it.
+  # ROUSE_SUMMARY and the other ROUSE_* variables are set for it. The `--`
+  # keeps a thread ID that starts with a dash from reading as a flag.
   t3-script:
     type: exec
-    command: [/usr/local/bin/t3-wake, "{{.Args.thread}}"]
+    command: [/usr/local/bin/t3-wake, --, "{{.Args.thread}}"]
     coalesce: true

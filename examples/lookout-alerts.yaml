@@ -1,10 +1,20 @@
 # Route Lookout alerts to a triage bot.
 #
-# Lookout POSTs each alert notification to http://<host>:7979/hooks/lookout,
-# signed with HMAC-SHA256. A payload looks like:
+# The payload keys (rule, subject, status, severity, value, reminder) and the
+# X-Lookout-Signature and X-Lookout-Delivery headers are assumptions about
+# how your Lookout webhook is set up. Match them to your Lookout config. A
+# payload might look like:
 #
 #   {"rule": "high-cpu", "subject": "web-1", "status": "firing",
 #    "severity": "page", "value": 97.2, "reminder": 3}
+#
+# rouse listens on loopback, so Lookout on this host POSTs to
+# http://127.0.0.1:7979/hooks/lookout. For Lookout on another host, put a
+# reverse proxy in front of rouse, or listen on an address that host reaches.
+#
+# The signature covers the body, not the delivery header. If Lookout puts a
+# delivery ID in the payload, use delivery_field: <path> instead, so a
+# replayed delivery cannot pass under a fresh header ID.
 #
 # Each rule:subject pair is its own subject. The bot wakes when an alert
 # starts firing and when something that fired resolves. Reminders for a

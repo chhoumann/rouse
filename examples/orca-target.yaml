@@ -1,9 +1,11 @@
-# Wake an Orca agent session by sending it a message.
+# Wake an Orca agent by sending it a message.
 #
-# The wake envelope (JSON) arrives on stdin and becomes the message body.
-# Register a watch with the session to wake:
+# This assumes the `orca orchestration send` CLI as of December 2026. Its
+# default --type is status, and status never wakes, so the command sends
+# --type handoff. --to takes bot:<name>, run:<id> or dispatch:<id>. The wake
+# envelope (one JSON line) arrives on stdin and becomes the message body.
 #
-#   rouse watch pr acme/app#7 --target orca --arg to=orca_session_id:<id> --once-done
+#   rouse watch pr acme/app#7 --target orca --arg to=bot:<name> --once-done
 
 targets:
   orca:
@@ -14,6 +16,8 @@ targets:
       - send
       - --to
       - "{{.Args.to}}"
+      - --type
+      - handoff
       - --subject
       - "rouse: {{.Summary}}"
       - --body-file

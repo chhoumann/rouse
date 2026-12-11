@@ -12,15 +12,16 @@
 #               credentials_file: /etc/alertmanager/rouse-token
 #
 # One notification carries a group of alerts. Each alert is its own subject,
-# keyed by its fingerprint. Repeat notifications for an unchanged group are
-# dropped by payload hash, and the engine ignores unchanged state anyway.
+# keyed by its fingerprint. Alertmanager sends no delivery ID, so every
+# notification is evaluated, and a repeat of unchanged state wakes no one.
+# The `--` keeps a subject that starts with a dash from reading as a flag.
 
 listen: 127.0.0.1:7979
 
 targets:
   oncall-agent:
     type: exec
-    command: [/usr/local/bin/triage, "{{.Subject}}"]
+    command: [/usr/local/bin/triage, --, "{{.Subject}}"]
     timeout: 2m
 
 routes:

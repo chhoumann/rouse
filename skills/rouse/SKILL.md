@@ -14,16 +14,16 @@ rouse watch pr owner/repo#123 --target <target> --arg <key>=<value> --once-done
 ```
 
 - `--target` names a target from the user's rouse config (`rouse status` lists them). Ask the user if none fits.
-- `--arg` passes what the target needs to reach you, such as `--arg to=<your session id>` for an Orca target.
-- `--once-done` stops the watch after the PR merges or closes.
+- `--arg` passes what the target needs to reach you, such as `--arg to=bot:<name>` for an Orca target. The watch fails at once if the target needs an arg you left out.
+- `--once-done` stops the watch after the PR merges or closes. If it already has, you are woken once right away.
 
 The command prints the watch ID and exits:
 
 ```
-w_3f9a1c2e watching github.pr:owner/repo#123 -> orca every 60s
+w_3f9a1c2e5b7d4f6a8c0e2b4d6f8a1c3e watching github.pr:owner/repo#123 -> orca every 60s
 ```
 
-You are woken when `checks_state` changes (pending, success, failure, or `action_required` when a maintainer must approve CI on a fork PR), on a new push, on a merge conflict, on a review, on merge or close, and on new comments. Comments wake you at most 3 times between those other changes. Review-bot acks never wake you if the user's config filters them.
+You are woken when `checks_state` changes (pending, success, failure, or `action_required` when a maintainer must approve CI on a fork PR), on a new push, on a merge conflict, on a review that approves, requests changes or is dismissed, on merge or close, and on new comments. One check finishing while `checks_state` stays the same does not wake you. Comments wake you at most 3 times between those other changes. Review-bot acks never wake you if the user's config filters them.
 
 ## Other things to watch
 
@@ -40,7 +40,7 @@ The wake carries a one-line summary, such as `github.pr:owner/repo#123: checks_s
 ## Housekeeping
 
 ```sh
-rouse list                    # your watches and their last poll
+rouse list                    # your watches and their last poll (--json for JSON)
 rouse events --subject github.pr:owner/repo#123
 rouse unwatch <id>            # stop a watch you no longer need
 ```

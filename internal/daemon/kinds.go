@@ -20,9 +20,9 @@ type kind struct {
 	poll             func(ctx context.Context, d *Daemon, cache *source.Cache, spec api.WatchSpec) (transition.Observation, bool, error)
 	noisy, quiet     []string
 	onceDoneComplete transition.Match
-	// hold, when set, rewrites an observation against the stored fields
-	// before it is evaluated.
-	hold func(prev map[string]any, obs transition.Observation) transition.Observation
+	// derive, when set, rewrites an observation before it is evaluated. It
+	// sees what the ignore filters kept, and the stored fields.
+	derive func(prev map[string]any, obs transition.Observation) transition.Observation
 }
 
 var kinds = map[string]kind{
@@ -32,7 +32,7 @@ var kinds = map[string]kind{
 		noisy:            []string{"comments"},
 		quiet:            []string{"checks"},
 		onceDoneComplete: transition.Match{"state": {In: []string{"merged", "closed"}}},
-		hold:             holdMergeable,
+		derive:           derivePR,
 	},
 	"github.issue": {
 		subject:          githubSubject("github.issue"),
@@ -101,15 +101,17 @@ func githubPoll(observe func(*source.GitHub, context.Context, *source.Cache, sou
 	}
 }
 
-// holdMergeable keeps the last known mergeable_state while GitHub reports
-// "unknown" as it recomputes, so the round trip through "unknown" never wakes.
-func holdMergeable(prev map[string]any, obs transition.Observation) transition.Observation {
-	known, ok := prev["mergeable_state"]
-	if !ok || obs["mergeable_state"] != "unknown" {
-		return obs
-	}
+// derivePR rolls checks_state up from the checks left after the ignore
+// filters, so an ignored check never moves it. While GitHub recomputes
+// mergeability and reports "unknown", it keeps the last known
+// mergeable_state, so the round trip through "unknown" never wakes.
+func derivePR(prev map[string]any, obs transition.Observation) transition.Observation {
 	out := maps.Clone(obs)
-	out["mergeable_state"] = known
+	checks, _ := obs["checks"].(map[string]any)
+	out["checks_state"] = source.ChecksState(checks)
+	if known, ok := prev["mergeable_state"]; ok && obs["mergeable_state"] == "unknown" {
+		out["mergeable_state"] = known
+	}
 	return out
 }
 

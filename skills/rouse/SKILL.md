@@ -27,6 +27,8 @@ You are woken when `checks_state` changes (pending, success, failure, or `action
 
 ## Tune what wakes you
 
+- `--ignore 'checks.key~^workflow:Clean obsolete'` drops a check that always fails, such as an upstream workflow that cannot start on fork PRs. It drops out of `checks_state` too. `--ignore 'checks.key=lint'` matches one name exactly.
+- `--ignore` works on any list or map field. A map entry matches on `key` or `value`, and a list item on a path into it, such as `--ignore 'comments.author~\[bot\]$'`.
 - `--quiet ""` wakes you on every check that finishes, not only when `checks_state` moves. `--noisy` and `--quiet` replace the kind's defaults, and `""` means none.
 
 ## Other things to watch

@@ -3,6 +3,7 @@ package transition
 import (
 	"math/rand/v2"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -11,9 +12,12 @@ func TestEngineProperties(t *testing.T) {
 	for seed := range uint64(200) {
 		rng := rand.New(rand.NewPCG(seed, 99))
 		p := Policy{
-			Noisy:         []string{"comments", "n"},
+			Noisy:         []string{"comments", "n", "checks"},
 			MaxNoisyWakes: rng.IntN(4),
-			Ignore:        []Filter{{Field: "comments", Match: Match{"body": {Regex: "^ack"}}}},
+			Ignore: []Filter{
+				{Field: "comments", Match: Match{"body": {Regex: "^ack"}}},
+				{Field: "checks", Match: Match{"key": {Regex: "^skip:"}}},
+			},
 		}
 		var snap Snapshot
 		var model struct {
@@ -87,5 +91,15 @@ func randomObservation(rng *rand.Rand) (Observation, map[string]any) {
 	if kept == nil {
 		kept = []any{}
 	}
-	return Observation{"s": s, "n": n, "comments": all}, map[string]any{"s": s, "n": n, "comments": kept}
+	checks, keptChecks := map[string]any{}, map[string]any{}
+	for i := range rng.IntN(4) {
+		name := []string{"skip:", ""}[rng.IntN(2)] + itoa(i)
+		state := []string{"pending", "success"}[rng.IntN(2)]
+		checks[name] = state
+		if !strings.HasPrefix(name, "skip:") {
+			keptChecks[name] = state
+		}
+	}
+	return Observation{"s": s, "n": n, "comments": all, "checks": checks},
+		map[string]any{"s": s, "n": n, "comments": kept, "checks": keptChecks}
 }

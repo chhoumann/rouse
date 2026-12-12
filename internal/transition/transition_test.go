@@ -118,6 +118,58 @@ func TestIgnoredItemsNeverChangeTheFingerprint(t *testing.T) {
 	}
 }
 
+// A filter on a map field sees each entry as {"key": k, "value": v}, so one
+// match syntax drops entries by name, by state, or by a path into the value.
+func TestIgnoreDropsMapEntries(t *testing.T) {
+	obs := Observation{
+		"checks":   map[string]any{"workflow:Clean obsolete PR work": "startup_failure", "lint": "success", "docs": "skipped"},
+		"services": map[string]any{"api": map[string]any{"status": "up"}, "canary": map[string]any{"status": "flapping"}},
+		"comments": []any{comment(1, "alice", "hi")},
+	}
+	for name, tc := range map[string]struct {
+		filter Filter
+		want   map[string]any
+	}{
+		"key regex": {
+			Filter{Field: "checks", Match: Match{"key": {Regex: "^workflow:Clean obsolete"}}},
+			map[string]any{"lint": "success", "docs": "skipped"},
+		},
+		"key equals": {
+			Filter{Field: "checks", Match: Match{"key": {Equals: ptr("lint")}}},
+			map[string]any{"workflow:Clean obsolete PR work": "startup_failure", "docs": "skipped"},
+		},
+		"value in": {
+			Filter{Field: "checks", Match: Match{"value": {In: []string{"skipped", "startup_failure"}}}},
+			map[string]any{"lint": "success"},
+		},
+		"key and value": {
+			Filter{Field: "checks", Match: Match{"key": {Regex: "^[a-z]+$"}, "value": {Equals: ptr("skipped")}}},
+			map[string]any{"workflow:Clean obsolete PR work": "startup_failure", "lint": "success"},
+		},
+		"path into the value": {
+			Filter{Field: "services", Match: Match{"value.status": {Equals: ptr("flapping")}}},
+			map[string]any{"api": map[string]any{"status": "up"}},
+		},
+	} {
+		p := Policy{Ignore: []Filter{tc.filter}}
+		got := p.Filter(obs)
+		if !reflect.DeepEqual(got[tc.filter.Field], tc.want) {
+			t.Errorf("%s: %s = %v, want %v", name, tc.filter.Field, got[tc.filter.Field], tc.want)
+		}
+		for _, field := range []string{"checks", "services", "comments"} {
+			if field != tc.filter.Field && !reflect.DeepEqual(got[field], obs[field]) {
+				t.Errorf("%s: %s changed to %v", name, field, got[field])
+			}
+		}
+		if !reflect.DeepEqual(p.Filter(got), got) {
+			t.Errorf("%s: filtering again dropped more", name)
+		}
+	}
+	if len(obs["checks"].(map[string]any)) != 3 {
+		t.Fatal("Filter changed the observation it was given")
+	}
+}
+
 func TestCooldownSpacesNoisyWakes(t *testing.T) {
 	p := Policy{Noisy: []string{"n"}, MaxNoisyWakes: 10, Cooldown: time.Minute}
 	snap, _ := step(t, Snapshot{}, Observation{"n": 0}, p, t0)

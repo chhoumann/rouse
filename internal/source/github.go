@@ -167,7 +167,6 @@ func (p *poll) result(obs transition.Observation) (transition.Observation, bool,
 //	head_sha         head commit
 //	mergeable_state  GitHub's mergeable_state; "dirty" means a merge conflict, "unknown" that GitHub is computing it
 //	checks           check name -> pending | success | failure | action_required | ...
-//	checks_state     rollup of checks: none | pending | success | failure | action_required
 //	reviews          reviewer -> latest APPROVED | CHANGES_REQUESTED | DISMISSED
 //	comments         issue comments, review comments and review bodies; a COMMENTED review counts only here
 func (g *GitHub) PR(ctx context.Context, cache *Cache, r Ref) (transition.Observation, bool, error) {
@@ -231,7 +230,6 @@ func (g *GitHub) PR(ctx context.Context, cache *Cache, r Ref) (transition.Observ
 		"head_sha":        sha,
 		"mergeable_state": pull.MergeableState,
 		"checks":          checks,
-		"checks_state":    rollup(checks),
 		"reviews":         reviewStates,
 		"comments":        comments,
 	})
@@ -339,7 +337,9 @@ func rank(state string) int {
 	}
 }
 
-func rollup(checks map[string]any) string {
+// ChecksState rolls a PR's checks up into none, pending, success, failure or
+// action_required, the worst state among them.
+func ChecksState(checks map[string]any) string {
 	if len(checks) == 0 {
 		return "none"
 	}

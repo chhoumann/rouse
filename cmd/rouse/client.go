@@ -123,13 +123,22 @@ func watch(ctx context.Context, c *api.Client, args []string, out io.Writer) err
 		spec.Policy.Quiet = commaList(quiet)
 	}
 	for _, ig := range ignore {
-		lhs, re, found := strings.Cut(ig, "~")
+		// The first ~ or = ends the path, so the regex or value after it may hold either.
+		op := strings.IndexAny(ig, "~=")
+		lhs, want := ig, ""
+		if op >= 0 {
+			lhs, want = ig[:op], ig[op+1:]
+		}
 		field, path, _ := strings.Cut(lhs, ".")
 		field, path = strings.TrimSpace(field), strings.TrimSpace(path)
-		if !found || field == "" || path == "" || re == "" {
-			return usagef("--ignore: want field.path~regex, got %q", ig)
+		if op < 0 || field == "" || path == "" || want == "" {
+			return usagef("--ignore: want field.path~regex or field.path=value, got %q", ig)
 		}
-		spec.Policy.Ignore = append(spec.Policy.Ignore, transition.Filter{Field: field, Match: transition.Match{path: {Regex: re}}})
+		cond := transition.Cond{Regex: want}
+		if ig[op] == '=' {
+			cond = transition.Cond{Equals: &want}
+		}
+		spec.Policy.Ignore = append(spec.Policy.Ignore, transition.Filter{Field: field, Match: transition.Match{path: cond}})
 	}
 	for _, cw := range completeWhen {
 		field, values, found := strings.Cut(cw, "=")

@@ -39,11 +39,11 @@ func TestBinarySmoke(t *testing.T) {
 	sock := filepath.Join(sockDir, "rouse.sock")
 
 	var mu sync.Mutex
-	build := "building"
+	build, services := "building", `{"api":"up","canary":"up"}`
 	ci := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
-		fmt.Fprintf(w, `{"build":{"status":%q}}`, build)
+		fmt.Fprintf(w, `{"build":{"status":%q},"services":%s}`, build, services)
 	}))
 	defer ci.Close()
 	gh := fakegithub.New()
@@ -205,6 +205,8 @@ targets:
 	for _, args := range [][]string{
 		{"watch", "pr", "acme/app#7", "--target", "wake", "--field", "a=b"},
 		{"watch", "pr", "acme/app#7", "--target", "wake", "--ignore", ".body~x"},
+		{"watch", "pr", "acme/app#7", "--target", "wake", "--ignore", "checks.key="},
+		{"watch", "pr", "acme/app#7", "--target", "wake", "--ignore", "checks=lint"},
 		{"watch", "pr", "acme/app#7", "--target", "wake", "--complete-when", "state="},
 		{"watch", "http", ci.URL, "--target", "wake", "--field", "=build.status"},
 	} {
@@ -266,6 +268,33 @@ targets:
 		t.Fatalf("checks both noisy and quiet in one watch: exit %d %q", code, out)
 	}
 	must("watch", "pr", "acme/app#21", "--target", "wake", "--quiet", "comments")
+
+	// --ignore drops map entries by key or by value.
+	svc := watchJSON("watch", "http", ci.URL+"/services", "--field", "services=services", "--target", "wake", "--interval", "50ms",
+		"--ignore", "services.key=canary", "--ignore", "services.value~^flap")
+	if ig := svc.Spec.Policy.Ignore; len(ig) != 2 || ig[0].Match["key"].Equals == nil || *ig[0].Match["key"].Equals != "canary" || ig[1].Match["value"].Regex != "^flap" {
+		t.Fatalf("--ignore gave %+v", ig)
+	}
+	polledAfter(svc.ID)
+	mu.Lock()
+	services = `{"api":"up","canary":"down","batch":"flapping"}`
+	mu.Unlock()
+	polledAfter(svc.ID)
+	mu.Lock()
+	services = `{"api":"down","canary":"down","batch":"flapping"}`
+	mu.Unlock()
+	polledAfter(svc.ID)
+	var svcEvents []api.Event
+	json.Unmarshal([]byte(must("events", "--subject", "http.json:"+ci.URL+"/services", "--json")), &svcEvents)
+	var tr struct {
+		State struct{ Services map[string]string }
+	}
+	if len(svcEvents) == 1 {
+		json.Unmarshal(svcEvents[0].Transition, &tr)
+	}
+	if len(svcEvents) != 1 || fmt.Sprint(tr.State.Services) != "map[api:down]" {
+		t.Fatalf("want one wake, for the api going down, with canary and batch ignored; got %d events: %v", len(svcEvents), svcEvents)
+	}
 
 	if out := must("version"); !strings.HasPrefix(out, "rouse ") {
 		t.Fatalf("version output = %q", out)

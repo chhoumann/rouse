@@ -88,6 +88,11 @@ func canon(t *testing.T, v any) string {
 	return fp
 }
 
+func checksState(obs transition.Observation) string {
+	checks, _ := obs["checks"].(map[string]any)
+	return ChecksState(checks)
+}
+
 func TestGitHubPRProjection(t *testing.T) {
 	srv := fakegithub.New()
 	defer srv.Close()
@@ -114,13 +119,15 @@ func TestGitHubPRProjection(t *testing.T) {
 		"head_sha":        "abc",
 		"mergeable_state": "clean",
 		"checks":          map[string]any{"lint": "success", "test": "pending", "workflow:CI": "action_required"},
-		"checks_state":    "action_required",
 		"reviews":         map[string]any{"bob": "APPROVED"},
 	}
 	for k, v := range want {
 		if canon(t, obs[k]) != canon(t, v) {
 			t.Errorf("%s = %v, want %v", k, obs[k], v)
 		}
+	}
+	if got := checksState(obs); got != "action_required" {
+		t.Errorf("checks roll up to %s, want action_required", got)
 	}
 	if got := len(obs["comments"].([]any)); got != 2 {
 		t.Errorf("comments = %v, want the issue comment and bob's review body", obs["comments"])
@@ -318,8 +325,8 @@ func TestGitHubReadsEveryPageOfChecks(t *testing.T) {
 			setup(p)
 		})
 		obs, _, err := githubFor(srv).PR(ctx, &Cache{}, r)
-		if err != nil || obs["checks_state"] != "failure" {
-			t.Errorf("%s: a failure on page 2 gave checks_state %v (err %v)", name, obs["checks_state"], err)
+		if err != nil || checksState(obs) != "failure" {
+			t.Errorf("%s: a failure on page 2 rolled up to %s (err %v)", name, checksState(obs), err)
 		}
 	}
 }
@@ -338,8 +345,8 @@ func TestWorkflowReRunReplacesTheFailedRun(t *testing.T) {
 	})
 	r, _ := ParseRef("acme/app#7")
 	obs, _, err := githubFor(srv).PR(ctx, &Cache{}, r)
-	if err != nil || obs["checks_state"] != "success" {
-		t.Fatalf("a passing re-run stayed red: checks %v, checks_state %v (err %v)", obs["checks"], obs["checks_state"], err)
+	if err != nil || checksState(obs) != "success" {
+		t.Fatalf("a passing re-run stayed red: checks %v (err %v)", obs["checks"], err)
 	}
 }
 
@@ -367,8 +374,8 @@ func TestFailedPollLeavesTheCacheAlone(t *testing.T) {
 	}
 	srv.Fail("")
 	obs, changed, err := g.PR(ctx, committed.Next(), r)
-	if err != nil || !changed || obs["checks_state"] != "failure" {
-		t.Fatalf("after a failed poll: changed=%v checks_state=%v err=%v, want the failure reported", changed, obs["checks_state"], err)
+	if err != nil || !changed || checksState(obs) != "failure" {
+		t.Fatalf("after a failed poll: changed=%v checks %v err=%v, want the failure reported", changed, obs["checks"], err)
 	}
 }
 

@@ -39,6 +39,7 @@ Watch options:
   --interval 60s        poll interval
   --max-noisy-wakes 3   noisy-only wakes allowed between substantive changes
   --noisy f1,f2         fields whose changes are noisy (replaces the kind's default, "" for none)
+  --quiet f1,f2         fields whose changes never wake alone (replaces the kind's default, "" for none)
   --ignore f.path~re    drop items of list field f whose path matches re (repeatable)
   --cooldown 10m        minimum gap between noisy wakes
   --emit-initial        wake on the first observation too

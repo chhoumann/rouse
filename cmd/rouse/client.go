@@ -69,7 +69,7 @@ func watch(ctx context.Context, c *api.Client, args []string, out io.Writer) err
 	}
 	fs := flag.NewFlagSet("watch "+args[0], flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	var argFlags, noisy, ignore, completeWhen, fields, headers stringSliceFlag
+	var argFlags, noisy, quiet, ignore, completeWhen, fields, headers stringSliceFlag
 	targetName := fs.String("target", "", "")
 	interval := fs.String("interval", "", "")
 	maxNoisy := fs.Int("max-noisy-wakes", -1, "")
@@ -79,6 +79,7 @@ func watch(ctx context.Context, c *api.Client, args []string, out io.Writer) err
 	asJSON := fs.Bool("json", false, "")
 	fs.Var(&argFlags, "arg", "")
 	fs.Var(&noisy, "noisy", "")
+	fs.Var(&quiet, "quiet", "")
 	fs.Var(&ignore, "ignore", "")
 	fs.Var(&completeWhen, "complete-when", "")
 	fs.Var(&fields, "field", "")
@@ -117,6 +118,9 @@ func watch(ctx context.Context, c *api.Client, args []string, out io.Writer) err
 	}
 	if len(noisy) > 0 {
 		spec.Policy.Noisy = commaList(noisy)
+	}
+	if len(quiet) > 0 {
+		spec.Policy.Quiet = commaList(quiet)
 	}
 	for _, ig := range ignore {
 		lhs, re, found := strings.Cut(ig, "~")

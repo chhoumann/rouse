@@ -25,6 +25,10 @@ w_3f9a1c2e5b7d4f6a8c0e2b4d6f8a1c3e watching github.pr:owner/repo#123 -> orca eve
 
 You are woken when `checks_state` changes (pending, success, failure, or `action_required` when a maintainer must approve CI on a fork PR), on a new push, on a merge conflict, on a review that approves, requests changes or is dismissed, on merge or close, and on new comments. One check finishing while `checks_state` stays the same does not wake you. Comments wake you at most 3 times between those other changes. Review-bot acks never wake you if the user's config filters them.
 
+## Tune what wakes you
+
+- `--quiet ""` wakes you on every check that finishes, not only when `checks_state` moves. `--noisy` and `--quiet` replace the kind's defaults, and `""` means none.
+
 ## Other things to watch
 
 ```sh

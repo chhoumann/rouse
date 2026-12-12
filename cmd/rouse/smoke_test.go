@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -38,11 +39,11 @@ func TestBinarySmoke(t *testing.T) {
 	sock := filepath.Join(sockDir, "rouse.sock")
 
 	var mu sync.Mutex
-	build := "building"
+	build, services := "building", `{"api":"up","canary":"up"}`
 	ci := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
-		fmt.Fprintf(w, `{"build":{"status":%q}}`, build)
+		fmt.Fprintf(w, `{"build":{"status":%q},"services":%s}`, build, services)
 	}))
 	defer ci.Close()
 	gh := fakegithub.New()
@@ -204,6 +205,8 @@ targets:
 	for _, args := range [][]string{
 		{"watch", "pr", "acme/app#7", "--target", "wake", "--field", "a=b"},
 		{"watch", "pr", "acme/app#7", "--target", "wake", "--ignore", ".body~x"},
+		{"watch", "pr", "acme/app#7", "--target", "wake", "--ignore", "checks.key="},
+		{"watch", "pr", "acme/app#7", "--target", "wake", "--ignore", "checks=lint"},
 		{"watch", "pr", "acme/app#7", "--target", "wake", "--complete-when", "state="},
 		{"watch", "http", ci.URL, "--target", "wake", "--field", "=build.status"},
 	} {
@@ -222,6 +225,77 @@ targets:
 	if out := must("watch", "pr", "acme/app#1", "--target", "wake", "--noisy", "checks"); !strings.Contains(out, "watching github.pr:acme/app#1") {
 		t.Fatalf("watch pr --noisy checks output = %q", out)
 	}
+
+	watchJSON := func(args ...string) api.Watch {
+		t.Helper()
+		var w api.Watch
+		if err := json.Unmarshal([]byte(must(append(args, "--json")...)), &w); err != nil {
+			t.Fatal(err)
+		}
+		return w
+	}
+	polledAfter := func(id string) {
+		t.Helper()
+		since := time.Now()
+		waitFor("a poll of "+id, func() bool {
+			var ws []api.Watch
+			json.Unmarshal([]byte(must("list", "--json")), &ws)
+			return slices.ContainsFunc(ws, func(w api.Watch) bool { return w.ID == id && w.LastPollAt.After(since) })
+		})
+	}
+
+	// --quiet "" clears the quiet checks a PR has by default, so one check
+	// finishing wakes while checks_state stays pending.
+	gh.SetPR("acme/app#20", func(p *fakegithub.PR) {
+		p.HeadSHA = "c1"
+		p.CheckRuns = []fakegithub.Check{{Name: "lint", Status: "in_progress"}, {Name: "test", Status: "in_progress"}}
+	})
+	loud := watchJSON("watch", "pr", "acme/app#20", "--target", "wake", "--interval", "50ms", "--quiet", "", "--noisy", " comments ")
+	if q, n := loud.Spec.Policy.Quiet, loud.Spec.Policy.Noisy; q == nil || len(q) != 0 || strings.Join(n, ",") != "comments" {
+		t.Fatalf(`--quiet "" --noisy " comments " gave quiet %#v, noisy %#v`, q, n)
+	}
+	polledAfter(loud.ID)
+	gh.SetPR("acme/app#20", func(p *fakegithub.PR) {
+		p.CheckRuns[0] = fakegithub.Check{Name: "lint", Status: "completed", Conclusion: "success"}
+	})
+	waitFor("one check finishing to wake", func() bool {
+		return strings.Contains(must("events", "--subject", "github.pr:acme/app#20"), "github.pr:acme/app#20: checks changed")
+	})
+	if p := watchJSON("watch", "pr", "acme/app#21", "--target", "wake", "--quiet", " checks , reviews ", "--noisy", "").Spec.Policy; strings.Join(p.Quiet, ",") != "checks,reviews" || p.Noisy == nil || len(p.Noisy) != 0 {
+		t.Fatalf(`--quiet " checks , reviews " --noisy "" gave quiet %#v, noisy %#v`, p.Quiet, p.Noisy)
+	}
+	if out, code := rouse("watch", "pr", "acme/app#21", "--target", "wake", "--noisy", "checks", "--quiet", "checks"); code != 1 || !strings.Contains(out, "both noisy and quiet") {
+		t.Fatalf("checks both noisy and quiet in one watch: exit %d %q", code, out)
+	}
+	must("watch", "pr", "acme/app#21", "--target", "wake", "--quiet", "comments")
+
+	// --ignore drops map entries by key or by value.
+	svc := watchJSON("watch", "http", ci.URL+"/services", "--field", "services=services", "--target", "wake", "--interval", "50ms",
+		"--ignore", "services.key=canary", "--ignore", "services.value~^flap")
+	if ig := svc.Spec.Policy.Ignore; len(ig) != 2 || ig[0].Match["key"].Equals == nil || *ig[0].Match["key"].Equals != "canary" || ig[1].Match["value"].Regex != "^flap" {
+		t.Fatalf("--ignore gave %+v", ig)
+	}
+	polledAfter(svc.ID)
+	mu.Lock()
+	services = `{"api":"up","canary":"down","batch":"flapping"}`
+	mu.Unlock()
+	polledAfter(svc.ID)
+	mu.Lock()
+	services = `{"api":"down","canary":"down","batch":"flapping"}`
+	mu.Unlock()
+	polledAfter(svc.ID)
+	var svcEvents []api.Event
+	json.Unmarshal([]byte(must("events", "--subject", "http.json:"+ci.URL+"/services", "--json")), &svcEvents)
+	var tr struct {
+		State struct{ Services map[string]string }
+	}
+	if len(svcEvents) == 1 {
+		json.Unmarshal(svcEvents[0].Transition, &tr)
+	}
+	if len(svcEvents) != 1 || fmt.Sprint(tr.State.Services) != "map[api:down]" {
+		t.Fatalf("want one wake, for the api going down, with canary and batch ignored; got %d events: %v", len(svcEvents), svcEvents)
+	}
+
 	if out := must("version"); !strings.HasPrefix(out, "rouse ") {
 		t.Fatalf("version output = %q", out)
 	}

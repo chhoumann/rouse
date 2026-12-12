@@ -565,9 +565,9 @@ func (d *Daemon) pollOnce(ctx context.Context, w store.Watch, p *poller) bool {
 			Stream: store.WatchStream(w.ID), Subject: w.Subject, WatchID: w.ID,
 			Targets: []string{spec.Target}, Args: spec.Args,
 			Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
-				next := obs
-				if k.hold != nil {
-					next = k.hold(prev.Fields, obs)
+				next := policy.Filter(obs)
+				if k.derive != nil {
+					next = k.derive(prev.Fields, next)
 				}
 				return transition.Evaluate(prev, next, policy, started)
 			},

@@ -968,6 +968,109 @@ func TestNoisyChecksOverrideTheQuietDefault(t *testing.T) {
 	}
 }
 
+// An upstream pull_request_target workflow that fails on every fork PR pins
+// checks_state to failure. Ignored by key, it drops out of checks and the
+// rollup, so the real checks drive checks_state under the default quiet
+// checks. A second watch with no quiet fields shows the ignored workflow
+// changes nothing.
+func TestIgnoredCheckDropsOutOfChecksState(t *testing.T) {
+	gh := fakegithub.New()
+	defer gh.Close()
+	ref, subject := "acme/app#14", "github.pr:acme/app#14"
+	obsolete := fakegithub.Check{Name: "Clean obsolete PR work", Status: "completed", Conclusion: "startup_failure", WorkflowID: 1}
+	ci := func(status, conclusion string) []fakegithub.Check {
+		return []fakegithub.Check{
+			{Name: "PR Checks", Status: status, Conclusion: conclusion, WorkflowID: 2},
+			{Name: "Mobile Checks", Status: status, Conclusion: conclusion, WorkflowID: 3},
+		}
+	}
+	gh.SetPR(ref, func(p *fakegithub.PR) {
+		p.HeadSHA, p.WorkflowRuns = "a1", append(ci("completed", "action_required"), obsolete)
+	})
+	t.Setenv("GITHUB_TOKEN", "test-token")
+	h := start(t, fmt.Sprintf("github_api_url: %s\ntargets:\n  a: {type: exec, command: [\"true\"]}\n", gh.URL))
+	ignore := []transition.Filter{{Field: "checks", Match: transition.Match{"key": {Regex: "^workflow:Clean obsolete"}}}}
+	def := h.watch(api.WatchSpec{Kind: "github.pr", Ref: ref, Target: "a", Interval: "20ms", Policy: api.PolicySpec{Ignore: ignore}})
+	loud := h.watch(api.WatchSpec{Kind: "github.pr", Ref: ref, Target: "a", Interval: "20ms", Policy: api.PolicySpec{Ignore: ignore, Quiet: []string{}}})
+	poll := func() { h.polled(def.ID); h.polled(loud.ID) }
+	events := func(id string) []api.Event {
+		return slices.DeleteFunc(h.events(subject), func(e api.Event) bool { return e.WatchID != id })
+	}
+	poll()
+
+	gh.SetPR(ref, func(p *fakegithub.PR) { p.WorkflowRuns[2].Conclusion = "cancelled" })
+	poll()
+	gh.SetPR(ref, func(p *fakegithub.PR) {
+		p.WorkflowRuns = append(p.WorkflowRuns, fakegithub.Check{Name: "Clean obsolete PR caches", Status: "completed", Conclusion: "startup_failure", WorkflowID: 4})
+	})
+	poll()
+	if ev := h.events(subject); len(ev) != 0 {
+		t.Fatalf("ignored workflows changed the watched state: %v", summaries(ev))
+	}
+
+	gh.SetPR(ref, func(p *fakegithub.PR) { p.WorkflowRuns = append(ci("completed", "success"), p.WorkflowRuns[2:]...) })
+	poll()
+	gh.SetPR(ref, func(p *fakegithub.PR) { p.HeadSHA, p.WorkflowRuns = "b2", append(ci("in_progress", ""), obsolete) })
+	poll()
+	gh.SetPR(ref, func(p *fakegithub.PR) {
+		p.WorkflowRuns[0] = fakegithub.Check{Name: "PR Checks", Status: "completed", Conclusion: "success", WorkflowID: 2}
+	})
+	poll()
+	gh.SetPR(ref, func(p *fakegithub.PR) {
+		p.WorkflowRuns[1] = fakegithub.Check{Name: "Mobile Checks", Status: "completed", Conclusion: "success", WorkflowID: 3}
+	})
+	poll()
+	wantEvents(t, events(def.ID),
+		"substantive: "+subject+": checks changed, checks_state action_required -> success",
+		"substantive: "+subject+": checks changed, checks_state success -> pending, head_sha a1 -> b2",
+		"substantive: "+subject+": checks changed, checks_state pending -> success",
+	)
+	wantEvents(t, events(loud.ID),
+		"substantive: "+subject+": checks changed, checks_state action_required -> success",
+		"substantive: "+subject+": checks changed, checks_state success -> pending, head_sha a1 -> b2",
+		"substantive: "+subject+": checks changed",
+		"substantive: "+subject+": checks changed, checks_state pending -> success",
+	)
+}
+
+// A config watch's new ignore filters apply on the next start: checks_state
+// follows the checks they leave, down to "none" when they leave none.
+func TestConfigIgnoreChangeRollsChecksStateUpAgain(t *testing.T) {
+	gh := fakegithub.New()
+	defer gh.Close()
+	gh.SetPR("acme/app#15", func(p *fakegithub.PR) {
+		p.HeadSHA = "a1"
+		p.WorkflowRuns = []fakegithub.Check{
+			{Name: "Clean obsolete PR work", Status: "completed", Conclusion: "startup_failure"},
+			{Name: "PR Checks", Status: "completed", Conclusion: "action_required"},
+		}
+	})
+	t.Setenv("GITHUB_TOKEN", "test-token")
+	dir := t.TempDir()
+	var h *harness
+	for _, policy := range []string{
+		`{}`,
+		`{ignore: [{field: checks, match: {key: {equals: "workflow:Clean obsolete PR work"}}}]}`,
+		`{ignore: [{field: checks, match: {value: {in: [startup_failure, action_required]}}}]}`,
+	} {
+		if h != nil {
+			h.stop()
+		}
+		h = startIn(t, dir, fmt.Sprintf(`
+github_api_url: %s
+targets:
+  a: {type: exec, command: ["true"]}
+watches:
+  - {id: fork, kind: github.pr, ref: "acme/app#15", target: a, interval: 20ms, policy: %s}
+`, gh.URL, policy), quiet())
+		h.polled("fork")
+	}
+	wantEvents(t, h.events("github.pr:acme/app#15"),
+		"substantive: github.pr:acme/app#15: checks changed, checks_state failure -> action_required",
+		"substantive: github.pr:acme/app#15: checks changed, checks_state action_required -> none",
+	)
+}
+
 func TestListenNeverRemovesAFileThatIsNotASocket(t *testing.T) {
 	cfg := testConfig(t)
 	if err := os.WriteFile(cfg.UnixSocket, []byte("precious"), 0o600); err != nil {

@@ -14,6 +14,8 @@
 #     as a comment or as a COMMENTED review
 #   - one check finishing while checks_state stays the same
 #   - a check moving from queued to in_progress
+#   - an upstream workflow that fails on every fork PR, ignored by name, so
+#     it never holds checks_state at failure
 #
 # The target uses `orca agent send`, which works headless. See
 # orca-target.yaml for why.
@@ -34,6 +36,12 @@ defaults:
         match:
           author: {regex: '\[bot\]$'}
           body: {regex: '(?i)(review (triggered|in progress)|auto-?review(s)? (is|are) (paused|disabled))'}
+      # checks is a map, so a filter matches its key (the check name) or
+      # value (its state). Agents can add the same with
+      # --ignore 'checks.key~^workflow:Clean obsolete'
+      - field: checks
+        match:
+          key: {regex: '^workflow:Clean obsolete'}
 
 # A declarative watch. Agents can add the same with:
 #   rouse watch pr upstream-org/project#1234 --target orca --arg session=orca_session_id:<uuid> --once-done

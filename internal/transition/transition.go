@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 )
@@ -50,7 +51,8 @@ type Policy struct {
 	// Quiet names fields whose changes never wake on their own. They are
 	// stored, and ride along when another field wakes.
 	Quiet []string `json:"quiet"`
-	// Ignore drops list items before fingerprinting, so they never count as change.
+	// Ignore drops list items and map entries before fingerprinting, so they
+	// never count as change.
 	Ignore []Filter `json:"ignore"`
 	// EmitInitial wakes on the first observation instead of silently taking a baseline.
 	EmitInitial bool `json:"emit_initial"`
@@ -69,7 +71,8 @@ type Policy struct {
 	AutoComplete Match `json:"auto_complete,omitempty"`
 }
 
-// Filter drops items of the list field Field for which Match holds.
+// Filter drops the items of list field Field, or the entries of map field
+// Field, for which Match holds. Match sees a map entry as {"key": k, "value": v}.
 type Filter struct {
 	Field string `json:"field"`
 	Match Match  `json:"match"`
@@ -117,7 +120,7 @@ func Evaluate(prev Snapshot, next Observation, p Policy, now time.Time) (Snapsho
 	if prev.Completed {
 		return prev, nil, nil
 	}
-	fields := p.filter(next)
+	fields := p.Filter(next)
 	fp, err := Fingerprint(fields)
 	if err != nil {
 		return prev, nil, err
@@ -190,23 +193,29 @@ func (p Policy) allows(env map[string]any) bool {
 	return len(p.SuppressWhen) == 0 || !p.SuppressWhen.Holds(env)
 }
 
-func (p Policy) filter(next Observation) map[string]any {
-	out := make(map[string]any, len(next))
-	for k, v := range next {
-		out[k] = v
-	}
+// Filter returns a copy of next without the items and entries p ignores.
+// Filtering twice drops nothing more.
+func (p Policy) Filter(next Observation) Observation {
+	out := maps.Clone(next)
 	for _, f := range p.Ignore {
-		items, ok := out[f.Field].([]any)
-		if !ok {
-			continue
-		}
-		kept := make([]any, 0, len(items))
-		for _, item := range items {
-			if !f.Match.Holds(item) {
-				kept = append(kept, item)
+		switch v := out[f.Field].(type) {
+		case []any:
+			kept := make([]any, 0, len(v))
+			for _, item := range v {
+				if !f.Match.Holds(item) {
+					kept = append(kept, item)
+				}
 			}
+			out[f.Field] = kept
+		case map[string]any:
+			kept := make(map[string]any, len(v))
+			for k, e := range v {
+				if !f.Match.Holds(map[string]any{"key": k, "value": e}) {
+					kept[k] = e
+				}
+			}
+			out[f.Field] = kept
 		}
-		out[f.Field] = kept
 	}
 	return out
 }

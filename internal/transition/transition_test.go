@@ -393,3 +393,23 @@ func TestEvaluateRejectsNonJSONValues(t *testing.T) {
 		t.Fatal("a channel in an observation was accepted")
 	}
 }
+
+func TestObservationNumbersCompareByValue(t *testing.T) {
+	one, oneDot := Observation{"v": json.Number("1")}, Observation{"v": json.Number("1.0")}
+	if fingerprint(t, one) != fingerprint(t, oneDot) {
+		t.Fatal("Observation 1 and 1.0 fingerprint differently")
+	}
+
+	p := Policy{
+		Ignore:       []Filter{{Field: "checks", Match: Match{"value": {Equals: ptr("skipped")}}}},
+		AutoComplete: Match{"prev.v": {Equals: ptr("1")}},
+	}
+	if fingerprint(t, p.Filter(one)) != fingerprint(t, p.Filter(oneDot)) {
+		t.Fatal("filtered Observation 1 and 1.0 fingerprint differently")
+	}
+	snap, _ := step(t, Snapshot{}, one, p, t0)
+	next, tr := step(t, snap, oneDot, p, t0)
+	if tr != nil || next.Completed || next.Fingerprint != snap.Fingerprint {
+		t.Fatalf("1 -> 1.0 changed the watch: transition %+v, completed %v", tr, next.Completed)
+	}
+}

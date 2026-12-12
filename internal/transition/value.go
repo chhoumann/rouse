@@ -33,6 +33,8 @@ func byValue(v any) any {
 	switch x := v.(type) {
 	case json.Number:
 		return json.Number(normalNumber(string(x)))
+	case Observation:
+		return byValue(map[string]any(x))
 	case map[string]any:
 		out := make(map[string]any, len(x))
 		for k, e := range x {

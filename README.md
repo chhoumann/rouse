@@ -9,7 +9,7 @@ rouse is one static Go binary with an embedded SQLite database. It needs no CGO 
 Download a static binary for `linux/amd64`, `linux/arm64`, `darwin/amd64`, or `darwin/arm64` from [GitHub Releases](https://github.com/chhoumann/rouse/releases), check it against `SHA256SUMS`, and put it on your `PATH`:
 
 ```sh
-V=v0.1.0
+V=v0.1.1
 OS=$(uname -s | tr '[:upper:]' '[:lower:]')
 ARCH=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
 F=rouse_${V}_${OS}_${ARCH}.tar.gz

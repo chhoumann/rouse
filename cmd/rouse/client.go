@@ -123,22 +123,11 @@ func watch(ctx context.Context, c *api.Client, args []string, out io.Writer) err
 		spec.Policy.Quiet = commaList(quiet)
 	}
 	for _, ig := range ignore {
-		// The first ~ or = ends the path, so the regex or value after it may hold either.
-		op := strings.IndexAny(ig, "~=")
-		lhs, want := ig, ""
-		if op >= 0 {
-			lhs, want = ig[:op], ig[op+1:]
-		}
-		field, path, _ := strings.Cut(lhs, ".")
-		field, path = strings.TrimSpace(field), strings.TrimSpace(path)
-		if op < 0 || field == "" || path == "" || want == "" {
+		f, ok := parseIgnore(ig)
+		if !ok {
 			return usagef("--ignore: want field.path~regex or field.path=value, got %q", ig)
 		}
-		cond := transition.Cond{Regex: want}
-		if ig[op] == '=' {
-			cond = transition.Cond{Equals: &want}
-		}
-		spec.Policy.Ignore = append(spec.Policy.Ignore, transition.Filter{Field: field, Match: transition.Match{path: cond}})
+		spec.Policy.Ignore = append(spec.Policy.Ignore, f)
 	}
 	for _, cw := range completeWhen {
 		field, values, found := strings.Cut(cw, "=")
@@ -390,4 +379,27 @@ func ago(t time.Time) string {
 func firstLine(s string) string {
 	line, _, _ := strings.Cut(s, "\n")
 	return line
+}
+
+func parseIgnore(ig string) (transition.Filter, bool) {
+	// A ~ wins over =, so a regex rule's path may hold = and its regex may
+	// hold either. Without a ~, the first = ends the path.
+	op := strings.Index(ig, "~")
+	if op < 0 {
+		op = strings.Index(ig, "=")
+	}
+	lhs, want := ig, ""
+	if op >= 0 {
+		lhs, want = ig[:op], ig[op+1:]
+	}
+	field, path, _ := strings.Cut(lhs, ".")
+	field, path = strings.TrimSpace(field), strings.TrimSpace(path)
+	if op < 0 || field == "" || path == "" || want == "" {
+		return transition.Filter{}, false
+	}
+	cond := transition.Cond{Regex: want}
+	if ig[op] == '=' {
+		cond = transition.Cond{Equals: &want}
+	}
+	return transition.Filter{Field: field, Match: transition.Match{path: cond}}, true
 }

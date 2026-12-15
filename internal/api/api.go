@@ -104,9 +104,10 @@ func (p PolicySpec) Policy() (transition.Policy, error) {
 type WatchSpec struct {
 	// ID is chosen by the daemon for API watches and required for config watches.
 	ID string `json:"id,omitempty"`
-	// Kind is github.pr, github.issue, github.run or http.json.
+	// Kind is github.pr, github.issue, github.run, github.repo or http.json.
 	Kind string `json:"kind"`
-	// Ref is owner/repo#number for GitHub kinds, a URL for http.json.
+	// Ref is owner/repo#number for GitHub kinds, owner/repo for github.repo,
+	// a URL for http.json.
 	Ref    string            `json:"ref"`
 	Target string            `json:"target"`
 	Args   map[string]string `json:"args,omitempty"`
@@ -119,7 +120,8 @@ type WatchSpec struct {
 	// so an API client cannot read the daemon's environment.
 	Headers map[string]string `json:"headers,omitempty"`
 	// OnceDone completes the watch at the kind's terminal state (merged or
-	// closed PR, closed issue, completed run) unless the policy sets auto_complete.
+	// closed PR, closed issue, completed run) unless the policy sets
+	// auto_complete. github.repo and http.json have none, so they need it.
 	OnceDone bool       `json:"once_done,omitempty"`
 	Policy   PolicySpec `json:"policy"`
 }

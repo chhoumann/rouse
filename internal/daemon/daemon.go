@@ -567,7 +567,7 @@ func (d *Daemon) pollOnce(ctx context.Context, w store.Watch, p *poller) bool {
 			Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
 				next := policy.Filter(obs)
 				if k.derive != nil {
-					next = k.derive(prev.Fields, next)
+					next = k.derive(prev.Fields, obs, next)
 				}
 				return transition.Evaluate(prev, next, policy, started)
 			},

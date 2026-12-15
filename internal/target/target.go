@@ -166,7 +166,7 @@ func execTarget(cfg Config) (func(context.Context, []byte, Envelope) error, []*t
 			if err := tmpl.Execute(&b, env); err != nil {
 				return fmt.Errorf("command[%d]: %w", i, err)
 			}
-			args[i] = b.String()
+			args[i] = noNUL(b.String())
 		}
 		cmd := exec.CommandContext(ctx, args[0], args[1:]...)
 		// One line per wake, so a command that appends stdin to a file writes JSONL.
@@ -198,8 +198,15 @@ func envVars(env Envelope) []string {
 	for k, v := range env.Args {
 		vars = append(vars, "ROUSE_ARG_"+envName(k)+"="+v)
 	}
+	for i, kv := range vars {
+		vars[i] = noNUL(kv)
+	}
 	return vars
 }
+
+// noNUL drops the NUL bytes the OS refuses in an argument or environment
+// variable, where watched data, such as a JSON key, can carry them.
+func noNUL(s string) string { return strings.ReplaceAll(s, "\x00", "") }
 
 func envName(s string) string {
 	return strings.Map(func(r rune) rune {

@@ -3,6 +3,7 @@
 package fakegithub
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -10,13 +11,16 @@ import (
 	"hash/fnv"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Check is a check run or a workflow run. A workflow run without a
-// WorkflowID gets one derived from its name.
+// WorkflowID gets one derived from its name. A repository's run without a
+// HeadBranch ran on the default branch, and one without an Event on a push.
 type Check struct {
 	Name       string
 	Status     string
@@ -24,20 +28,30 @@ type Check struct {
 	WorkflowID int64
 	RunNumber  int64
 	RunAttempt int64
+	HeadBranch string
+	Event      string
 }
 
 type Status struct {
 	Context, State string
 }
 
+// Comment is a comment or a review. It was created, or submitted, At
+// seconds after a fixed time, or ID seconds without an At, so a higher ID is
+// newer.
 type Comment struct {
 	ID    int64
 	User  string
 	Body  string
 	State string
+	At    int64
 }
 
 type PR struct {
+	Title          string
+	User           string
+	Draft          bool
+	Labels         []string
 	State          string
 	Merged         bool
 	MergeableState string
@@ -46,14 +60,33 @@ type PR struct {
 	Statuses       []Status
 	WorkflowRuns   []Check
 	Comments       []Comment
+	ReviewComments []Comment
 	Reviews        []Comment
+	// updated orders pull requests by their last SetPR, as GitHub's
+	// updated_at does by their last change, and is never before a comment or
+	// review on the pull request.
+	updated int64
 }
 
 type Issue struct {
+	Title     string
+	User      string
 	State     string
 	Labels    []string
 	Assignees []string
 	Comments  []Comment
+}
+
+// Repo is a repository. Its issues and pull requests are the ones SetIssue
+// and SetPR hold under its name.
+type Repo struct {
+	DefaultBranch string
+	Runs          []Check
+	// WorkflowStates holds the state of a workflow by ID, such as "deleted".
+	// A workflow with runs and no state here is active.
+	WorkflowStates map[int64]string
+	// ActionsDisabled answers 404 for its workflow runs.
+	ActionsDisabled bool
 }
 
 type Run struct {
@@ -70,30 +103,41 @@ type commit struct {
 type Server struct {
 	*httptest.Server
 	mu          sync.Mutex
+	repos       map[string]*Repo
 	prs         map[string]*PR
 	issues      map[string]*Issue
 	runs        map[string]*Run
 	commits     map[string]commit
+	clock       int64
 	fail        string
+	requests    map[string]int
 	pullFetches int
 	pull304s    int
 	notModified int
+	full        int
 }
 
 func New() *Server {
-	s := &Server{prs: map[string]*PR{}, issues: map[string]*Issue{}, runs: map[string]*Run{}, commits: map[string]commit{}}
+	s := &Server{repos: map[string]*Repo{}, prs: map[string]*PR{}, issues: map[string]*Issue{}, runs: map[string]*Run{}, commits: map[string]commit{}, requests: map[string]int{}}
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /repos/{o}/{r}", s.repo)
+	mux.HandleFunc("GET /repos/{o}/{r}/issues", s.repoIssues)
+	mux.HandleFunc("GET /repos/{o}/{r}/pulls", s.repoPulls)
+	mux.HandleFunc("GET /repos/{o}/{r}/issues/comments", s.repoComments)
+	mux.HandleFunc("GET /repos/{o}/{r}/pulls/comments", s.repoComments)
 	mux.HandleFunc("GET /repos/{o}/{r}/pulls/{n}", s.pull)
 	mux.HandleFunc("GET /repos/{o}/{r}/pulls/{n}/reviews", s.prList(func(p *PR) []any { return comments(p.Reviews) }))
-	mux.HandleFunc("GET /repos/{o}/{r}/pulls/{n}/comments", s.prList(func(*PR) []any { return []any{} }))
+	mux.HandleFunc("GET /repos/{o}/{r}/pulls/{n}/comments", s.prList(func(p *PR) []any { return comments(p.ReviewComments) }))
 	mux.HandleFunc("GET /repos/{o}/{r}/issues/{n}/comments", s.issueComments)
 	mux.HandleFunc("GET /repos/{o}/{r}/issues/{n}", s.issue)
 	mux.HandleFunc("GET /repos/{o}/{r}/commits/{sha}/check-runs", s.commitList("check_runs", func(c commit) []any { return checkRuns(c.checkRuns) }))
 	mux.HandleFunc("GET /repos/{o}/{r}/commits/{sha}/status", s.commitList("statuses", func(c commit) []any { return statuses(c.statuses) }))
-	mux.HandleFunc("GET /repos/{o}/{r}/actions/runs", s.commitList("workflow_runs", func(c commit) []any { return workflowRuns(c.workflowRuns) }))
+	mux.HandleFunc("GET /repos/{o}/{r}/actions/runs", s.actionsRuns)
 	mux.HandleFunc("GET /repos/{o}/{r}/actions/runs/{n}", s.run)
+	mux.HandleFunc("GET /repos/{o}/{r}/actions/workflows", s.workflows)
 	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
+		s.requests[r.URL.Path]++
 		fail := s.fail != "" && strings.Contains(r.URL.Path, s.fail)
 		s.mu.Unlock()
 		if fail {
@@ -113,6 +157,17 @@ func (s *Server) Fail(substr string) {
 	s.fail = substr
 }
 
+// SetRepo edits the repository name, owner/repo, whose default branch
+// starts as main.
+func (s *Server) SetRepo(name string, edit func(*Repo)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.repos[name] == nil {
+		s.repos[name] = &Repo{DefaultBranch: "main"}
+	}
+	edit(s.repos[name])
+}
+
 func (s *Server) SetPR(ref string, edit func(*PR)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -121,6 +176,11 @@ func (s *Server) SetPR(ref string, edit func(*PR)) {
 	}
 	p := s.prs[ref]
 	edit(p)
+	s.clock++
+	for _, c := range slices.Concat(p.Comments, p.ReviewComments, p.Reviews) {
+		s.clock = max(s.clock, c.ID)
+	}
+	p.updated = s.clock
 	s.commits[p.HeadSHA] = commit{checkRuns: p.CheckRuns, workflowRuns: p.WorkflowRuns, statuses: p.Statuses}
 }
 
@@ -146,6 +206,26 @@ func (s *Server) PullFetches() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.pullFetches
+}
+
+// Requests counts the requests whose path contains substr.
+func (s *Server) Requests(substr string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for path, count := range s.requests {
+		if strings.Contains(path, substr) {
+			n += count
+		}
+	}
+	return n
+}
+
+// FullResponses counts the responses that carried a body rather than 304.
+func (s *Server) FullResponses() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.full
 }
 
 func (s *Server) NotModified() int {
@@ -252,6 +332,200 @@ func (s *Server) run(w http.ResponseWriter, r *http.Request) {
 	s.write(w, r, map[string]any{"status": run.Status, "conclusion": run.Conclusion, "head_sha": run.HeadSHA})
 }
 
+func (s *Server) repo(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	repo := s.repos[r.PathValue("o")+"/"+r.PathValue("r")]
+	if repo == nil {
+		http.NotFound(w, r)
+		return
+	}
+	s.write(w, r, map[string]any{"full_name": r.PathValue("o") + "/" + r.PathValue("r"), "default_branch": repo.DefaultBranch})
+}
+
+// numbered is one issue or pull request of a repository.
+type numbered struct {
+	n     int64
+	pr    *PR
+	issue *Issue
+}
+
+// numbers lists the repository's issues and pull requests, newest first.
+func (s *Server) numbers(r *http.Request) []numbered {
+	prefix := r.PathValue("o") + "/" + r.PathValue("r") + "#"
+	var out []numbered
+	for ref, p := range s.prs {
+		if n, ok := strings.CutPrefix(ref, prefix); ok {
+			num, _ := strconv.ParseInt(n, 10, 64)
+			out = append(out, numbered{n: num, pr: p})
+		}
+	}
+	for ref, i := range s.issues {
+		if n, ok := strings.CutPrefix(ref, prefix); ok {
+			num, _ := strconv.ParseInt(n, 10, 64)
+			out = append(out, numbered{n: num, issue: i})
+		}
+	}
+	slices.SortFunc(out, func(a, b numbered) int { return cmp.Compare(b.n, a.n) })
+	return out
+}
+
+func (s *Server) issueURL(r *http.Request, kind string, n int64) string {
+	return fmt.Sprintf("%s/repos/%s/%s/%s/%d", s.URL, r.PathValue("o"), r.PathValue("r"), kind, n)
+}
+
+// repoIssues lists open issues, and open pull requests as issues, as
+// GitHub does.
+func (s *Server) repoIssues(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := []any{}
+	for _, it := range s.numbers(r) {
+		switch {
+		case it.issue != nil && it.issue.State == "open":
+			out = append(out, map[string]any{"number": it.n, "title": it.issue.Title, "state": "open",
+				"user": map[string]any{"login": it.issue.User}, "labels": labels(it.issue.Labels), "comments": len(it.issue.Comments)})
+		case it.pr != nil && it.pr.State == "open":
+			out = append(out, map[string]any{"number": it.n, "title": it.pr.Title, "state": "open",
+				"user": map[string]any{"login": it.pr.User}, "labels": labels(it.pr.Labels), "comments": len(it.pr.Comments),
+				"pull_request": map[string]any{"url": s.issueURL(r, "pulls", it.n)}})
+		}
+	}
+	s.writePage(w, r, out, "")
+}
+
+func (s *Server) repoPulls(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := []any{}
+	for _, it := range s.numbers(r) {
+		if p := it.pr; p != nil && p.State == "open" {
+			out = append(out, map[string]any{"number": it.n, "title": p.Title, "state": "open", "draft": p.Draft,
+				"user": map[string]any{"login": p.User}, "labels": labels(p.Labels), "head": map[string]any{"sha": p.HeadSHA},
+				"updated_at": stamp(p.updated)})
+		}
+	}
+	s.writePage(w, r, out, "")
+}
+
+// repoComments lists the repository's issue and pull request comments, or
+// with /pulls/comments its review comments, sorted by creation.
+func (s *Server) repoComments(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	review := strings.HasSuffix(r.URL.Path, "/pulls/comments")
+	var out []any
+	for _, it := range s.numbers(r) {
+		var list []Comment
+		switch {
+		case review && it.pr != nil:
+			list = it.pr.ReviewComments
+		case !review && it.pr != nil:
+			list = it.pr.Comments
+		case !review && it.issue != nil:
+			list = it.issue.Comments
+		}
+		for _, c := range comments(list) {
+			if review {
+				c.(map[string]any)["pull_request_url"] = s.issueURL(r, "pulls", it.n)
+				c.(map[string]any)["path"] = "main.go"
+			} else {
+				c.(map[string]any)["issue_url"] = s.issueURL(r, "issues", it.n)
+			}
+			out = append(out, c)
+		}
+	}
+	slices.SortFunc(out, func(a, b any) int {
+		return cmp.Compare(a.(map[string]any)["id"].(int64), b.(map[string]any)["id"].(int64))
+	})
+	if r.URL.Query().Get("direction") == "desc" {
+		slices.Reverse(out)
+	}
+	s.writePage(w, r, append([]any{}, out...), "")
+}
+
+// actionsRuns serves the workflow runs of one commit, by head_sha, or else
+// of the repository, filtered by branch and event as GitHub does.
+func (s *Server) actionsRuns(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	if q.Has("head_sha") {
+		s.commitList("workflow_runs", func(c commit) []any { return workflowRuns(c.workflowRuns) })(w, r)
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	repo := s.repos[r.PathValue("o")+"/"+r.PathValue("r")]
+	if repo == nil || repo.ActionsDisabled {
+		http.NotFound(w, r)
+		return
+	}
+	// GitHub numbers runs in the order they start, and a re-run keeps its id.
+	ids := map[[2]int64]int64{}
+	for _, c := range repo.Runs {
+		if run := [2]int64{workflowID(c), c.RunNumber}; ids[run] == 0 {
+			ids[run] = int64(len(ids) + 1)
+		}
+	}
+	var runs []Check
+	listed := map[[2]int64]bool{}
+	for _, c := range slices.Backward(repo.Runs) {
+		// GitHub lists a run once, at its latest attempt, so a run appended
+		// again, as a re-run is, replaces the entry before it.
+		run := [2]int64{workflowID(c), c.RunNumber}
+		if listed[run] {
+			continue
+		}
+		listed[run] = true
+		c.HeadBranch, c.Event = cmp.Or(c.HeadBranch, repo.DefaultBranch), cmp.Or(c.Event, "push")
+		if b := q.Get("branch"); b != "" && c.HeadBranch != b {
+			continue
+		}
+		if e := q.Get("event"); e != "" && c.Event != e {
+			continue
+		}
+		runs = append(runs, c)
+	}
+	out := workflowRuns(runs)
+	for i, c := range runs {
+		out[i].(map[string]any)["id"] = ids[[2]int64{workflowID(c), c.RunNumber}]
+	}
+	s.writePage(w, r, out, "workflow_runs")
+}
+
+// workflows lists each workflow the repository's runs name, under the name
+// of its newest run, as GitHub lists a renamed workflow under its new name.
+func (s *Server) workflows(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	repo := s.repos[r.PathValue("o")+"/"+r.PathValue("r")]
+	if repo == nil || repo.ActionsDisabled {
+		http.NotFound(w, r)
+		return
+	}
+	out := []any{}
+	listed := map[int64]bool{}
+	for _, c := range slices.Backward(repo.Runs) {
+		if id := workflowID(c); !listed[id] {
+			listed[id] = true
+			out = append(out, map[string]any{"id": id, "name": c.Name, "state": cmp.Or(repo.WorkflowStates[id], "active")})
+		}
+	}
+	s.writePage(w, r, out, "workflows")
+}
+
+func labels(names []string) []any {
+	out := []any{}
+	for _, name := range names {
+		out = append(out, map[string]any{"name": name})
+	}
+	return out
+}
+
+// stamp is the time n seconds after a fixed time, as GitHub writes it.
+func stamp(n int64) string {
+	return time.Unix(1_700_000_000+n, 0).UTC().Format(time.RFC3339)
+}
+
 func checkRuns(list []Check) []any {
 	out := []any{}
 	for _, c := range list {
@@ -263,16 +537,20 @@ func checkRuns(list []Check) []any {
 func workflowRuns(list []Check) []any {
 	out := []any{}
 	for _, c := range list {
-		id := c.WorkflowID
-		if id == 0 {
-			h := fnv.New32a()
-			h.Write([]byte(c.Name))
-			id = int64(h.Sum32())
-		}
 		out = append(out, map[string]any{"name": c.Name, "status": c.Status, "conclusion": c.Conclusion,
-			"workflow_id": id, "run_number": c.RunNumber, "run_attempt": max(c.RunAttempt, 1)})
+			"workflow_id": workflowID(c), "run_number": c.RunNumber, "run_attempt": max(c.RunAttempt, 1),
+			"head_branch": c.HeadBranch, "event": c.Event})
 	}
 	return out
+}
+
+func workflowID(c Check) int64 {
+	if c.WorkflowID != 0 {
+		return c.WorkflowID
+	}
+	h := fnv.New32a()
+	h.Write([]byte(c.Name))
+	return int64(h.Sum32())
 }
 
 func statuses(list []Status) []any {
@@ -286,9 +564,10 @@ func statuses(list []Status) []any {
 func comments(list []Comment) []any {
 	out := []any{}
 	for _, c := range list {
-		m := map[string]any{"id": c.ID, "body": c.Body, "user": map[string]any{"login": c.User}}
+		at := stamp(cmp.Or(c.At, c.ID))
+		m := map[string]any{"id": c.ID, "body": c.Body, "user": map[string]any{"login": c.User}, "created_at": at}
 		if c.State != "" {
-			m["state"] = c.State
+			m["state"], m["submitted_at"] = c.State, at
 		}
 		out = append(out, m)
 	}
@@ -325,6 +604,7 @@ func (s *Server) write(w http.ResponseWriter, r *http.Request, v any) bool {
 		w.WriteHeader(http.StatusNotModified)
 		return false
 	}
+	s.full++
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Content-Type", "application/json")
 	w.Write(body)

@@ -1,0 +1,55 @@
+# Watch a whole repository you maintain, and never wake on your own work.
+#
+# Agents add the same watch with:
+#   rouse watch repo acme/app --target orca --arg session=orca_session_id:<uuid> \
+#     --ignore 'comments.author=my-bot' --ignore 'reviews.author=my-bot'
+#
+# What wakes the agent:
+#   - issues: a new issue, a closed one, or a title or label change
+#   - prs: a new pull request, a push, a draft flip, a title or label change,
+#     a merge or close
+#   - workflows_state: the newest finished run of each workflow on the
+#     default branch or for a release moves between success, failure and
+#     action_required
+#   - comments and reviews from others, at most 3 times between those changes
+# What never wakes it:
+#   - its own comments and reviews, however many it posts
+#   - an older comment falling off GitHub's newest page
+#   - CI on another branch or on a pull request
+#   - a push to the default branch whose CI passes, or whose run a newer
+#     push cancels, or a re-run or a deploy waiting on approval, until it
+#     finishes
+#   - GitHub's own jobs, such as Dependabot updates and Pages builds
+# issues and prs name no actor, so a label the agent adds or a commit it
+# pushes still wakes it. Its own pull requests drop out with
+#   --ignore 'prs.value.author=my-bot'
+#
+# The target uses `orca agent send`, which works headless. See
+# orca-target.yaml for why.
+
+targets:
+  orca:
+    type: exec
+    command: [orca, agent, send, "--id={{.Args.session}}", "--text=rouse: {{.Summary}}"]
+    coalesce: true
+
+# Layered under every github.repo watch, including ones agents add with
+# `rouse watch repo`.
+defaults:
+  github.repo:
+    ignore:
+      - field: comments
+        match: {author: {equals: my-bot}}
+      - field: reviews
+        match: {author: {equals: my-bot}}
+      # Review bots that comment on every pull request.
+      - field: comments
+        match: {author: {regex: '\[bot\]$'}}
+
+watches:
+  - id: acme-app
+    kind: github.repo
+    ref: acme/app
+    target: orca
+    args: {session: "orca_session_id:<uuid>"}
+    interval: 60s

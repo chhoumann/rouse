@@ -26,6 +26,7 @@ Usage:
   rouse watch pr <owner/repo#number> --target <name> [options]
   rouse watch issue <owner/repo#number> --target <name> [options]
   rouse watch run <owner/repo#run_id> --target <name> [options]
+  rouse watch repo <owner/repo> --target <name> [options]
   rouse watch http <url> --field <name=path>... --target <name> [options]
   rouse list | status | routes [--json]
   rouse unwatch <id> [--json]
@@ -45,7 +46,8 @@ Watch options:
                         key and value (repeatable)
   --cooldown 10m        minimum gap between noisy wakes
   --emit-initial        wake on the first observation too
-  --once-done           stop after the terminal state (merged/closed PR, closed issue, completed run)
+  --once-done           stop after the terminal state (merged/closed PR, closed issue, completed run);
+                        a repo has none, so use --complete-when
   --complete-when f=a,b stop once field f is a or b (repeatable)
   --field name=path     http: field to extract, a dot path into the response (repeatable)
   --header 'K: V'       http: request header, sent as written (repeatable)

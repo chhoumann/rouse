@@ -29,6 +29,8 @@ func valueKey(v any) ([]byte, error) {
 	return Canonical(byValue(v))
 }
 
+// byValue keeps a nil list or map nil, so it encodes as the null the store
+// writes for it.
 func byValue(v any) any {
 	switch x := v.(type) {
 	case json.Number:
@@ -36,12 +38,18 @@ func byValue(v any) any {
 	case Observation:
 		return byValue(map[string]any(x))
 	case map[string]any:
+		if x == nil {
+			return x
+		}
 		out := make(map[string]any, len(x))
 		for k, e := range x {
 			out[k] = byValue(e)
 		}
 		return out
 	case []any:
+		if x == nil {
+			return x
+		}
 		out := make([]any, len(x))
 		for i, e := range x {
 			out[i] = byValue(e)

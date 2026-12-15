@@ -61,7 +61,8 @@ type PR struct {
 	ReviewComments []Comment
 	Reviews        []Comment
 	// updated orders pull requests by their last SetPR, as GitHub's
-	// updated_at does by their last change.
+	// updated_at does by their last change, and is never before a comment or
+	// review on the pull request.
 	updated int64
 }
 
@@ -79,6 +80,9 @@ type Issue struct {
 type Repo struct {
 	DefaultBranch string
 	Runs          []Check
+	// WorkflowStates holds the state of a workflow by ID, such as "deleted".
+	// A workflow with runs and no state here is active.
+	WorkflowStates map[int64]string
 	// ActionsDisabled answers 404 for its workflow runs.
 	ActionsDisabled bool
 }
@@ -128,6 +132,7 @@ func New() *Server {
 	mux.HandleFunc("GET /repos/{o}/{r}/commits/{sha}/status", s.commitList("statuses", func(c commit) []any { return statuses(c.statuses) }))
 	mux.HandleFunc("GET /repos/{o}/{r}/actions/runs", s.actionsRuns)
 	mux.HandleFunc("GET /repos/{o}/{r}/actions/runs/{n}", s.run)
+	mux.HandleFunc("GET /repos/{o}/{r}/actions/workflows", s.workflows)
 	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		s.requests[r.URL.Path]++
@@ -170,6 +175,9 @@ func (s *Server) SetPR(ref string, edit func(*PR)) {
 	p := s.prs[ref]
 	edit(p)
 	s.clock++
+	for _, c := range slices.Concat(p.Comments, p.ReviewComments, p.Reviews) {
+		s.clock = max(s.clock, c.ID)
+	}
 	p.updated = s.clock
 	s.commits[p.HeadSHA] = commit{checkRuns: p.CheckRuns, workflowRuns: p.WorkflowRuns, statuses: p.Statuses}
 }
@@ -450,7 +458,15 @@ func (s *Server) actionsRuns(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var runs []Check
+	listed := map[[2]int64]bool{}
 	for _, c := range slices.Backward(repo.Runs) {
+		// GitHub lists a run once, at its latest attempt, so a run appended
+		// again, as a re-run is, replaces the entry before it.
+		run := [2]int64{workflowID(c), c.RunNumber}
+		if listed[run] {
+			continue
+		}
+		listed[run] = true
 		c.HeadBranch, c.Event = cmp.Or(c.HeadBranch, repo.DefaultBranch), cmp.Or(c.Event, "push")
 		if b := q.Get("branch"); b != "" && c.HeadBranch != b {
 			continue
@@ -461,6 +477,27 @@ func (s *Server) actionsRuns(w http.ResponseWriter, r *http.Request) {
 		runs = append(runs, c)
 	}
 	s.writePage(w, r, workflowRuns(runs), "workflow_runs")
+}
+
+// workflows lists each workflow the repository's runs name, under the name
+// of its newest run, as GitHub lists a renamed workflow under its new name.
+func (s *Server) workflows(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	repo := s.repos[r.PathValue("o")+"/"+r.PathValue("r")]
+	if repo == nil || repo.ActionsDisabled {
+		http.NotFound(w, r)
+		return
+	}
+	out := []any{}
+	listed := map[int64]bool{}
+	for _, c := range slices.Backward(repo.Runs) {
+		if id := workflowID(c); !listed[id] {
+			listed[id] = true
+			out = append(out, map[string]any{"id": id, "name": c.Name, "state": cmp.Or(repo.WorkflowStates[id], "active")})
+		}
+	}
+	s.writePage(w, r, out, "workflows")
 }
 
 func labels(names []string) []any {
@@ -487,17 +524,20 @@ func checkRuns(list []Check) []any {
 func workflowRuns(list []Check) []any {
 	out := []any{}
 	for _, c := range list {
-		id := c.WorkflowID
-		if id == 0 {
-			h := fnv.New32a()
-			h.Write([]byte(c.Name))
-			id = int64(h.Sum32())
-		}
 		out = append(out, map[string]any{"name": c.Name, "status": c.Status, "conclusion": c.Conclusion,
-			"workflow_id": id, "run_number": c.RunNumber, "run_attempt": max(c.RunAttempt, 1),
+			"workflow_id": workflowID(c), "run_number": c.RunNumber, "run_attempt": max(c.RunAttempt, 1),
 			"head_branch": c.HeadBranch, "event": c.Event})
 	}
 	return out
+}
+
+func workflowID(c Check) int64 {
+	if c.WorkflowID != 0 {
+		return c.WorkflowID
+	}
+	h := fnv.New32a()
+	h.Write([]byte(c.Name))
+	return int64(h.Sum32())
 }
 
 func statuses(list []Status) []any {

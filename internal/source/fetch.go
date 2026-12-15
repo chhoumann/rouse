@@ -56,6 +56,26 @@ func (c *Cache) load(url string) (entry, bool) {
 	return e, ok
 }
 
+// last returns the items the last committed poll read from the pages of
+// url, and whether it read url at all. key is as in GetPages.
+func (c *Cache) last(url string, perPage int, key string) ([]any, bool) {
+	var items []any
+	for page := 1; ; page++ {
+		e, ok := c.prev[pageURL(url, perPage, page)]
+		if !ok {
+			return items, page > 1
+		}
+		var doc any
+		transition.Decode(e.body, &doc) // the poll that stored it decoded it
+		list, _ := transition.Lookup(doc, key)
+		batch, _ := list.([]any)
+		items = append(items, batch...)
+		if len(batch) < perPage {
+			return items, true
+		}
+	}
+}
+
 func (c *Cache) store(url string, e entry) {
 	if c.entries == nil {
 		c.entries = map[string]entry{}
@@ -214,12 +234,8 @@ func (f *Fetcher) rateLimit(resp *http.Response, body []byte) (time.Time, bool) 
 // new item on a later page is never hidden behind a 304 on an earlier one.
 // fresh is true if any page changed.
 func (f *Fetcher) GetPages(ctx context.Context, cache *Cache, url string, header http.Header, perPage int, key string) (items []any, fresh bool, err error) {
-	sep := "?"
-	if strings.Contains(url, "?") {
-		sep = "&"
-	}
 	for page := 1; ; page++ {
-		body, pageFresh, err := f.Get(ctx, cache, fmt.Sprintf("%s%sper_page=%d&page=%d", url, sep, perPage, page), header)
+		body, pageFresh, err := f.Get(ctx, cache, pageURL(url, perPage, page), header)
 		if err != nil {
 			return nil, false, err
 		}
@@ -238,4 +254,12 @@ func (f *Fetcher) GetPages(ctx context.Context, cache *Cache, url string, header
 			return items, fresh, nil
 		}
 	}
+}
+
+func pageURL(url string, perPage, page int) string {
+	sep := "?"
+	if strings.Contains(url, "?") {
+		sep = "&"
+	}
+	return fmt.Sprintf("%s%sper_page=%d&page=%d", url, sep, perPage, page)
 }

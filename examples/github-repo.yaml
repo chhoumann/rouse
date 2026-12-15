@@ -17,7 +17,8 @@
 #   - an older comment falling off GitHub's newest page
 #   - CI on another branch or on a pull request
 #   - a push to the default branch whose CI passes, or whose run a newer
-#     push cancels
+#     push cancels, or a re-run or a deploy waiting on approval, until it
+#     finishes
 #   - GitHub's own jobs, such as Dependabot updates and Pages builds
 # issues and prs name no actor, so a label the agent adds or a commit it
 # pushes still wakes it. Its own pull requests drop out with

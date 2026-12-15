@@ -1141,8 +1141,8 @@ func TestNewRejectsBadConfig(t *testing.T) {
 type repoState struct {
 	State struct {
 		Comments []struct {
-			ID     json.Number
-			Author string
+			ID           json.Number
+			Author, Body string
 		}
 		Reviews []struct {
 			ID     json.Number
@@ -1333,7 +1333,8 @@ func TestRepoCommentsAndReviewsSpendTheNoisyBudget(t *testing.T) {
 // workflows_state follows the default branch and releases. A run on another
 // branch, a fork's pull request from a branch named like the default one,
 // GitHub's own dynamic jobs, an ignored workflow, and a run in flight,
-// cancelled by a newer push, or skipped never move it.
+// cancelled by a newer push, skipped, waiting on a deployment approval, or
+// re-run never move it.
 func TestRepoWorkflowsState(t *testing.T) {
 	gh := fakegithub.New()
 	defer gh.Close()
@@ -1367,8 +1368,18 @@ func TestRepoWorkflowsState(t *testing.T) {
 		t.Fatalf("a feature branch, a fork's pull request, a dynamic job, an ignored workflow, or a run in flight, cancelled or skipped woke: %v", summaries(ev))
 	}
 	run(fakegithub.Check{Name: "CI", Status: "completed", Conclusion: "failure", WorkflowID: 1, RunNumber: 6})
+	// The re-run replaces the failed run in GitHub's list, so the run before
+	// it, which passed, is no news about the failure.
 	run(fakegithub.Check{Name: "CI", Status: "queued", WorkflowID: 1, RunNumber: 6, RunAttempt: 2})
+	if ev := events(def.ID); len(ev) != 1 {
+		t.Fatalf("a queued re-run of the failed run moved workflows_state: %v", summaries(ev))
+	}
 	run(fakegithub.Check{Name: "CI", Status: "completed", Conclusion: "success", WorkflowID: 1, RunNumber: 6, RunAttempt: 2})
+	run(fakegithub.Check{Name: "Deploy", Status: "completed", Conclusion: "success", WorkflowID: 4, RunNumber: 1})
+	run(fakegithub.Check{Name: "Deploy", Status: "waiting", WorkflowID: 4, RunNumber: 2})
+	if ev := events(def.ID); len(ev) != 2 {
+		t.Fatalf("a deploy waiting on approval moved workflows_state: %v", summaries(ev))
+	}
 	run(fakegithub.Check{Name: "Release", Status: "completed", Conclusion: "failure", WorkflowID: 3, RunNumber: 1, Event: "release", HeadBranch: "v1.0.0"})
 	got := events(def.ID)
 	wantEvents(t, got,
@@ -1376,10 +1387,142 @@ func TestRepoWorkflowsState(t *testing.T) {
 		"substantive: "+subject+": workflows changed (~workflow:CI), workflows_state failure -> success",
 		"substantive: "+subject+": workflows changed (+workflow:Release), workflows_state success -> failure",
 	)
-	if s := repoEvent(t, got[2]).State; s.Workflows["workflow:CI"] != "success" || s.Workflows["workflow:Flaky"] != "" {
+	if s := repoEvent(t, got[2]).State; s.Workflows["workflow:CI"] != "success" || s.Workflows["workflow:Deploy"] != "success" || s.Workflows["workflow:Flaky"] != "" {
 		t.Fatalf("workflows = %v", s.Workflows)
 	}
 	wantEvents(t, events(loud.ID), "substantive: "+subject+": workflows changed (+workflow:Flaky), workflows_state success -> failure")
+}
+
+// A workflow whose runs a busy one pushed off GitHub's newest page keeps its
+// state, until the repository no longer has it.
+func TestRepoWorkflowOffTheNewestPageKeepsItsState(t *testing.T) {
+	gh := fakegithub.New()
+	defer gh.Close()
+	gh.SetRepo("acme/app", func(r *fakegithub.Repo) {
+		r.Runs = []fakegithub.Check{
+			{Name: "CI", Status: "completed", Conclusion: "failure", WorkflowID: 1, RunNumber: 1},
+			{Name: "Sync", Status: "completed", Conclusion: "success", WorkflowID: 2, RunNumber: 1, Event: "schedule"},
+		}
+	})
+	h := startGitHub(t, gh)
+	w := h.watch(api.WatchSpec{Kind: "github.repo", Ref: "acme/app", Target: "a", Interval: "20ms"})
+	h.polled(w.ID)
+
+	gh.SetRepo("acme/app", func(r *fakegithub.Repo) {
+		for n := range int64(100) {
+			r.Runs = append(r.Runs, fakegithub.Check{Name: "Sync", Status: "completed", Conclusion: "success", WorkflowID: 2, RunNumber: n + 2, Event: "schedule"})
+		}
+	})
+	h.polled(w.ID)
+	if ev := h.events(w.Subject); len(ev) != 0 {
+		t.Fatalf("100 runs of another workflow pushed CI's failure off the page and woke: %v", summaries(ev))
+	}
+	gh.SetRepo("acme/app", func(r *fakegithub.Repo) { r.WorkflowStates = map[int64]string{1: "deleted"} })
+	h.polled(w.ID)
+	wantEvents(t, h.events(w.Subject), "substantive: github.repo:acme/app: workflows changed (-workflow:CI), workflows_state failure -> success")
+}
+
+// A comment edited into one that ignore drops leaves the watch, and its old
+// text never comes back from the stored state.
+func TestRepoCommentEditedIntoAnIgnoredOneDropsOut(t *testing.T) {
+	gh := fakegithub.New()
+	defer gh.Close()
+	gh.SetRepo("acme/app", func(*fakegithub.Repo) {})
+	gh.SetIssue("acme/app#1", func(i *fakegithub.Issue) {
+		i.Title, i.Comments = "flaky test", []fakegithub.Comment{{ID: 1, User: "bob", Body: "fails on main too"}}
+	})
+	h := startGitHub(t, gh)
+	w := h.watch(api.WatchSpec{Kind: "github.repo", Ref: "acme/app", Target: "a", Interval: "20ms", Policy: api.PolicySpec{Ignore: []transition.Filter{
+		{Field: "comments", Match: transition.Match{"body": {Regex: "^/"}}},
+	}}})
+	h.polled(w.ID)
+
+	gh.SetIssue("acme/app#1", func(i *fakegithub.Issue) { i.Comments[0].Body = "/retest" })
+	h.polled(w.ID)
+	gh.SetIssue("acme/app#1", func(i *fakegithub.Issue) {
+		i.Comments = append(i.Comments, fakegithub.Comment{ID: 2, User: "carol", Body: "any update?"})
+	})
+	h.polled(w.ID)
+	events := h.events(w.Subject)
+	if len(events) == 0 {
+		t.Fatal("carol's comment never woke")
+	}
+	var comments []string
+	for _, c := range repoEvent(t, events[len(events)-1]).State.Comments {
+		comments = append(comments, c.Author+": "+c.Body)
+	}
+	if got := strings.Join(comments, " | "); got != "carol: any update?" {
+		t.Fatalf("comments = %s\nwant only carol's: bob's comment, edited into an ignored one, kept its old text", got)
+	}
+}
+
+// A burst of ignored comments longer than GitHub's newest page never hides
+// the comment before it.
+func TestRepoCommentBeforeABurstOfIgnoredOnesWakes(t *testing.T) {
+	gh := fakegithub.New()
+	defer gh.Close()
+	gh.SetRepo("acme/app", func(*fakegithub.Repo) {})
+	gh.SetIssue("acme/app#1", func(i *fakegithub.Issue) { i.Title = "flaky test" })
+	h := startGitHub(t, gh)
+	bot := "ci-bot"
+	w := h.watch(api.WatchSpec{Kind: "github.repo", Ref: "acme/app", Target: "a", Interval: "20ms", Policy: api.PolicySpec{Ignore: []transition.Filter{
+		{Field: "comments", Match: transition.Match{"author": {Equals: &bot}}},
+	}}})
+	h.polled(w.ID)
+
+	gh.SetIssue("acme/app#1", func(i *fakegithub.Issue) {
+		i.Comments = append(i.Comments, fakegithub.Comment{ID: 1, User: "carol", Body: "fails on main too"})
+		for id := range int64(100) {
+			i.Comments = append(i.Comments, fakegithub.Comment{ID: id + 2, User: bot, Body: "retrying"})
+		}
+	})
+	h.polled(w.ID)
+	events := h.events(w.Subject)
+	wantEvents(t, events, "noisy: github.repo:acme/app: comments changed (noisy wake 1)")
+	if c := repoEvent(t, events[0]).State.Comments; len(c) != 1 || c[0].Author != "carol" {
+		t.Fatalf("comments = %+v, want carol's", c)
+	}
+}
+
+// Any comment, even an ignored one, brings an older pull request into the 25
+// whose reviews are read. The reviews it had are no news, but a new one is.
+func TestRepoReviewWindowReportsOnlyNewReviews(t *testing.T) {
+	gh := fakegithub.New()
+	defer gh.Close()
+	gh.SetRepo("acme/app", func(*fakegithub.Repo) {})
+	// Thirty open pull requests, #2 the least recently updated, so reviews
+	// are read on #7 to #31. #2 has an old review.
+	for n := 2; n <= 31; n++ {
+		gh.SetPR(fmt.Sprintf("acme/app#%d", n), func(p *fakegithub.PR) {
+			p.Title, p.User, p.HeadSHA = fmt.Sprintf("change %d", n), "alice", "s"
+			if n == 2 {
+				p.Reviews = []fakegithub.Comment{{ID: 1, User: "bob", State: "CHANGES_REQUESTED", Body: "please split"}}
+			}
+		})
+	}
+	h := startGitHub(t, gh)
+	me := "me"
+	w := h.watch(api.WatchSpec{Kind: "github.repo", Ref: "acme/app", Target: "a", Interval: "20ms", Policy: api.PolicySpec{Ignore: []transition.Filter{
+		{Field: "comments", Match: transition.Match{"author": {Equals: &me}}},
+	}}})
+	h.polled(w.ID)
+
+	gh.SetPR("acme/app#2", func(p *fakegithub.PR) {
+		p.Comments = append(p.Comments, fakegithub.Comment{ID: 100, User: me, Body: "rebased"})
+	})
+	h.polled(w.ID)
+	if ev := h.events(w.Subject); len(ev) != 0 {
+		t.Fatalf("an ignored comment brought #2 into the review window, and its old review woke: %v", summaries(ev))
+	}
+	gh.SetPR("acme/app#3", func(p *fakegithub.PR) {
+		p.Reviews = append(p.Reviews, fakegithub.Comment{ID: 200, User: "bob", State: "APPROVED"})
+	})
+	h.polled(w.ID)
+	events := h.events(w.Subject)
+	wantEvents(t, events, "noisy: github.repo:acme/app: reviews changed (noisy wake 1)")
+	if r := repoEvent(t, events[0]).State.Reviews; len(r) != 1 || r[0].ID.String() != "200" {
+		t.Fatalf("reviews = %+v, want bob's new review on #3", r)
+	}
 }
 
 // A repository with Actions disabled answers 404 for its runs. The watch

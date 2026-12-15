@@ -22,8 +22,9 @@ type kind struct {
 	noisy, quiet     []string
 	onceDoneComplete transition.Match
 	// derive, when set, rewrites an observation before it is evaluated. It
-	// sees what the ignore filters kept, and the stored fields.
-	derive func(prev map[string]any, obs transition.Observation) transition.Observation
+	// sees the stored fields, the observation as polled, and what the ignore
+	// filters kept of it.
+	derive func(prev map[string]any, raw, kept transition.Observation) transition.Observation
 }
 
 var kinds = map[string]kind{
@@ -116,7 +117,7 @@ func githubPoll(parse parseRef, observe func(*source.GitHub, context.Context, *s
 // filters, so an ignored check never moves it. While GitHub recomputes
 // mergeability and reports "unknown", it keeps the last known
 // mergeable_state, so the round trip through "unknown" never wakes.
-func derivePR(prev map[string]any, obs transition.Observation) transition.Observation {
+func derivePR(prev map[string]any, _, obs transition.Observation) transition.Observation {
 	out := maps.Clone(obs)
 	checks, _ := obs["checks"].(map[string]any)
 	out["checks_state"] = source.ChecksState(checks)
@@ -134,33 +135,57 @@ const recentItems = 20
 // deriveRepo keeps the newest 20 comments and reviews among the ones the
 // ignore filters kept and the ones stored before, so ignored activity never
 // pushes a kept item out, and an item that falls off GitHub's newest page
-// stays until newer kept items replace it. It rolls workflows_state up from
-// the workflows the filters kept.
-func deriveRepo(prev map[string]any, obs transition.Observation) transition.Observation {
+// stays until newer kept items replace it. A workflow that reads "unknown"
+// keeps its stored state, or stays out until it has one. It rolls
+// workflows_state up from the workflows the filters kept.
+func deriveRepo(prev map[string]any, raw, obs transition.Observation) transition.Observation {
 	out := maps.Clone(obs)
-	out["comments"] = newest(prev["comments"], obs["comments"], "created_at")
-	out["reviews"] = newest(prev["reviews"], obs["reviews"], "submitted_at")
-	workflows, _ := obs["workflows"].(map[string]any)
+	out["comments"] = newest(prev["comments"], obs["comments"], raw["comments"], "created_at")
+	out["reviews"] = newest(prev["reviews"], obs["reviews"], raw["reviews"], "submitted_at")
+	stored, _ := prev["workflows"].(map[string]any)
+	fresh, _ := obs["workflows"].(map[string]any)
+	workflows := map[string]any{}
+	for name, state := range fresh {
+		if state == "unknown" {
+			state = stored[name]
+		}
+		if state != nil {
+			workflows[name] = state
+		}
+	}
+	out["workflows"] = workflows
 	out["workflows_state"] = source.ChecksState(workflows)
 	return out
 }
 
-// newest returns the newest recentItems of two lists of items, newest first
-// by the timestamp at path. An item in both lists, by kind and id, comes from
-// next, so an edit shows.
-func newest(prev, next any, path string) []any {
+// newest returns the newest recentItems of the stored items and the kept
+// ones, newest first by the timestamp at path. An item the poll read, by
+// kind and id, comes from kept or not at all, so an edit shows, even one
+// that an ignore filter now drops.
+func newest(prev, kept, raw any, path string) []any {
+	read := map[string]bool{}
+	for _, item := range list(raw) {
+		read[itemID(item)] = true
+	}
 	byID := map[string]any{}
-	for _, list := range []any{prev, next} {
-		items, _ := list.([]any)
-		for _, item := range items {
+	for _, item := range list(prev) {
+		if !read[itemID(item)] {
 			byID[itemID(item)] = item
 		}
+	}
+	for _, item := range list(kept) {
+		byID[itemID(item)] = item
 	}
 	out := slices.AppendSeq([]any{}, maps.Values(byID))
 	slices.SortFunc(out, func(a, b any) int {
 		return cmp.Or(strings.Compare(field(b, path), field(a, path)), strings.Compare(itemID(b), itemID(a)))
 	})
 	return out[:min(len(out), recentItems)]
+}
+
+func list(v any) []any {
+	items, _ := v.([]any)
+	return items
 }
 
 func itemID(item any) string { return field(item, "kind") + ":" + field(item, "id") }

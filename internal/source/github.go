@@ -150,17 +150,19 @@ func (p *poll) object(url string, out any) {
 }
 
 // optional is object for a resource that may be missing: a 404 leaves out
-// as it was and is not an error.
-func (p *poll) optional(url string, out any) {
+// as it was, is not an error, and reports false.
+func (p *poll) optional(url string, out any) bool {
 	if p.err != nil {
-		return
+		return false
 	}
 	p.object(url, out)
 	var se *StatusError
 	if errors.As(p.err, &se) && se.Code == http.StatusNotFound {
 		// Nothing cached answers for a 404, so the poll must count as fresh.
 		p.err, p.fresh = nil, true
+		return false
 	}
+	return true
 }
 
 // list fetches every page of url. key names the array in an object page.
@@ -170,6 +172,28 @@ func (p *poll) list(url, key string) []any {
 	}
 	items, fresh, err := p.g.Fetcher.GetPages(p.ctx, p.cache, url, p.header, perPage, key)
 	p.note(fresh, err)
+	return items
+}
+
+// since fetches a list sorted newest first by the time at path, a page at a
+// time, until a page reaches the newest item the last poll read. So a burst
+// longer than a page between two polls hides nothing, and a quiet list costs
+// one request. A first poll reads one page.
+func (p *poll) since(url, path string) []any {
+	last, polled := p.cache.last(url, perPage, "")
+	mark := ""
+	if len(last) > 0 {
+		mark = str(last[0], path)
+	}
+	var items []any
+	for page := 1; p.err == nil; page++ {
+		var batch []any
+		p.object(pageURL(url, perPage, page), &batch)
+		items = append(items, batch...)
+		if !polled || len(batch) < perPage || str(batch[len(batch)-1], path) <= mark {
+			break
+		}
+	}
 	return items
 }
 
@@ -347,16 +371,25 @@ func (g *GitHub) Issue(ctx context.Context, cache *Cache, r Ref) (transition.Obs
 // one page sends 32 requests, so about 25 repository watches fit that limit
 // at the 60s default interval. A review moves its pull request to the front,
 // so a new one is read unless 25 other pull requests changed since the last
-// poll.
+// poll. Any other change, such as a comment, moves a pull request to the
+// front too, so a poll reports only the reviews the last poll did not read:
+// new, edited or dismissed ones, and on a pull request new to the window,
+// ones submitted since the last poll read it.
 const reviewedPRs = 25
 
 // Repo observes a repository:
 //
 //	issues     #number -> {title, author, labels} of each open issue
 //	prs        #number -> {title, author, draft, head_sha, labels} of each open pull request
-//	comments   the newest 100 issue and pull request comments and the newest 100 review comments
-//	reviews    submitted reviews on the 25 most recently updated open pull requests
-//	workflows  workflow:<name> -> state of its newest settled run on the default branch or for a release
+//	comments   issue and pull request comments and review comments, newest first, back to the newest the last poll read
+//	reviews    reviews submitted or changed since the last poll on the 25 most recently updated open pull requests
+//	workflows  workflow:<name> -> state of its newest run on the default branch or for a release, or "unknown"
+//
+// A workflow reads "unknown" when its newest run has not settled, or when a
+// full page of runs may have pushed all of its runs off. GitHub lists a
+// re-run in place of the run it repeats, so the run before is no news about
+// the result the re-run replaces. The caller keeps the workflow's last
+// state instead.
 //
 // No issue or pull request entry changes when someone comments, so a comment
 // an ignore filter drops moves nothing. Every request is conditional, so a
@@ -377,7 +410,9 @@ func (g *GitHub) Repo(ctx context.Context, cache *Cache, r Ref) (transition.Obse
 			"title": str(it, "title"), "author": str(it, "user.login"), "labels": labelNames(it),
 		}
 	}
-	pulls := p.list(g.repoURL(r, "/pulls?state=open"), "")
+	pullsURL := g.repoURL(r, "/pulls?state=open")
+	lastPulls, _ := p.cache.last(pullsURL, perPage, "")
+	pulls := p.list(pullsURL, "")
 	prs := map[string]any{}
 	for _, pr := range pulls {
 		prs["#"+transition.String(at(pr, "number"))] = map[string]any{
@@ -386,21 +421,38 @@ func (g *GitHub) Repo(ctx context.Context, cache *Cache, r Ref) (transition.Obse
 		}
 	}
 
-	var issueComments, reviewComments []any
-	p.object(g.repoURL(r, "/issues/comments?sort=created&direction=desc&per_page=%d", perPage), &issueComments)
-	p.object(g.repoURL(r, "/pulls/comments?sort=created&direction=desc&per_page=%d", perPage), &reviewComments)
+	issueComments := p.since(g.repoURL(r, "/issues/comments?sort=created&direction=desc"), "created_at")
+	reviewComments := p.since(g.repoURL(r, "/pulls/comments?sort=created&direction=desc"), "created_at")
 	comments := append(repoComments(issueComments, "comment", "issue_url"), repoComments(reviewComments, "review_comment", "pull_request_url")...)
 
 	active := slices.Clone(pulls)
 	slices.SortFunc(active, func(a, b any) int {
 		return cmp.Or(strings.Compare(str(b, "updated_at"), str(a, "updated_at")), cmp.Compare(num(b, "number"), num(a, "number")))
 	})
+	readAt := map[int64]string{}
+	for _, pr := range lastPulls {
+		readAt[num(pr, "number")] = str(pr, "updated_at")
+	}
 	reviews := []any{}
 	for _, pr := range active[:min(len(active), reviewedPRs)] {
-		for _, rv := range p.list(g.repoURL(r, "/pulls/%d/reviews", num(pr, "number")), "") {
+		n := num(pr, "number")
+		url := g.repoURL(r, "/pulls/%d/reviews", n)
+		last, inWindow := p.cache.last(url, perPage, "")
+		read := map[string]bool{}
+		for _, rv := range last {
+			read[transition.String(rv)] = true
+		}
+		for _, rv := range p.list(url, "") {
 			state, body := str(rv, "state"), str(rv, "body")
+			switch {
 			// An empty COMMENTED review only holds review comments, which comments has.
-			if state == "PENDING" || state == "COMMENTED" && body == "" {
+			case state == "PENDING", state == "COMMENTED" && body == "":
+				continue
+			// A review the last poll read as it is now is no news.
+			case inWindow && read[transition.String(rv)]:
+				continue
+			// Nor is one a pull request new to the window had at the last poll.
+			case !inWindow && readAt[n] != "" && str(rv, "submitted_at") <= readAt[n]:
 				continue
 			}
 			reviews = append(reviews, map[string]any{
@@ -418,14 +470,30 @@ func (g *GitHub) Repo(ctx context.Context, cache *Cache, r Ref) (transition.Obse
 	var onDefault, releases struct {
 		Runs []any `json:"workflow_runs"`
 	}
-	p.optional(g.repoURL(r, "/actions/runs?exclude_pull_requests=true&branch=%s&per_page=%d", url.QueryEscape(repo.DefaultBranch), perPage), &onDefault)
-	p.optional(g.repoURL(r, "/actions/runs?exclude_pull_requests=true&event=release&per_page=%d", perPage), &releases)
+	// With Actions disabled, both lists answer 404.
+	if p.optional(g.repoURL(r, "/actions/runs?exclude_pull_requests=true&branch=%s&per_page=%d", url.QueryEscape(repo.DefaultBranch), perPage), &onDefault) {
+		p.object(g.repoURL(r, "/actions/runs?exclude_pull_requests=true&event=release&per_page=%d", perPage), &releases)
+	}
 	runs := slices.DeleteFunc(append(onDefault.Runs, releases.Runs...), func(run any) bool {
 		event := str(run, "event")
-		return strings.HasPrefix(event, "pull_request") || event == "dynamic" || !settled(run)
+		return strings.HasPrefix(event, "pull_request") || event == "dynamic"
 	})
 	workflows := map[string]any{}
-	addWorkflows(workflows, runs)
+	for _, run := range latestRuns(runs) {
+		// Two workflows may share a name, so one unknown makes the name unknown.
+		if name := "workflow:" + str(run, "name"); settled(run) && workflows[name] != "unknown" {
+			addState(workflows, name, runState(str(run, "status"), str(run, "conclusion")))
+		} else {
+			workflows[name] = "unknown"
+		}
+	}
+	if len(onDefault.Runs) == perPage || len(releases.Runs) == perPage {
+		for _, w := range p.list(g.repoURL(r, "/actions/workflows"), "workflows") {
+			if name := "workflow:" + str(w, "name"); str(w, "state") == "active" && workflows[name] == nil {
+				workflows[name] = "unknown"
+			}
+		}
+	}
 
 	return p.result(transition.Observation{
 		"issues":    issues,
@@ -436,13 +504,13 @@ func (g *GitHub) Repo(ctx context.Context, cache *Cache, r Ref) (transition.Obse
 	})
 }
 
-// settled reports a run whose result says how the code is: not in flight,
-// and not cancelled or skipped, as a run a newer push superseded or a
-// condition held back is. An unsettled run leaves its workflow at the last
-// result, so a push that passes CI never reads as a change.
+// settled reports a run whose result says how the code is: not in flight
+// or waiting for a deployment's approval, and not cancelled or skipped, as a
+// run a newer push superseded or a condition held back is. A run that ended
+// asking for action, action_required, has settled.
 func settled(run any) bool {
 	switch runState(str(run, "status"), str(run, "conclusion")) {
-	case "pending", "cancelled", "skipped":
+	case "pending", "waiting", "cancelled", "skipped":
 		return false
 	}
 	return true

@@ -519,14 +519,19 @@ func TestGitHubRepoProjection(t *testing.T) {
 			{Name: "CI", Status: "completed", Conclusion: "success", WorkflowID: 1, RunNumber: 2},
 			{Name: "CI", Status: "completed", Conclusion: "failure", WorkflowID: 1, RunNumber: 3, HeadBranch: "feature"},
 			{Name: "CI", Status: "completed", Conclusion: "failure", WorkflowID: 1, RunNumber: 4, Event: "pull_request", HeadBranch: "trunk"},
-			{Name: "CI", Status: "completed", Conclusion: "cancelled", WorkflowID: 1, RunNumber: 5},
-			{Name: "CI", Status: "completed", Conclusion: "skipped", WorkflowID: 1, RunNumber: 6},
-			{Name: "CI", Status: "in_progress", WorkflowID: 1, RunNumber: 7},
+			{Name: "Lint", Status: "completed", Conclusion: "success", WorkflowID: 6, RunNumber: 1},
+			{Name: "Lint", Status: "completed", Conclusion: "cancelled", WorkflowID: 6, RunNumber: 2},
+			{Name: "Docs", Status: "completed", Conclusion: "success", WorkflowID: 7, RunNumber: 1},
+			{Name: "Docs", Status: "completed", Conclusion: "skipped", WorkflowID: 7, RunNumber: 2},
+			{Name: "Build", Status: "completed", Conclusion: "success", WorkflowID: 8, RunNumber: 1},
+			{Name: "Build", Status: "in_progress", WorkflowID: 8, RunNumber: 2},
 			{Name: "npm in / - Update #17", Status: "completed", Conclusion: "failure", WorkflowID: 5, RunNumber: 1, Event: "dynamic"},
 			{Name: "Nightly", Status: "completed", Conclusion: "success", WorkflowID: 2, RunNumber: 8, Event: "schedule"},
 			{Name: "Nightly", Status: "completed", Conclusion: "failure", WorkflowID: 2, RunNumber: 9, RunAttempt: 1, Event: "schedule"},
 			{Name: "Nightly", Status: "queued", WorkflowID: 2, RunNumber: 9, RunAttempt: 2, Event: "schedule"},
-			{Name: "Deploy", Status: "waiting", WorkflowID: 4, RunNumber: 1},
+			{Name: "Deploy", Status: "completed", Conclusion: "success", WorkflowID: 4, RunNumber: 1},
+			{Name: "Deploy", Status: "waiting", WorkflowID: 4, RunNumber: 2},
+			{Name: "Approve", Status: "completed", Conclusion: "action_required", WorkflowID: 9, RunNumber: 1},
 			{Name: "Release", Status: "completed", Conclusion: "failure", WorkflowID: 3, RunNumber: 5, Event: "release", HeadBranch: "v1.0.0"},
 		}
 	})
@@ -556,9 +561,12 @@ func TestGitHubRepoProjection(t *testing.T) {
 	}
 	cache.Seal()
 	want := map[string]string{
-		"issues":    `{"#1":{"author":"alice","labels":["a11y","bug"],"title":"crash on start"}}`,
-		"prs":       `{"#2":{"author":"dependabot[bot]","draft":true,"head_sha":"a1","labels":["deps"],"title":"fix crash"}}`,
-		"workflows": `{"workflow:CI":"success","workflow:Deploy":"waiting","workflow:Nightly":"failure","workflow:Release":"failure"}`,
+		"issues": `{"#1":{"author":"alice","labels":["a11y","bug"],"title":"crash on start"}}`,
+		"prs":    `{"#2":{"author":"dependabot[bot]","draft":true,"head_sha":"a1","labels":["deps"],"title":"fix crash"}}`,
+		// A run in flight, waiting on a deployment's approval, cancelled,
+		// skipped or re-run leaves its workflow unknown to the caller.
+		"workflows": `{"workflow:Approve":"action_required","workflow:Build":"unknown","workflow:CI":"success","workflow:Deploy":"unknown",` +
+			`"workflow:Docs":"unknown","workflow:Lint":"unknown","workflow:Nightly":"unknown","workflow:Release":"failure"}`,
 		"comments": `[{"author":"carol","body":"lgtm?","created_at":"2023-11-14T22:13:31Z","id":11,"kind":"comment","number":2},` +
 			`{"author":"bob","body":"same here","created_at":"2023-11-14T22:13:30Z","id":10,"kind":"comment","number":1},` +
 			`{"author":"dave","body":"typo","created_at":"2023-11-14T22:13:27Z","id":7,"kind":"review_comment","number":2,"path":"main.go"}]`,
@@ -612,7 +620,7 @@ func TestRepoReadsReviewsOfTheMostRecentlyUpdatedPRs(t *testing.T) {
 }
 
 // A repository with Actions disabled answers 404 for its runs. It has no
-// workflows, and the poll still succeeds.
+// workflows, the poll still succeeds, and one 404 settles it.
 func TestRepoWithActionsDisabledHasNoWorkflows(t *testing.T) {
 	srv := fakegithub.New()
 	defer srv.Close()
@@ -622,8 +630,55 @@ func TestRepoWithActionsDisabledHasNoWorkflows(t *testing.T) {
 	if err != nil || !changed || transition.String(obs["workflows"]) != "{}" || transition.String(obs["issues"]) == "{}" {
 		t.Fatalf("Actions disabled: workflows %v, issues %v, changed=%v, err %v", obs["workflows"], obs["issues"], changed, err)
 	}
+	if n := srv.Requests("/actions/"); n != 1 {
+		t.Fatalf("Actions disabled: a poll sent %d Actions requests, want 1", n)
+	}
 	if _, _, err := githubFor(srv).Repo(ctx, &Cache{}, Ref{Owner: "acme", Repo: "gone"}); err == nil || !strings.Contains(err.Error(), "404") {
 		t.Fatalf("a missing repository: err = %v, want its 404", err)
+	}
+}
+
+// A poll reads comments back to the newest one the last poll read, so a
+// burst longer than a page hides nothing. A first poll and a quiet one read
+// one page.
+func TestRepoReadsCommentsBackToTheLastPoll(t *testing.T) {
+	srv := fakegithub.New()
+	defer srv.Close()
+	srv.SetRepo("acme/app", func(*fakegithub.Repo) {})
+	bot := func(i *fakegithub.Issue, from int64) {
+		for id := range int64(150) {
+			i.Comments = append(i.Comments, fakegithub.Comment{ID: from + id, User: "ci-bot", Body: "retrying"})
+		}
+	}
+	srv.SetIssue("acme/app#1", func(i *fakegithub.Issue) { bot(i, 1) })
+	g, r := githubFor(srv), Ref{Owner: "acme", Repo: "app"}
+	poll := func(c *Cache) (transition.Observation, int) {
+		t.Helper()
+		before := srv.Requests("/issues/comments")
+		obs, _, err := g.Repo(ctx, c, r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Seal()
+		return obs, srv.Requests("/issues/comments") - before
+	}
+	c := (*Cache)(nil).Next()
+	if _, pages := poll(c); pages != 1 {
+		t.Fatalf("a first poll read %d pages of comments, want 1", pages)
+	}
+
+	srv.SetIssue("acme/app#1", func(i *fakegithub.Issue) {
+		i.Comments = append(i.Comments, fakegithub.Comment{ID: 1000, User: "carol", Body: "fails on main too"})
+		bot(i, 1001)
+	})
+	c = c.Next()
+	obs, pages := poll(c)
+	if !strings.Contains(transition.String(obs["comments"]), "carol") || pages != 2 {
+		t.Fatalf("after a burst of 150: read %d pages, comments hold carol's: %v; want 2 pages and carol's",
+			pages, strings.Contains(transition.String(obs["comments"]), "carol"))
+	}
+	if _, pages = poll(c.Next()); pages != 1 {
+		t.Fatalf("a quiet poll read %d pages of comments, want 1", pages)
 	}
 }
 

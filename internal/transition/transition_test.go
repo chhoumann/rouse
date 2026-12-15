@@ -413,3 +413,53 @@ func TestObservationNumbersCompareByValue(t *testing.T) {
 		t.Fatalf("1 -> 1.0 changed the watch: transition %+v, completed %v", tr, next.Completed)
 	}
 }
+
+// A map change names the keys it added, removed or changed, so an agent
+// woken by "issues changed" knows which issue without reading the state.
+func TestSummaryNamesChangedMapKeys(t *testing.T) {
+	issue := func(title string) map[string]any { return map[string]any{"title": title} }
+	for want, tr := range map[string]Transition{
+		"acme/app: issues changed (~#1, -#2, +#4), state open -> closed": {
+			Kind:    Substantive,
+			Changed: []string{"issues", "state"},
+			Before:  map[string]any{"issues": map[string]any{"#1": issue("a"), "#2": issue("b"), "#3": issue("c")}, "state": "open"},
+			State:   map[string]any{"issues": map[string]any{"#1": issue("a!"), "#3": issue("c"), "#4": issue("d")}, "state": "closed"},
+		},
+		"acme/app: checks changed (+a, +b, +c, +d, 2 more)": {
+			Kind:    Substantive,
+			Changed: []string{"checks"},
+			State:   map[string]any{"checks": map[string]any{"a": "pending", "b": "pending", "c": "pending", "d": "pending", "e": "pending", "f": "pending"}},
+		},
+		"acme/app: checks changed (~lint), comments changed (noisy wake 1)": {
+			Kind:       Noisy,
+			NoisyWakes: 1,
+			Changed:    []string{"checks", "comments"},
+			Before:     map[string]any{"checks": map[string]any{"lint": "pending", "n": json.Number("1")}, "comments": []any{}},
+			State:      map[string]any{"checks": map[string]any{"lint": "success", "n": json.Number("1.0")}, "comments": []any{comment(1, "a", "b")}},
+		},
+	} {
+		if got := Summary("acme/app", tr); got != want {
+			t.Errorf("summary = %q\nwant      %q", got, want)
+		}
+	}
+}
+
+// A nil list or map fingerprints as the null the store writes for it, so
+// after a round trip through the store it never reads as changed.
+func TestNilListsMatchTheirStoredForm(t *testing.T) {
+	obs := func(s string) Observation {
+		return Observation{"s": s, "list": []any(nil), "map": map[string]any(nil)}
+	}
+	snap, _ := step(t, Snapshot{}, obs("a"), Policy{}, t0)
+	raw, err := Canonical(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stored Snapshot
+	if err := Decode(raw, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if _, tr := step(t, stored, obs("b"), Policy{}, t0); tr == nil || !reflect.DeepEqual(tr.Changed, []string{"s"}) {
+		t.Fatalf("after a round trip through the store: %+v, want only s changed", tr)
+	}
+}

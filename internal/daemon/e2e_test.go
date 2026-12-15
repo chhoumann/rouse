@@ -298,10 +298,10 @@ defaults:
 	eventually(t, "the watch to complete", func() bool { return h.get(watch.ID).Status == "completed" })
 
 	want := []string{
-		"substantive: github.pr:acme/app#7: checks changed, checks_state none -> action_required",
+		"substantive: github.pr:acme/app#7: checks changed (+workflow:CI), checks_state none -> action_required",
 		"noisy: github.pr:acme/app#7: comments changed (noisy wake 1)",
 		"noisy: github.pr:acme/app#7: comments changed (noisy wake 2)",
-		"substantive: github.pr:acme/app#7: checks changed, checks_state action_required -> success, head_sha a1 -> b2",
+		"substantive: github.pr:acme/app#7: checks changed (~workflow:CI), checks_state action_required -> success, head_sha a1 -> b2",
 		"noisy: github.pr:acme/app#7: comments changed (noisy wake 1)",
 		"substantive: github.pr:acme/app#7: state open -> merged (completed)",
 	}
@@ -394,7 +394,7 @@ func TestFailedPollStillReportsTheChangeLater(t *testing.T) {
 	eventually(t, "a failed poll", func() bool { return h.get(w.ID).LastError != "" })
 	gh.Fail("")
 	eventually(t, "the check failure to wake", func() bool { return len(h.events("github.pr:acme/app#10")) == 1 })
-	wantEvents(t, h.events("github.pr:acme/app#10"), "substantive: github.pr:acme/app#10: checks changed, checks_state none -> failure")
+	wantEvents(t, h.events("github.pr:acme/app#10"), "substantive: github.pr:acme/app#10: checks changed (+test), checks_state none -> failure")
 }
 
 // While GitHub recomputes mergeability it says "unknown". The last known
@@ -929,7 +929,7 @@ func TestCompleteWhenOnAQuietFieldWakes(t *testing.T) {
 		p.CheckRuns[0] = fakegithub.Check{Name: "lint", Status: "completed", Conclusion: "success"}
 	})
 	eventually(t, "the watch to complete", func() bool { return h.get(w.ID).Status == "completed" })
-	wantEvents(t, h.events("github.pr:acme/app#12"), "substantive: github.pr:acme/app#12: checks changed (completed)")
+	wantEvents(t, h.events("github.pr:acme/app#12"), "substantive: github.pr:acme/app#12: checks changed (~lint) (completed)")
 	eventually(t, "the completion wake", func() bool { return len(agent.got()) == 1 })
 	if wake := agent.got()[0]; !wake.Completed || transition.String(wake.State["checks_state"]) != "pending" {
 		t.Fatalf("wake = %+v", wake)
@@ -958,7 +958,7 @@ func TestNoisyChecksOverrideTheQuietDefault(t *testing.T) {
 		p.CheckRuns[0] = fakegithub.Check{Name: "lint", Status: "completed", Conclusion: "success"}
 	})
 	h.polled(w.ID)
-	wantEvents(t, h.events("github.pr:acme/app#13"), "noisy: github.pr:acme/app#13: checks changed (noisy wake 1)")
+	wantEvents(t, h.events("github.pr:acme/app#13"), "noisy: github.pr:acme/app#13: checks changed (~lint) (noisy wake 1)")
 
 	spec.Policy.Quiet = []string{"checks"}
 	err := h.client.Do(context.Background(), "POST", "/api/v1/watches", nil, spec, nil)
@@ -1021,15 +1021,15 @@ func TestIgnoredCheckDropsOutOfChecksState(t *testing.T) {
 	})
 	poll()
 	wantEvents(t, events(def.ID),
-		"substantive: "+subject+": checks changed, checks_state action_required -> success",
-		"substantive: "+subject+": checks changed, checks_state success -> pending, head_sha a1 -> b2",
-		"substantive: "+subject+": checks changed, checks_state pending -> success",
+		"substantive: "+subject+": checks changed (~workflow:Mobile Checks, ~workflow:PR Checks), checks_state action_required -> success",
+		"substantive: "+subject+": checks changed (~workflow:Mobile Checks, ~workflow:PR Checks), checks_state success -> pending, head_sha a1 -> b2",
+		"substantive: "+subject+": checks changed (~workflow:Mobile Checks), checks_state pending -> success",
 	)
 	wantEvents(t, events(loud.ID),
-		"substantive: "+subject+": checks changed, checks_state action_required -> success",
-		"substantive: "+subject+": checks changed, checks_state success -> pending, head_sha a1 -> b2",
-		"substantive: "+subject+": checks changed",
-		"substantive: "+subject+": checks changed, checks_state pending -> success",
+		"substantive: "+subject+": checks changed (~workflow:Mobile Checks, ~workflow:PR Checks), checks_state action_required -> success",
+		"substantive: "+subject+": checks changed (~workflow:Mobile Checks, ~workflow:PR Checks), checks_state success -> pending, head_sha a1 -> b2",
+		"substantive: "+subject+": checks changed (~workflow:PR Checks)",
+		"substantive: "+subject+": checks changed (~workflow:Mobile Checks), checks_state pending -> success",
 	)
 }
 
@@ -1066,8 +1066,8 @@ watches:
 		h.polled("fork")
 	}
 	wantEvents(t, h.events("github.pr:acme/app#15"),
-		"substantive: github.pr:acme/app#15: checks changed, checks_state failure -> action_required",
-		"substantive: github.pr:acme/app#15: checks changed, checks_state action_required -> none",
+		"substantive: github.pr:acme/app#15: checks changed (-workflow:Clean obsolete PR work), checks_state failure -> action_required",
+		"substantive: github.pr:acme/app#15: checks changed (-workflow:PR Checks), checks_state action_required -> none",
 	)
 }
 

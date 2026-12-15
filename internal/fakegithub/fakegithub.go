@@ -36,13 +36,15 @@ type Status struct {
 	Context, State string
 }
 
-// Comment is a comment or a review. It was created, or submitted, ID seconds
-// after a fixed time, so a higher ID is newer.
+// Comment is a comment or a review. It was created, or submitted, At
+// seconds after a fixed time, or ID seconds without an At, so a higher ID is
+// newer.
 type Comment struct {
 	ID    int64
 	User  string
 	Body  string
 	State string
+	At    int64
 }
 
 type PR struct {
@@ -457,6 +459,13 @@ func (s *Server) actionsRuns(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	// GitHub numbers runs in the order they start, and a re-run keeps its id.
+	ids := map[[2]int64]int64{}
+	for _, c := range repo.Runs {
+		if run := [2]int64{workflowID(c), c.RunNumber}; ids[run] == 0 {
+			ids[run] = int64(len(ids) + 1)
+		}
+	}
 	var runs []Check
 	listed := map[[2]int64]bool{}
 	for _, c := range slices.Backward(repo.Runs) {
@@ -476,7 +485,11 @@ func (s *Server) actionsRuns(w http.ResponseWriter, r *http.Request) {
 		}
 		runs = append(runs, c)
 	}
-	s.writePage(w, r, workflowRuns(runs), "workflow_runs")
+	out := workflowRuns(runs)
+	for i, c := range runs {
+		out[i].(map[string]any)["id"] = ids[[2]int64{workflowID(c), c.RunNumber}]
+	}
+	s.writePage(w, r, out, "workflow_runs")
 }
 
 // workflows lists each workflow the repository's runs name, under the name
@@ -551,9 +564,10 @@ func statuses(list []Status) []any {
 func comments(list []Comment) []any {
 	out := []any{}
 	for _, c := range list {
-		m := map[string]any{"id": c.ID, "body": c.Body, "user": map[string]any{"login": c.User}, "created_at": stamp(c.ID)}
+		at := stamp(cmp.Or(c.At, c.ID))
+		m := map[string]any{"id": c.ID, "body": c.Body, "user": map[string]any{"login": c.User}, "created_at": at}
 		if c.State != "" {
-			m["state"], m["submitted_at"] = c.State, stamp(c.ID)
+			m["state"], m["submitted_at"] = c.State, at
 		}
 		out = append(out, m)
 	}

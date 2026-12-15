@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -176,9 +177,10 @@ func (p *poll) list(url, key string) []any {
 }
 
 // since fetches a list sorted newest first by the time at path, a page at a
-// time, until a page reaches the newest item the last poll read. So a burst
-// longer than a page between two polls hides nothing, and a quiet list costs
-// one request. A first poll reads one page.
+// time, until a page reaches past the time of the newest item the last poll
+// read. So a burst longer than a page between two polls hides nothing, even
+// one within the second GitHub dates that item to, and a quiet list costs one
+// request. A first poll reads one page.
 func (p *poll) since(url, path string) []any {
 	last, polled := p.cache.last(url, perPage, "")
 	mark := ""
@@ -190,7 +192,7 @@ func (p *poll) since(url, path string) []any {
 		var batch []any
 		p.object(pageURL(url, perPage, page), &batch)
 		items = append(items, batch...)
-		if !polled || len(batch) < perPage || str(batch[len(batch)-1], path) <= mark {
+		if !polled || len(batch) < perPage || str(batch[len(batch)-1], path) < mark {
 			break
 		}
 	}
@@ -307,7 +309,7 @@ func addWorkflows(states map[string]any, runs []any) {
 }
 
 // latestRuns keeps the newest run of each workflow, so a re-run that passed
-// replaces the failed run before it.
+// replaces the failed run before it, in workflow order.
 func latestRuns(runs []any) []any {
 	newest := map[string]any{}
 	for _, run := range runs {
@@ -316,10 +318,8 @@ func latestRuns(runs []any) []any {
 			newest[id] = run
 		}
 	}
-	out := make([]any, 0, len(newest))
-	for _, run := range newest {
-		out = append(out, run)
-	}
+	out := slices.AppendSeq([]any{}, maps.Values(newest))
+	slices.SortFunc(out, func(a, b any) int { return cmp.Compare(num(a, "workflow_id"), num(b, "workflow_id")) })
 	return out
 }
 
@@ -386,7 +386,7 @@ const reviewedPRs = 25
 //	workflows  workflow:<name> -> state of its newest run on the default branch or for a release, or "unknown"
 //
 // A workflow reads "unknown" when its newest run has not settled, or when a
-// full page of runs may have pushed all of its runs off. GitHub lists a
+// full page of runs may have pushed its newest run off. GitHub lists a
 // re-run in place of the run it repeats, so the run before is no news about
 // the result the re-run replaces. The caller keeps the workflow's last
 // state instead.
@@ -451,8 +451,10 @@ func (g *GitHub) Repo(ctx context.Context, cache *Cache, r Ref) (transition.Obse
 			// A review the last poll read as it is now is no news.
 			case inWindow && read[transition.String(rv)]:
 				continue
-			// Nor is one a pull request new to the window had at the last poll.
-			case !inWindow && readAt[n] != "" && str(rv, "submitted_at") <= readAt[n]:
+			// Nor is one a pull request new to the window had at the last poll,
+			// unless it is dismissed: GitHub does not date a dismissal, which
+			// may have come after the last poll read the review.
+			case !inWindow && readAt[n] != "" && str(rv, "submitted_at") <= readAt[n] && state != "DISMISSED":
 				continue
 			}
 			reviews = append(reviews, map[string]any{
@@ -474,18 +476,31 @@ func (g *GitHub) Repo(ctx context.Context, cache *Cache, r Ref) (transition.Obse
 	if p.optional(g.repoURL(r, "/actions/runs?exclude_pull_requests=true&branch=%s&per_page=%d", url.QueryEscape(repo.DefaultBranch), perPage), &onDefault) {
 		p.object(g.repoURL(r, "/actions/runs?exclude_pull_requests=true&event=release&per_page=%d", perPage), &releases)
 	}
-	runs := slices.DeleteFunc(append(onDefault.Runs, releases.Runs...), func(run any) bool {
+	// A full page may have pushed newer runs of a workflow off it, so a run
+	// older than every run on a full page may not be its workflow's newest.
+	// GitHub numbers runs in the order they start.
+	var horizon int64
+	for _, page := range [][]any{onDefault.Runs, releases.Runs} {
+		if len(page) < perPage {
+			continue
+		}
+		oldest := num(page[0], "id")
+		for _, run := range page {
+			oldest = min(oldest, num(run, "id"))
+		}
+		horizon = max(horizon, oldest)
+	}
+	runs := slices.DeleteFunc(slices.Concat(onDefault.Runs, releases.Runs), func(run any) bool {
 		event := str(run, "event")
 		return strings.HasPrefix(event, "pull_request") || event == "dynamic"
 	})
 	workflows := map[string]any{}
 	for _, run := range latestRuns(runs) {
-		// Two workflows may share a name, so one unknown makes the name unknown.
-		if name := "workflow:" + str(run, "name"); settled(run) && workflows[name] != "unknown" {
-			addState(workflows, name, runState(str(run, "status"), str(run, "conclusion")))
-		} else {
-			workflows[name] = "unknown"
+		state := "unknown"
+		if settled(run) && num(run, "id") >= horizon {
+			state = runState(str(run, "status"), str(run, "conclusion"))
 		}
+		addWorkflow(workflows, "workflow:"+str(run, "name"), state)
 	}
 	if len(onDefault.Runs) == perPage || len(releases.Runs) == perPage {
 		for _, w := range p.list(g.repoURL(r, "/actions/workflows"), "workflows") {
@@ -502,6 +517,28 @@ func (g *GitHub) Repo(ctx context.Context, cache *Cache, r Ref) (transition.Obse
 		"reviews":   reviews,
 		"workflows": workflows,
 	})
+}
+
+// addWorkflow sets workflows[name] to state. Two workflows may share a name.
+// One that reads unknown makes the name unknown, since the state the caller
+// keeps for it may be the other's, unless the other failed, which no kept
+// state is worse than. Otherwise the worse state wins.
+func addWorkflow(workflows map[string]any, name, state string) {
+	prev, ok := workflows[name].(string)
+	switch {
+	case !ok:
+		workflows[name] = state
+	case state == "unknown":
+		if rank(prev) < rank("failure") {
+			workflows[name] = state
+		}
+	case prev == "unknown":
+		if rank(state) == rank("failure") {
+			workflows[name] = state
+		}
+	default:
+		addState(workflows, name, state)
+	}
 }
 
 // settled reports a run whose result says how the code is: not in flight

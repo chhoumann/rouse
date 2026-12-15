@@ -444,6 +444,21 @@ func TestSummaryNamesChangedMapKeys(t *testing.T) {
 	}
 }
 
+// A summary stays one line, and fits an environment variable, whatever
+// control characters a map key or value holds.
+func TestSummaryEscapesControlCharacters(t *testing.T) {
+	tr := Transition{
+		Kind:    Substantive,
+		Changed: []string{"keys", "note"},
+		Before:  map[string]any{"note": "a"},
+		State:   map[string]any{"keys": map[string]any{"a\nb": "1", "c\x00": "2"}, "note": "x\r\ny"},
+	}
+	want := `acme/app: keys changed (+a\nb, +c\x00), note a -> x\r\ny`
+	if got := Summary("acme/app", tr); got != want {
+		t.Fatalf("summary = %q\nwant      %q", got, want)
+	}
+}
+
 // A nil list or map fingerprints as the null the store writes for it, so
 // after a round trip through the store it never reads as changed.
 func TestNilListsMatchTheirStoredForm(t *testing.T) {

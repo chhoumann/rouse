@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
+	"unicode"
 )
 
 // Summary renders a transition as one line, such as
@@ -32,7 +34,22 @@ func Summary(subject string, t Transition) string {
 	if t.Completed {
 		line += " (completed)"
 	}
-	return line
+	return oneLine(line)
+}
+
+// oneLine escapes control characters, such as a newline in a map key, as Go
+// writes them in a string literal, so a summary stays one line.
+func oneLine(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			q := strconv.QuoteRune(r)
+			b.WriteString(q[1 : len(q)-1])
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 // maxKeyHints keeps a summary one line. The full maps ride in the wake's

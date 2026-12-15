@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -92,6 +93,39 @@ func TestExecPassesTemplatedArgvStdinAndEnv(t *testing.T) {
 	for _, kv := range []string{"ROUSE_EVENT_ID=42", "ROUSE_SUBJECT=acme/app#7", "ROUSE_KIND=substantive", "ROUSE_ARG_PANE_ID=p2"} {
 		if !strings.Contains(strings.Join(rec.Env, "\n"), kv) {
 			t.Errorf("env lacks %s: %v", kv, rec.Env)
+		}
+	}
+}
+
+// The OS refuses a NUL byte in an argument or environment variable, so a
+// value carrying one, such as a summary naming a map key from a JSON
+// endpoint, must still deliver.
+func TestExecDeliversValuesWithNUL(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "record.json")
+	t.Setenv("HELPER_OUT", out)
+	tg, err := New("agent", Config{Type: "exec", Command: []string{os.Args[0], "{{.Summary}}"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nul := env
+	nul.Subject, nul.Summary, nul.Args = "http.json:x\x00y", "http.json:x\x00y: keys changed (+a\x00b)", map[string]string{"k": "v\x00w"}
+	if err := tg.Deliver(context.Background(), nul); err != nil {
+		t.Fatalf("a NUL in the envelope failed the delivery: %v", err)
+	}
+	var rec struct {
+		Argv []string
+		Env  []string
+	}
+	data, _ := os.ReadFile(out)
+	if err := json.Unmarshal(data, &rec); err != nil {
+		t.Fatal(err)
+	}
+	if want := "http.json:xy: keys changed (+ab)"; len(rec.Argv) != 1 || rec.Argv[0] != want {
+		t.Fatalf("argv = %q, want [%q]", rec.Argv, want)
+	}
+	for _, kv := range []string{"ROUSE_SUBJECT=http.json:xy", "ROUSE_SUMMARY=http.json:xy: keys changed (+ab)", "ROUSE_ARG_K=vw"} {
+		if !slices.Contains(rec.Env, kv) {
+			t.Errorf("env lacks %s: %q", kv, rec.Env)
 		}
 	}
 }

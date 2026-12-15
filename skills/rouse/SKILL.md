@@ -1,6 +1,6 @@
 ---
 name: rouse
-description: Wait on a GitHub PR, issue or workflow run, or any JSON endpoint, without polling. Use when you would otherwise run `gh pr checks --watch`, loop on `sleep`, or check back later on CI, reviews, merges or a deploy. Registers a watch in one command and lets you stop; rouse wakes you when the state changes.
+description: Wait on a GitHub PR, issue, workflow run or whole repository, or any JSON endpoint, without polling. Use when you would otherwise run `gh pr checks --watch`, loop on `sleep`, or check back later on CI, reviews, merges, new issues or a deploy. Registers a watch in one command and lets you stop; rouse wakes you when the state changes.
 ---
 
 # rouse
@@ -30,6 +30,17 @@ You are woken when `checks_state` changes (pending, success, failure, or `action
 - `--ignore 'checks.key~^workflow:Clean obsolete'` drops a check that always fails, such as an upstream workflow that cannot start on fork PRs. It drops out of `checks_state` too. `--ignore 'checks.key=lint'` matches one name exactly.
 - `--ignore` works on any list or map field. A map entry matches on `key` or `value`, and a list item on a path into it, such as `--ignore 'comments.author~\[bot\]$'`.
 - `--quiet ""` wakes you on every check that finishes, not only when `checks_state` moves. `--noisy` and `--quiet` replace the kind's defaults, and `""` means none.
+
+## Watch a repository
+
+```sh
+rouse watch repo owner/repo --target <target> --arg <key>=<value> \
+  --ignore 'comments.author=<your-login>' --ignore 'reviews.author=<your-login>'
+```
+
+You are woken on a new, closed or relabeled issue; a new pull request, a push, a draft flip, a merge or a close; and when CI on the default branch or a release starts or stops failing (`workflows_state`). Comments and reviews from others wake you at most 3 times between those changes. The wake summary names the issue or pull request, such as `prs changed (+#45, ~#12)`.
+
+Always ignore your own login, or your own comments and reviews wake you. However many you post, they never push an older comment from someone else out of the watch. Your labels and pushes still wake you, since issues and pull requests name no actor. `--ignore 'prs.value.author=<your-login>'` drops your own pull requests. A repository never finishes, so `--once-done` is refused. Use `rouse unwatch <id>`, or `--complete-when` on a field such as `workflows_state=success`.
 
 ## Other things to watch
 

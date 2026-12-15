@@ -1,6 +1,6 @@
 # rouse
 
-rouse wakes AI coding agents when something they wait on changes state. An agent registers a watch in one command and ends its turn. rouse polls GitHub or any JSON endpoint, receives webhooks, and runs a command or posts JSON when a real transition happens. Unchanged polls and duplicate webhooks never wake anyone, and a config filter keeps review-bot noise quiet.
+rouse wakes AI coding agents when something they wait on changes state. An agent registers a watch in one command and ends its turn. rouse polls GitHub pull requests, issues, workflow runs and whole repositories, or any JSON endpoint, receives webhooks, and runs a command or posts JSON when a real transition happens. Unchanged polls and duplicate webhooks never wake anyone, and a config filter keeps review-bot noise quiet.
 
 rouse is one static Go binary with an embedded SQLite database. It needs no CGO and runs on Linux and macOS, amd64 and arm64.
 
@@ -9,7 +9,7 @@ rouse is one static Go binary with an embedded SQLite database. It needs no CGO 
 Download a static binary for `linux/amd64`, `linux/arm64`, `darwin/amd64`, or `darwin/arm64` from [GitHub Releases](https://github.com/chhoumann/rouse/releases), check it against `SHA256SUMS`, and put it on your `PATH`:
 
 ```sh
-V=v0.1.1
+V=v0.2.0
 OS=$(uname -s | tr '[:upper:]' '[:lower:]')
 ARCH=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
 F=rouse_${V}_${OS}_${ARCH}.tar.gz
@@ -78,9 +78,14 @@ rouse has four primitives. Each one knows nothing about Orca, Lookout, or any ot
 | `github.pr` | `owner/repo#123` | `state`, `head_sha`, `mergeable_state`, `checks`, `checks_state`, `reviews`, `comments` | `comments` | `checks` | `state` is `merged` or `closed` |
 | `github.issue` | `owner/repo#45` | `state`, `labels`, `assignees`, `comments` | `comments` | none | `state` is `closed` |
 | `github.run` | `owner/repo#<run id>` | `status`, `conclusion`, `head_sha` | none | none | `status` is `completed` |
+| `github.repo` | `owner/repo` | `issues`, `prs`, `comments`, `reviews`, `workflows`, `workflows_state` | `comments`, `reviews` | `workflows` | set `--complete-when` |
 | `http.json` | a URL | whatever `--field name=path` extracts | none | none | set `--complete-when` |
 
 GitHub states that are still in flight (`queued`, `in_progress`) read as `pending`, so a check that starts running is not a change. `checks` maps each check run, status context and workflow run (as `workflow:<name>`) to its state. `checks_state` rolls up the checks that `ignore` leaves into `none`, `pending`, `success`, `failure`, or `action_required`. The last one means a maintainer must approve CI for a fork PR. One check finishing while `checks_state` stays the same does not wake. The `checks` map rides along when something else wakes. rouse reads every page of check runs, statuses and workflow runs, and keeps only the newest run of each workflow, so a passing re-run replaces a failed run. A workflow that fails on every fork PR would hold `checks_state` at `failure`. Ignore it by name, as in `--ignore 'checks.key~^workflow:Clean obsolete'`, and the other checks decide the rollup. `reviews` holds each reviewer's latest `APPROVED`, `CHANGES_REQUESTED` or `DISMISSED`. A `COMMENTED` review counts only as a comment, so comment filters apply to it. While GitHub recomputes mergeability, rouse keeps the last known `mergeable_state` rather than waking on `unknown`.
+
+`github.repo` watches what a maintainer works from. `issues` and `prs` map `#<number>` to each open issue (`title`, `author`, `labels`) and pull request (`title`, `author`, `draft`, `head_sha`, `labels`). Neither changes when someone comments, so a comment that `ignore` drops moves nothing. `comments` holds the 20 newest issue, pull request and review comments that `ignore` keeps, newest first, each with `kind`, `number`, `author`, `body` and `created_at`. A comment stays until newer kept comments push it out, even after GitHub's newest page no longer shows it, so an agent that ignores its own login never wakes on its own comments, however many it posts. `reviews` keeps the 20 newest submitted reviews (`pr`, `author`, `state`, `body`, `submitted_at`) the same way, read on the 25 most recently updated open pull requests. `workflows` maps `workflow:<name>`, as in `checks`, to the state of the workflow's newest finished run on the default branch or for a `release` event, and `workflows_state` rolls up the ones `ignore` leaves. A run in flight, cancelled or skipped leaves its workflow at the last result, so a push whose CI passes does not wake, nor does a run a newer push cancels. Runs on other branches or for pull requests never count, nor do GitHub's own dynamic jobs such as Dependabot updates and Pages builds. Neither does a workflow started by pushing a tag, since GitHub reports it as a push to that tag. With Actions disabled, `workflows_state` is `none`.
+
+To skip your own activity, ignore your login: `--ignore 'comments.author=my-bot' --ignore 'reviews.author=my-bot'`. `issues` and `prs` name no actor, so a label you add or a commit you push still wakes you. `--ignore 'prs.value.author=my-bot'` drops your own pull requests, and `--ignore 'prs.value.author=dependabot[bot]'` drops Dependabot's.
 
 An `http.json` subject drops the URL's query and user info, since those can carry credentials. Poll errors hide them too, even when the server quotes the URL back.
 
@@ -89,6 +94,7 @@ An `http.json` subject drops the URL's query and user info, since those can carr
 ```
 rouse serve [--config rouse.yaml] [--listen addr] [--unix-socket path] [--db path]
 rouse watch pr|issue|run <owner/repo#number> --target <name> [options]
+rouse watch repo <owner/repo> --target <name> [options]
 rouse watch http <url> --field <name=path>... --target <name> [options]
 rouse list | status | routes [--json]
 rouse unwatch <id> [--json]
@@ -169,6 +175,8 @@ A delivery with an ID seen within `dedupe_ttl` changes nothing. A delivery witho
 
 ## Wake envelope
 
+The summary names up to four keys of a changed map: `+` added, `-` removed, `~` changed, as in `prs changed (+#45, ~#12)` or `checks changed (~lint)`. The full maps ride in `state` and `before`.
+
 `exec` targets get the envelope on stdin as one JSON line, and `ROUSE_EVENT_ID`, `ROUSE_SUBJECT`, `ROUSE_WATCH_ID`, `ROUSE_ROUTE`, `ROUSE_TARGET`, `ROUSE_KIND`, `ROUSE_SUMMARY`, `ROUSE_COUNT`, and `ROUSE_ARG_<KEY>` in the environment. The program, `command[0]`, is literal. Other argv elements are Go templates over the envelope, such as `{{.Args.to}}` or `{{.Subject}}`. Adding a watch or route runs them on its args, and fails if they read an arg it lacks on the path those args take. Read an optional arg with `index`, as in `{{with index .Args "quiet"}}-q{{end}}`. Put `--` before an operand that comes from the outside, so it cannot read as a flag. `webhook` targets get the envelope as the POST body. A redirect counts as a failed delivery, and errors never quote the target's URL query or credentials.
 
 ```json
@@ -196,6 +204,7 @@ Delivery is at least once. A crash between a target accepting a wake and rouse r
 ## Examples
 
 - [`examples/github-fork-pr.yaml`](examples/github-fork-pr.yaml) watches a fork PR, ignores review-bot acks, and caps comment wakes.
+- [`examples/github-repo.yaml`](examples/github-repo.yaml) watches a whole repository and never wakes on the agent's own comments and reviews.
 - [`examples/orca-target.yaml`](examples/orca-target.yaml) wakes an Orca chat with `orca agent send`, headless or over SSH.
 - [`examples/t3-target.yaml`](examples/t3-target.yaml) wakes a T3 Code thread through a webhook or a script.
 - [`examples/lookout-alerts.yaml`](examples/lookout-alerts.yaml) routes Lookout alerts and stays silent on reminders.

@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"maps"
@@ -27,24 +28,32 @@ type kind struct {
 
 var kinds = map[string]kind{
 	"github.pr": {
-		subject:          githubSubject("github.pr"),
-		poll:             githubPoll((*source.GitHub).PR),
+		subject:          githubSubject("github.pr", source.ParseRef),
+		poll:             githubPoll(source.ParseRef, (*source.GitHub).PR),
 		noisy:            []string{"comments"},
 		quiet:            []string{"checks"},
 		onceDoneComplete: transition.Match{"state": {In: []string{"merged", "closed"}}},
 		derive:           derivePR,
 	},
 	"github.issue": {
-		subject:          githubSubject("github.issue"),
-		poll:             githubPoll((*source.GitHub).Issue),
+		subject:          githubSubject("github.issue", source.ParseRef),
+		poll:             githubPoll(source.ParseRef, (*source.GitHub).Issue),
 		noisy:            []string{"comments"},
 		onceDoneComplete: transition.Match{"state": {In: []string{"closed"}}},
 	},
 	"github.run": {
-		subject:          githubSubject("github.run"),
-		poll:             githubPoll((*source.GitHub).Run),
+		subject:          githubSubject("github.run", source.ParseRef),
+		poll:             githubPoll(source.ParseRef, (*source.GitHub).Run),
 		noisy:            []string{},
 		onceDoneComplete: transition.Match{"status": {In: []string{"completed"}}},
+	},
+	// A repository never finishes, so once_done needs auto_complete.
+	"github.repo": {
+		subject: githubSubject("github.repo", source.ParseRepo),
+		poll:    githubPoll(source.ParseRepo, (*source.GitHub).Repo),
+		noisy:   []string{"comments", "reviews"},
+		quiet:   []string{"workflows"},
+		derive:  deriveRepo,
 	},
 	"http.json": {
 		subject: func(spec api.WatchSpec) (string, error) {
@@ -78,12 +87,14 @@ func kindNames() string {
 	return strings.Join(names, ", ")
 }
 
-func githubSubject(prefix string) func(api.WatchSpec) (string, error) {
+type parseRef func(string) (source.Ref, error)
+
+func githubSubject(prefix string, parse parseRef) func(api.WatchSpec) (string, error) {
 	return func(spec api.WatchSpec) (string, error) {
 		if len(spec.Fields) > 0 || len(spec.Headers) > 0 {
 			return "", errors.New("fields and headers apply only to http.json")
 		}
-		ref, err := source.ParseRef(spec.Ref)
+		ref, err := parse(spec.Ref)
 		if err != nil {
 			return "", err
 		}
@@ -91,9 +102,9 @@ func githubSubject(prefix string) func(api.WatchSpec) (string, error) {
 	}
 }
 
-func githubPoll(observe func(*source.GitHub, context.Context, *source.Cache, source.Ref) (transition.Observation, bool, error)) func(context.Context, *Daemon, *source.Cache, api.WatchSpec) (transition.Observation, bool, error) {
+func githubPoll(parse parseRef, observe func(*source.GitHub, context.Context, *source.Cache, source.Ref) (transition.Observation, bool, error)) func(context.Context, *Daemon, *source.Cache, api.WatchSpec) (transition.Observation, bool, error) {
 	return func(ctx context.Context, d *Daemon, c *source.Cache, spec api.WatchSpec) (transition.Observation, bool, error) {
-		ref, err := source.ParseRef(spec.Ref)
+		ref, err := parse(spec.Ref)
 		if err != nil {
 			return nil, false, err
 		}
@@ -113,6 +124,50 @@ func derivePR(prev map[string]any, obs transition.Observation) transition.Observ
 		out["mergeable_state"] = known
 	}
 	return out
+}
+
+// recentItems bounds the comments and reviews a repository watch keeps, and
+// so the state every wake carries, to the latest exchange an agent reads on
+// waking.
+const recentItems = 20
+
+// deriveRepo keeps the newest 20 comments and reviews among the ones the
+// ignore filters kept and the ones stored before, so ignored activity never
+// pushes a kept item out, and an item that falls off GitHub's newest page
+// stays until newer kept items replace it. It rolls workflows_state up from
+// the workflows the filters kept.
+func deriveRepo(prev map[string]any, obs transition.Observation) transition.Observation {
+	out := maps.Clone(obs)
+	out["comments"] = newest(prev["comments"], obs["comments"], "created_at")
+	out["reviews"] = newest(prev["reviews"], obs["reviews"], "submitted_at")
+	workflows, _ := obs["workflows"].(map[string]any)
+	out["workflows_state"] = source.ChecksState(workflows)
+	return out
+}
+
+// newest returns the newest recentItems of two lists of items, newest first
+// by the timestamp at path. An item in both lists, by kind and id, comes from
+// next, so an edit shows.
+func newest(prev, next any, path string) []any {
+	byID := map[string]any{}
+	for _, list := range []any{prev, next} {
+		items, _ := list.([]any)
+		for _, item := range items {
+			byID[itemID(item)] = item
+		}
+	}
+	out := slices.AppendSeq([]any{}, maps.Values(byID))
+	slices.SortFunc(out, func(a, b any) int {
+		return cmp.Or(strings.Compare(field(b, path), field(a, path)), strings.Compare(itemID(b), itemID(a)))
+	})
+	return out[:min(len(out), recentItems)]
+}
+
+func itemID(item any) string { return field(item, "kind") + ":" + field(item, "id") }
+
+func field(item any, path string) string {
+	v, _ := transition.Lookup(item, path)
+	return transition.String(v)
 }
 
 // A route wakes on a subject's first delivery, since a delivery is news.

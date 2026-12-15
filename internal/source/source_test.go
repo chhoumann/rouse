@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -489,5 +490,164 @@ func TestPollErrorsHideCredentials(t *testing.T) {
 		if strings.Contains(err.Error(), secret) {
 			t.Errorf("error %q quotes the credential %q", err, secret)
 		}
+	}
+}
+
+func TestParseRepo(t *testing.T) {
+	if r, err := ParseRepo("chhoumann/rouse"); err != nil || r.String() != "chhoumann/rouse" {
+		t.Fatalf("got %v %v", r, err)
+	}
+	for _, bad := range []string{"rouse", "a/b#1", "a/b/c", "a/", "/b", "../x", "a/..", "a/.", "a/b ", ""} {
+		if _, err := ParseRepo(bad); err == nil {
+			t.Errorf("ParseRepo(%q) accepted", bad)
+		}
+	}
+	for _, bad := range []string{"a/b#0", "../b#1", "a/..#1"} {
+		if _, err := ParseRef(bad); err == nil {
+			t.Errorf("ParseRef(%q) accepted", bad)
+		}
+	}
+}
+
+func TestGitHubRepoProjection(t *testing.T) {
+	srv := fakegithub.New()
+	defer srv.Close()
+	srv.SetRepo("acme/app", func(r *fakegithub.Repo) {
+		r.DefaultBranch = "trunk"
+		r.Runs = []fakegithub.Check{
+			{Name: "CI", Status: "completed", Conclusion: "failure", WorkflowID: 1, RunNumber: 1},
+			{Name: "CI", Status: "completed", Conclusion: "success", WorkflowID: 1, RunNumber: 2},
+			{Name: "CI", Status: "completed", Conclusion: "failure", WorkflowID: 1, RunNumber: 3, HeadBranch: "feature"},
+			{Name: "CI", Status: "completed", Conclusion: "failure", WorkflowID: 1, RunNumber: 4, Event: "pull_request", HeadBranch: "trunk"},
+			{Name: "CI", Status: "completed", Conclusion: "cancelled", WorkflowID: 1, RunNumber: 5},
+			{Name: "CI", Status: "completed", Conclusion: "skipped", WorkflowID: 1, RunNumber: 6},
+			{Name: "CI", Status: "in_progress", WorkflowID: 1, RunNumber: 7},
+			{Name: "npm in / - Update #17", Status: "completed", Conclusion: "failure", WorkflowID: 5, RunNumber: 1, Event: "dynamic"},
+			{Name: "Nightly", Status: "completed", Conclusion: "success", WorkflowID: 2, RunNumber: 8, Event: "schedule"},
+			{Name: "Nightly", Status: "completed", Conclusion: "failure", WorkflowID: 2, RunNumber: 9, RunAttempt: 1, Event: "schedule"},
+			{Name: "Nightly", Status: "queued", WorkflowID: 2, RunNumber: 9, RunAttempt: 2, Event: "schedule"},
+			{Name: "Deploy", Status: "waiting", WorkflowID: 4, RunNumber: 1},
+			{Name: "Release", Status: "completed", Conclusion: "failure", WorkflowID: 3, RunNumber: 5, Event: "release", HeadBranch: "v1.0.0"},
+		}
+	})
+	srv.SetIssue("acme/app#1", func(i *fakegithub.Issue) {
+		i.Title, i.User, i.Labels = "crash on start", "alice", []string{"bug", "a11y"}
+		i.Comments = []fakegithub.Comment{{ID: 10, User: "bob", Body: "same here"}}
+	})
+	srv.SetIssue("acme/app#3", func(i *fakegithub.Issue) { i.Title, i.State = "old", "closed" })
+	srv.SetPR("acme/app#2", func(p *fakegithub.PR) {
+		p.Title, p.User, p.Draft, p.HeadSHA, p.Labels = "fix crash", "dependabot[bot]", true, "a1", []string{"deps"}
+		p.Comments = []fakegithub.Comment{{ID: 11, User: "carol", Body: "lgtm?"}}
+		p.ReviewComments = []fakegithub.Comment{{ID: 7, User: "dave", Body: "typo"}}
+		p.Reviews = []fakegithub.Comment{
+			{ID: 20, User: "dave", State: "COMMENTED"},
+			{ID: 21, User: "erin", State: "APPROVED"},
+			{ID: 22, User: "frank", State: "COMMENTED", Body: "nice"},
+			{ID: 23, User: "gina", State: "PENDING", Body: "draft"},
+		}
+	})
+	srv.SetPR("acme/app#4", func(p *fakegithub.PR) { p.Title, p.State, p.Merged = "shipped", "closed", true })
+	g, cache := githubFor(srv), (*Cache)(nil).Next()
+	r, _ := ParseRepo("acme/app")
+
+	obs, changed, err := g.Repo(ctx, cache, r)
+	if err != nil || !changed {
+		t.Fatalf("first poll: changed=%v err=%v", changed, err)
+	}
+	cache.Seal()
+	want := map[string]string{
+		"issues":    `{"#1":{"author":"alice","labels":["a11y","bug"],"title":"crash on start"}}`,
+		"prs":       `{"#2":{"author":"dependabot[bot]","draft":true,"head_sha":"a1","labels":["deps"],"title":"fix crash"}}`,
+		"workflows": `{"workflow:CI":"success","workflow:Deploy":"waiting","workflow:Nightly":"failure","workflow:Release":"failure"}`,
+		"comments": `[{"author":"carol","body":"lgtm?","created_at":"2023-11-14T22:13:31Z","id":11,"kind":"comment","number":2},` +
+			`{"author":"bob","body":"same here","created_at":"2023-11-14T22:13:30Z","id":10,"kind":"comment","number":1},` +
+			`{"author":"dave","body":"typo","created_at":"2023-11-14T22:13:27Z","id":7,"kind":"review_comment","number":2,"path":"main.go"}]`,
+		"reviews": `[{"author":"erin","body":"","id":21,"pr":2,"state":"APPROVED","submitted_at":"2023-11-14T22:13:41Z"},` +
+			`{"author":"frank","body":"nice","id":22,"pr":2,"state":"COMMENTED","submitted_at":"2023-11-14T22:13:42Z"}]`,
+	}
+	for field, w := range want {
+		if got := transition.String(obs[field]); got != w {
+			t.Errorf("%s = %s\nwant %s", field, got, w)
+		}
+	}
+
+	requests, full := srv.Requests(""), srv.FullResponses()
+	if _, changed, err = g.Repo(ctx, cache.Next(), r); err != nil || changed {
+		t.Fatalf("unchanged poll: changed=%v err=%v", changed, err)
+	}
+	if sent, bodies := srv.Requests("")-requests, srv.FullResponses()-full; sent == 0 || bodies != 0 {
+		t.Fatalf("unchanged poll sent %d requests and got %d full responses, want every request answered 304", sent, bodies)
+	}
+}
+
+// Reviews are read per pull request, so a poll reads them only for the 25
+// most recently updated open pull requests, and none without any.
+func TestRepoReadsReviewsOfTheMostRecentlyUpdatedPRs(t *testing.T) {
+	srv := fakegithub.New()
+	defer srv.Close()
+	srv.SetRepo("acme/app", func(*fakegithub.Repo) {})
+	g, r := githubFor(srv), Ref{Owner: "acme", Repo: "app"}
+	if _, _, err := g.Repo(ctx, &Cache{}, r); err != nil || srv.Requests("/reviews") != 0 {
+		t.Fatalf("a repository without pull requests sent %d review requests (err %v)", srv.Requests("/reviews"), err)
+	}
+	for n := 1; n <= 30; n++ {
+		srv.SetPR(fmt.Sprintf("acme/app#%d", n), func(p *fakegithub.PR) {
+			p.HeadSHA = "s"
+			p.Reviews = []fakegithub.Comment{{ID: int64(n), User: "rev", State: "APPROVED"}}
+		})
+	}
+	srv.SetPR("acme/app#3", func(*fakegithub.PR) {})
+	obs, _, err := g.Repo(ctx, &Cache{}, r)
+	if err != nil || srv.Requests("/reviews") != reviewedPRs {
+		t.Fatalf("30 open pull requests: %d review requests, want %d (err %v)", srv.Requests("/reviews"), reviewedPRs, err)
+	}
+	var read []int64
+	for _, rv := range obs["reviews"].([]any) {
+		read = append(read, num(rv, "pr"))
+	}
+	slices.Sort(read)
+	if got := fmt.Sprint(read); got != "[3 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30]" {
+		t.Fatalf("reviews read on %s, want #3, just updated, and #7 to #30", got)
+	}
+}
+
+// A repository with Actions disabled answers 404 for its runs. It has no
+// workflows, and the poll still succeeds.
+func TestRepoWithActionsDisabledHasNoWorkflows(t *testing.T) {
+	srv := fakegithub.New()
+	defer srv.Close()
+	srv.SetRepo("acme/app", func(r *fakegithub.Repo) { r.ActionsDisabled = true })
+	srv.SetIssue("acme/app#1", func(i *fakegithub.Issue) { i.Title = "hi" })
+	obs, changed, err := githubFor(srv).Repo(ctx, &Cache{}, Ref{Owner: "acme", Repo: "app"})
+	if err != nil || !changed || transition.String(obs["workflows"]) != "{}" || transition.String(obs["issues"]) == "{}" {
+		t.Fatalf("Actions disabled: workflows %v, issues %v, changed=%v, err %v", obs["workflows"], obs["issues"], changed, err)
+	}
+	if _, _, err := githubFor(srv).Repo(ctx, &Cache{}, Ref{Owner: "acme", Repo: "gone"}); err == nil || !strings.Contains(err.Error(), "404") {
+		t.Fatalf("a missing repository: err = %v, want its 404", err)
+	}
+}
+
+// A repository poll that fails part way must leave the committed cache
+// alone, or the next poll answers 304 for the change it never reported.
+func TestFailedRepoPollLeavesTheCacheAlone(t *testing.T) {
+	srv := fakegithub.New()
+	defer srv.Close()
+	srv.SetRepo("acme/app", func(*fakegithub.Repo) {})
+	g, r := githubFor(srv), Ref{Owner: "acme", Repo: "app"}
+	committed := (*Cache)(nil).Next()
+	if _, _, err := g.Repo(ctx, committed, r); err != nil {
+		t.Fatal(err)
+	}
+	committed.Seal()
+
+	srv.SetIssue("acme/app#1", func(i *fakegithub.Issue) { i.Title = "new" })
+	srv.Fail("/pulls/comments")
+	if _, _, err := g.Repo(ctx, committed.Next(), r); err == nil {
+		t.Fatal("poll with a failing review comments request succeeded")
+	}
+	srv.Fail("")
+	obs, changed, err := g.Repo(ctx, committed.Next(), r)
+	if err != nil || !changed || transition.String(obs["issues"]) != `{"#1":{"author":"","labels":[],"title":"new"}}` {
+		t.Fatalf("after a failed poll: changed=%v issues %v err=%v, want the new issue", changed, obs["issues"], err)
 	}
 }

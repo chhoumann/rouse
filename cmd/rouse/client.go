@@ -34,7 +34,7 @@ func newClient() *api.Client {
 	return api.NewClient(os.Getenv("ROUSE_URL"), os.Getenv("ROUSE_TOKEN"), daemon.DefaultSocket())
 }
 
-var kindAliases = map[string]string{"pr": "github.pr", "issue": "github.issue", "run": "github.run", "http": "http.json"}
+var kindAliases = map[string]string{"pr": "github.pr", "issue": "github.issue", "run": "github.run", "repo": "github.repo", "http": "http.json"}
 
 type stringSliceFlag []string
 
@@ -57,7 +57,7 @@ func commaList(values []string) []string {
 
 func watch(ctx context.Context, c *api.Client, args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return usagef("watch: want a kind: pr, issue, run or http")
+		return usagef("watch: want a kind: pr, issue, run, repo or http")
 	}
 	switch args[0] {
 	case "-h", "-help", "--help":
@@ -65,7 +65,7 @@ func watch(ctx context.Context, c *api.Client, args []string, out io.Writer) err
 	}
 	kind, ok := kindAliases[args[0]]
 	if !ok {
-		return usagef("watch: unknown kind %q (want pr, issue, run or http)", args[0])
+		return usagef("watch: unknown kind %q (want pr, issue, run, repo or http)", args[0])
 	}
 	fs := flag.NewFlagSet("watch "+args[0], flag.ContinueOnError)
 	fs.SetOutput(io.Discard)

@@ -197,7 +197,7 @@ targets:
 	if _, code := rouse("frobnicate"); code != 2 {
 		t.Fatalf("unknown command: exit %d, want 2", code)
 	}
-	for _, args := range [][]string{{"--help"}, {"serve", "--help"}, {"watch", "--help"}, {"watch", "pr", "-h"}, {"list", "--help"}, {"outbox", "retry", "-h"}} {
+	for _, args := range [][]string{{"--help"}, {"serve", "--help"}, {"watch", "--help"}, {"watch", "pr", "-h"}, {"watch", "repo", "-h"}, {"list", "--help"}, {"outbox", "retry", "-h"}} {
 		if out, code := stdout(args...); code != 0 || !strings.Contains(out, "Usage:") {
 			t.Errorf("rouse %s: exit %d, stdout %.60q", strings.Join(args, " "), code, out)
 		}
@@ -294,6 +294,43 @@ targets:
 	}
 	if len(svcEvents) != 1 || fmt.Sprint(tr.State.Services) != "map[api:down]" {
 		t.Fatalf("want one wake, for the api going down, with canary and batch ignored; got %d events: %v", len(svcEvents), svcEvents)
+	}
+
+	// watch repo wakes on a new issue and never on the agent's own comment.
+	gh.SetRepo("acme/app", func(*fakegithub.Repo) {})
+	gh.SetIssue("acme/app#30", func(i *fakegithub.Issue) { i.Title, i.User = "crash", "alice" })
+	out = must("watch", "repo", "acme/app", "--target", "wake", "--interval", "50ms", "--arg", "session=s-2",
+		"--ignore", "comments.author=me", "--ignore", "reviews.author=me")
+	m = regexp.MustCompile(`^(w_[0-9a-f]{32}) watching github\.repo:acme/app -> wake every 50ms\n$`).FindStringSubmatch(out)
+	if m == nil {
+		t.Fatalf("watch repo output = %q", out)
+	}
+	polledAfter(m[1])
+	gh.SetIssue("acme/app#30", func(i *fakegithub.Issue) {
+		i.Comments = append(i.Comments, fakegithub.Comment{ID: 1, User: "me", Body: "looking into it"})
+	})
+	polledAfter(m[1])
+	gh.SetIssue("acme/app#31", func(i *fakegithub.Issue) { i.Title, i.User = "docs typo", "bob" })
+	waitFor("the new issue to wake", func() bool {
+		return strings.Contains(must("events", "--subject", "github.repo:acme/app"), "github.repo:acme/app: issues changed (+#31)")
+	})
+	var repoEvents []api.Event
+	json.Unmarshal([]byte(must("events", "--subject", "github.repo:acme/app", "--json")), &repoEvents)
+	if len(repoEvents) != 1 {
+		t.Fatalf("watch repo: want one wake, for the new issue and not the ignored comment; got %d: %v", len(repoEvents), repoEvents)
+	}
+	waitFor("the repo wake delivered", func() bool {
+		data, _ := os.ReadFile(wakes)
+		return bytes.Contains(data, []byte(`"summary":"github.repo:acme/app: issues changed (+#31)"`)) && bytes.Contains(data, []byte(`"session":"s-2"`))
+	})
+	if out, code := rouse("watch", "repo", "acme/app", "--target", "wake", "--once-done"); code != 1 || !strings.Contains(out, "once_done needs policy.auto_complete for github.repo") {
+		t.Fatalf("watch repo --once-done: exit %d %q", code, out)
+	}
+	if out, code := rouse("watch", "repo", "acme/app#1", "--target", "wake"); code != 1 || !strings.Contains(out, "want owner/repo") {
+		t.Fatalf("watch repo with a number: exit %d %q", code, out)
+	}
+	if p := watchJSON("watch", "repo", "acme/app", "--target", "wake", "--complete-when", "workflows_state=success").Spec; p.Kind != "github.repo" || p.Policy.AutoComplete["workflows_state"].In[0] != "success" {
+		t.Fatalf("watch repo --complete-when gave %+v", p)
 	}
 
 	if out := must("version"); !strings.HasPrefix(out, "rouse ") {

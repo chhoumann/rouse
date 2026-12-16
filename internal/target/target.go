@@ -161,44 +161,38 @@ func statePlaceholder(root *parse.ListNode) map[string]any {
 		addPath(sub, parts[1:])
 	}
 	var walk func(parse.Node)
-	walk = func(n parse.Node) {
-		if n == nil {
-			return
+	walkBranch := func(b parse.BranchNode) {
+		walk(b.Pipe)
+		walk(b.List)
+		if b.ElseList != nil {
+			walk(b.ElseList)
 		}
+	}
+	walk = func(n parse.Node) {
 		switch n := n.(type) {
 		case *parse.ListNode:
-			if n != nil {
-				for _, child := range n.Nodes {
-					walk(child)
-				}
+			for _, child := range n.Nodes {
+				walk(child)
 			}
 		case *parse.ActionNode:
 			walk(n.Pipe)
 		case *parse.PipeNode:
-			if n != nil {
-				for _, decl := range n.Decl {
-					walk(decl)
-				}
-				for _, cmd := range n.Cmds {
-					walk(cmd)
-				}
+			for _, decl := range n.Decl {
+				walk(decl)
+			}
+			for _, cmd := range n.Cmds {
+				walk(cmd)
 			}
 		case *parse.CommandNode:
 			for _, arg := range n.Args {
 				walk(arg)
 			}
 		case *parse.IfNode:
-			walk(n.Pipe)
-			walk(n.List)
-			walk(n.ElseList)
+			walkBranch(n.BranchNode)
 		case *parse.RangeNode:
-			walk(n.Pipe)
-			walk(n.List)
-			walk(n.ElseList)
+			walkBranch(n.BranchNode)
 		case *parse.WithNode:
-			walk(n.Pipe)
-			walk(n.List)
-			walk(n.ElseList)
+			walkBranch(n.BranchNode)
 		case *parse.FieldNode:
 			if len(n.Ident) >= 2 && (n.Ident[0] == "State" || n.Ident[0] == "Before") {
 				addPath(m, n.Ident[1:])
@@ -319,7 +313,9 @@ func envName(s string) string {
 // to another origin.
 var noRedirects = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
-func expandEnv(s string) (string, error) {
+// ExpandEnv expands ${VAR} and $VAR references in s from the process
+// environment and fails if any referenced variable is unset.
+func ExpandEnv(s string) (string, error) {
 	var missing string
 	out := os.Expand(s, func(name string) string {
 		v, ok := os.LookupEnv(name)
@@ -338,7 +334,7 @@ func expandEnv(s string) (string, error) {
 }
 
 func webhookTarget(cfg Config) (func(context.Context, []byte, Envelope) error, error) {
-	rawURL, err := expandEnv(cfg.URL)
+	rawURL, err := ExpandEnv(cfg.URL)
 	if err != nil {
 		return nil, fmt.Errorf("url: %w", err)
 	}
@@ -348,7 +344,7 @@ func webhookTarget(cfg Config) (func(context.Context, []byte, Envelope) error, e
 	shown := redact.URL(rawURL)
 	headers := make(http.Header, len(cfg.Headers))
 	for k, v := range cfg.Headers {
-		val, err := expandEnv(v)
+		val, err := ExpandEnv(v)
 		if err != nil {
 			return nil, fmt.Errorf("header %s: %w", k, err)
 		}

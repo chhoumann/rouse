@@ -159,7 +159,7 @@ func watch(ctx context.Context, c *api.Client, args []string, out io.Writer) err
 	}
 	every := w.Spec.Interval
 	if every == "" {
-		every = api.DefaultInterval.String()
+		every = formatInterval(api.DefaultInterval)
 	}
 	fmt.Fprintf(out, "%s watching %s -> %s every %s\n", w.ID, w.Subject, w.Spec.Target, every)
 	return nil
@@ -376,6 +376,13 @@ func ago(t time.Time) string {
 		return "never"
 	}
 	return time.Since(t).Round(time.Second).String() + " ago"
+}
+
+func formatInterval(d time.Duration) string {
+	if d%time.Second == 0 {
+		return fmt.Sprintf("%ds", int64(d/time.Second))
+	}
+	return d.String()
 }
 
 func firstLine(s string) string {

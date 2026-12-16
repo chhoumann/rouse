@@ -163,15 +163,29 @@ func (p *poll) optional(url string, out any) bool {
 	return p.err == nil
 }
 
-// optionalList is list for a resource that may be missing: a 404 is not an
-// error and returns nil.
+// optionalList is list for a resource that may be missing: a 404 on page 1 is
+// not an error and returns nil. A 404 on a later page fails the poll and
+// leaves page 1's cache entry intact.
 func (p *poll) optionalList(url, key string) []any {
 	if p.err != nil {
 		return nil
 	}
-	items := p.list(url, key)
+	batch, fresh, err := p.g.Fetcher.getPage(p.ctx, p.cache, url, p.header, perPage, 1, key)
+	p.note(fresh, err)
 	if p.ignoreNotFound(pageURL(url, perPage, 1)) {
 		return nil
+	}
+	if p.err != nil {
+		return nil
+	}
+	items := batch
+	for page := 2; len(batch) >= perPage; page++ {
+		batch, fresh, err = p.g.Fetcher.getPage(p.ctx, p.cache, url, p.header, perPage, page, key)
+		p.note(fresh, err)
+		if p.err != nil {
+			return nil
+		}
+		items = append(items, batch...)
 	}
 	return items
 }

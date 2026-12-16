@@ -288,7 +288,7 @@ func (d *Daemon) configWatches() ([]store.Watch, error) {
 		if len(spec.Headers) > 0 {
 			resolved := make(map[string]string, len(spec.Headers))
 			for name, v := range spec.Headers {
-				val, err := expandEnv(v)
+				val, err := target.ExpandEnv(v)
 				if err != nil {
 					return nil, fmt.Errorf("watch %s: header %s: %w", spec.ID, name, err)
 				}
@@ -297,24 +297,6 @@ func (d *Daemon) configWatches() ([]store.Watch, error) {
 			d.configHeaders[spec.ID] = resolved
 		}
 		out = append(out, w)
-	}
-	return out, nil
-}
-
-func expandEnv(s string) (string, error) {
-	var missing string
-	out := os.Expand(s, func(name string) string {
-		v, ok := os.LookupEnv(name)
-		if !ok {
-			if missing == "" {
-				missing = name
-			}
-			return ""
-		}
-		return v
-	})
-	if missing != "" {
-		return "", fmt.Errorf("unset environment variable $%s", missing)
 	}
 	return out, nil
 }

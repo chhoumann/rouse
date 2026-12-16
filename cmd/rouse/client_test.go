@@ -166,3 +166,33 @@ func TestWatchNegativeMaxNoisyWakesRejectedByDaemon(t *testing.T) {
 		t.Fatalf("stored EmitInitial = %v, want false", w.Spec.Policy.EmitInitial)
 	}
 }
+
+func TestWatchDefaultIntervalOutput(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var spec api.WatchSpec
+		json.NewDecoder(r.Body).Decode(&spec)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		json.NewEncoder(w).Encode(api.Watch{ID: "w_1", Subject: "github.pr:" + spec.Ref, Spec: spec})
+	}))
+	defer srv.Close()
+	c := api.NewClient(srv.URL, "", "")
+
+	var out bytes.Buffer
+	if err := watch(context.Background(), c, []string{"pr", "acme/app#1", "--target", "a"}, &out); err != nil {
+		t.Fatalf("watch without --interval: %v", err)
+	}
+	want := "w_1 watching github.pr:acme/app#1 -> a every 60s\n"
+	if out.String() != want {
+		t.Fatalf("watch output = %q, want %q", out.String(), want)
+	}
+
+	out.Reset()
+	if err := watch(context.Background(), c, []string{"pr", "acme/app#1", "--target", "a", "--interval", "15s"}, &out); err != nil {
+		t.Fatalf("watch with --interval 15s: %v", err)
+	}
+	wantExplicit := "w_1 watching github.pr:acme/app#1 -> a every 15s\n"
+	if out.String() != wantExplicit {
+		t.Fatalf("watch output = %q, want %q", out.String(), wantExplicit)
+	}
+}

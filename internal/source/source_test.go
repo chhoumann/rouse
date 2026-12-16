@@ -810,3 +810,52 @@ func TestRepoWithActionsDisabledStabilizesAndDetectsTransition(t *testing.T) {
 		t.Fatalf("502 on first /actions/runs sent %d requests, want 1 (should not proceed to releases)", got)
 	}
 }
+
+func TestOptionalListPage2NotFoundFailsAndPreservesPage1Cache(t *testing.T) {
+	page1Body := `{"workflow_runs":[` + strings.TrimSuffix(strings.Repeat(`{"id":1},`, perPage), ",") + `]}`
+	page2Status := http.StatusNotFound
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("page") {
+		case "1":
+			w.Header().Set("ETag", `"p1"`)
+			w.Write([]byte(page1Body))
+		case "2":
+			if page2Status != http.StatusOK {
+				w.WriteHeader(page2Status)
+				w.Write([]byte("not found"))
+				return
+			}
+			w.Write([]byte(`{"workflow_runs":[{"id":2}]}`))
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	g := &GitHub{BaseURL: srv.URL, Fetcher: fetcher(), Token: &Token{token: "t"}}
+	u := srv.URL + "/repos/acme/app/actions/runs?head_sha=abc"
+
+	c := (*Cache)(nil).Next()
+	p := g.start(ctx, c)
+	items := p.optionalList(u, "workflow_runs")
+	var se *StatusError
+	if !errors.As(p.err, &se) || se.Code != http.StatusNotFound {
+		t.Fatalf("page 2 404: err = %v, want 404 StatusError", p.err)
+	}
+	if items != nil {
+		t.Fatalf("page 2 404: items = %v, want nil", items)
+	}
+	p1, ok := c.load(pageURL(u, perPage, 1))
+	if !ok || p1.notFound || p1.etag != `"p1"` {
+		t.Fatalf("page 1 cache entry = %+v (ok=%v), want preserved ETag \"p1\" and notFound=false", p1, ok)
+	}
+
+	// When page 2 succeeds, both pages are returned.
+	page2Status = http.StatusOK
+	c2 := (*Cache)(nil).Next()
+	p2 := g.start(ctx, c2)
+	items = p2.optionalList(u, "workflow_runs")
+	if p2.err != nil || len(items) != perPage+1 {
+		t.Fatalf("two-page optionalList: len=%d err=%v, want %d and nil", len(items), p2.err, perPage+1)
+	}
+}

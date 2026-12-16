@@ -20,10 +20,8 @@ type Batch struct {
 	DeliveryID string
 	Updates    []Update
 	// Poll records a successful poll of this watch. Its next poll stays where
-	// claiming it put it, or where a fold nudged it since, but not before
-	// PollAfter (an upstream rate limit).
-	Poll      string
-	PollAfter time.Time
+	// claiming it put it, or where a fold nudged it since.
+	Poll string
 }
 
 type Update struct {
@@ -79,8 +77,8 @@ func (s *Store) Apply(ctx context.Context, now time.Time, b Batch) (Applied, err
 		if b.Poll == "" {
 			return nil
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE watches SET last_poll_at = ?, next_poll_at = MAX(next_poll_at, ?), last_error = '' WHERE id = ?`,
-			ms(now), ms(b.PollAfter), b.Poll); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE watches SET last_poll_at = ?, last_error = '' WHERE id = ?`,
+			ms(now), b.Poll); err != nil {
 			return err
 		}
 		status, err := watchStatus(ctx, tx, b.Poll)

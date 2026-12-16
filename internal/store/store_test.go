@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"path/filepath"
@@ -298,5 +299,32 @@ func TestPollKeepsANudgeButHonorsRateLimits(t *testing.T) {
 	}
 	if w, _ := s.Watch(ctx, "w1"); !w.NextPollAt.Equal(until) || w.LastError != "rate limited" {
 		t.Fatalf("rate limit not honored: next %v, err %q", w.NextPollAt, w.LastError)
+	}
+}
+
+func TestOpenRejectsNewerSchemaVersionWithoutDowngrading(t *testing.T) {
+	path := tempDB(t)
+	s := open(t, path)
+	if _, err := s.db.Exec(`PRAGMA user_version = 99`); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+
+	if reopened, err := Open(path); err == nil {
+		reopened.Close()
+		t.Fatal("Open succeeded on a database with user_version = 99")
+	}
+
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	var version int
+	if err := raw.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != 99 {
+		t.Fatalf("user_version = %d, want 99 (Open downgraded it)", version)
 	}
 }

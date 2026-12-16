@@ -166,3 +166,93 @@ func TestUnknownTargetGoesDead(t *testing.T) {
 		t.Fatal("a wake for an unconfigured target did not go dead")
 	}
 }
+
+func TestDeliverOneReleasesClaimOnCancel(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	s, err := store.Open(filepath.Join(t.TempDir(), "rouse.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	if _, err := s.Apply(ctx, now, store.Batch{Updates: []store.Update{{
+		Stream: "x", Subject: "x", Targets: []string{"slow"},
+		Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
+			return transition.Evaluate(prev, transition.Observation{"v": 1}, transition.Policy{EmitInitial: true}, now)
+		},
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+	slow, err := target.New("slow", target.Config{Type: "webhook", URL: srv.URL, MaxAttempts: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &Worker{
+		Store: s, Targets: map[string]*target.Target{"slow": slow},
+		Now: func() time.Time { return now }, BackoffBase: time.Second, BackoffMax: time.Minute,
+		Log: slog.New(slog.DiscardHandler),
+	}
+
+	cctx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() {
+		_, err := w.DeliverOne(cctx)
+		done <- err
+	}()
+	<-started
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("DeliverOne after cancel: %v", err)
+	}
+
+	pending, err := s.Outbox(ctx, store.Pending, 10)
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("pending rows = %+v (err %v), want 1", pending, err)
+	}
+	if pending[0].Attempts != 0 || pending[0].LastError != "" {
+		t.Fatalf("released row = %+v, want attempts=0 and empty last_error", pending[0])
+	}
+	claim, err := s.Claim(ctx, now, time.Minute, func(string) bool { return false })
+	if err != nil || claim == nil {
+		t.Fatalf("released row not immediately claimable at now: claim=%+v err=%v", claim, err)
+	}
+}
+
+func TestZeroValueWorkerIsSafe(t *testing.T) {
+	rec := newRecorder(t)
+	rec.up = true
+	bot, err := target.New("bot", target.Config{Type: "webhook", URL: rec.srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := store.Open(filepath.Join(t.TempDir(), "rouse.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Now()
+	if _, err := s.Apply(ctx, now, store.Batch{Updates: []store.Update{{
+		Stream: "x", Subject: "x", Targets: []string{"bot"},
+		Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
+			return transition.Evaluate(prev, transition.Observation{"v": 1}, transition.Policy{EmitInitial: true}, now)
+		},
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+
+	w := &Worker{Store: s, Targets: map[string]*target.Target{"bot": bot}}
+	if d := w.backoff(1); d <= 0 {
+		t.Fatalf("zero-value worker backoff = %s, want > 0", d)
+	}
+	if ok, err := w.DeliverOne(ctx); !ok || err != nil {
+		t.Fatalf("zero-value worker DeliverOne: ok=%v err=%v", ok, err)
+	}
+}

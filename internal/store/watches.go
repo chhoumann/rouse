@@ -220,12 +220,15 @@ func (s *Store) ClaimDuePolls(ctx context.Context, now time.Time) ([]Watch, erro
 			due = append(due, w)
 		}
 		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
 		for _, w := range due {
 			if _, err := tx.ExecContext(ctx, `UPDATE watches SET next_poll_at = ? WHERE id = ?`, ms(now.Add(w.Interval)), w.ID); err != nil {
 				return err
 			}
 		}
-		return rows.Err()
+		return nil
 	})
 	return due, err
 }

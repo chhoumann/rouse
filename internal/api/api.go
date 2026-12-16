@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/chhoumann/rouse/internal/transition"
@@ -100,6 +101,9 @@ func (p PolicySpec) Policy() (transition.Policy, error) {
 	}
 	return out, out.Validate()
 }
+
+// DefaultInterval is the poll interval when a watch omits interval.
+const DefaultInterval = time.Minute
 
 type WatchSpec struct {
 	// ID is chosen by the daemon for API watches and required for config watches.
@@ -201,7 +205,8 @@ type Client struct {
 // daemon's Unix socket.
 func NewClient(baseURL, token, socket string) *Client {
 	if baseURL != "" {
-		return &Client{base: baseURL, token: token, endpoint: baseURL, http: &http.Client{Timeout: 30 * time.Second}}
+		base := strings.TrimRight(baseURL, "/")
+		return &Client{base: base, token: token, endpoint: base, http: &http.Client{Timeout: 30 * time.Second}}
 	}
 	tr := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		var d net.Dialer

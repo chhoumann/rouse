@@ -22,9 +22,8 @@ type kind struct {
 	noisy, quiet     []string
 	onceDoneComplete transition.Match
 	// derive, when set, rewrites an observation before it is evaluated. It
-	// sees the stored fields, the observation as polled, and what the ignore
-	// filters kept of it.
-	derive func(prev map[string]any, raw, kept transition.Observation) transition.Observation
+	// sees the stored fields, the observation as polled, and the watch policy.
+	derive func(prev map[string]any, raw transition.Observation, policy transition.Policy) transition.Observation
 }
 
 var kinds = map[string]kind{
@@ -68,6 +67,9 @@ var kinds = map[string]kind{
 			for name, path := range spec.Fields {
 				if name == "" || path == "" {
 					return "", errors.New("http.json fields need a name and a path")
+				}
+				if name == "prev" {
+					return "", errors.New(`http.json field name "prev" is reserved`)
 				}
 			}
 			return "http.json:" + redact.URL(spec.Ref), nil
@@ -117,11 +119,11 @@ func githubPoll(parse parseRef, observe func(*source.GitHub, context.Context, *s
 // filters, so an ignored check never moves it. While GitHub recomputes
 // mergeability and reports "unknown", it keeps the last known
 // mergeable_state, so the round trip through "unknown" never wakes.
-func derivePR(prev map[string]any, _, obs transition.Observation) transition.Observation {
-	out := maps.Clone(obs)
-	checks, _ := obs["checks"].(map[string]any)
+func derivePR(prev map[string]any, raw transition.Observation, policy transition.Policy) transition.Observation {
+	out := policy.Filter(raw)
+	checks, _ := out["checks"].(map[string]any)
 	out["checks_state"] = source.ChecksState(checks)
-	if known, ok := prev["mergeable_state"]; ok && obs["mergeable_state"] == "unknown" {
+	if known, ok := prev["mergeable_state"]; ok && out["mergeable_state"] == "unknown" {
 		out["mergeable_state"] = known
 	}
 	return out
@@ -136,16 +138,13 @@ const recentItems = 20
 // ignore filters kept and the ones stored before, so ignored activity never
 // pushes a kept item out, and an item that falls off GitHub's newest page
 // stays until newer kept items replace it. A workflow that reads "unknown"
-// keeps its stored state, or stays out until it has one. It rolls
-// workflows_state up from the workflows the filters kept.
-func deriveRepo(prev map[string]any, raw, obs transition.Observation) transition.Observation {
-	out := maps.Clone(obs)
-	out["comments"] = newest(prev["comments"], obs["comments"], raw["comments"], "created_at")
-	out["reviews"] = newest(prev["reviews"], obs["reviews"], raw["reviews"], "submitted_at")
+// keeps its stored state, or stays out until it has one, before ignore filters
+// run so workflows and workflows_state always agree.
+func deriveRepo(prev map[string]any, raw transition.Observation, policy transition.Policy) transition.Observation {
 	stored, _ := prev["workflows"].(map[string]any)
-	fresh, _ := obs["workflows"].(map[string]any)
-	workflows := map[string]any{}
-	for name, state := range fresh {
+	rawWorkflows, _ := raw["workflows"].(map[string]any)
+	workflows := make(map[string]any, len(rawWorkflows))
+	for name, state := range rawWorkflows {
 		if state == "unknown" {
 			state = stored[name]
 		}
@@ -153,8 +152,13 @@ func deriveRepo(prev map[string]any, raw, obs transition.Observation) transition
 			workflows[name] = state
 		}
 	}
-	out["workflows"] = workflows
-	out["workflows_state"] = source.ChecksState(workflows)
+	merged := maps.Clone(raw)
+	merged["workflows"] = workflows
+	out := policy.Filter(merged)
+	out["comments"] = newest(prev["comments"], out["comments"], raw["comments"], "created_at")
+	out["reviews"] = newest(prev["reviews"], out["reviews"], raw["reviews"], "submitted_at")
+	kept, _ := out["workflows"].(map[string]any)
+	out["workflows_state"] = source.ChecksState(kept)
 	return out
 }
 

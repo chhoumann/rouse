@@ -72,7 +72,7 @@ func watch(ctx context.Context, c *api.Client, args []string, out io.Writer) err
 	var argFlags, noisy, quiet, ignore, completeWhen, fields, headers stringSliceFlag
 	targetName := fs.String("target", "", "")
 	interval := fs.String("interval", "", "")
-	maxNoisy := fs.Int("max-noisy-wakes", -1, "")
+	maxNoisy := fs.Int("max-noisy-wakes", 0, "")
 	cooldown := fs.String("cooldown", "", "")
 	emitInitial := fs.Bool("emit-initial", false, "")
 	onceDone := fs.Bool("once-done", false, "")
@@ -140,10 +140,12 @@ func watch(ctx context.Context, c *api.Client, args []string, out io.Writer) err
 		}
 		spec.Policy.AutoComplete[field] = transition.Cond{In: in}
 	}
-	if *maxNoisy >= 0 {
+	visited := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+	if visited["max-noisy-wakes"] {
 		spec.Policy.MaxNoisyWakes = maxNoisy
 	}
-	if *emitInitial {
+	if visited["emit-initial"] {
 		spec.Policy.EmitInitial = emitInitial
 	}
 	spec.Policy.Cooldown = *cooldown
@@ -157,7 +159,7 @@ func watch(ctx context.Context, c *api.Client, args []string, out io.Writer) err
 	}
 	every := w.Spec.Interval
 	if every == "" {
-		every = "60s"
+		every = formatInterval(api.DefaultInterval)
 	}
 	fmt.Fprintf(out, "%s watching %s -> %s every %s\n", w.ID, w.Subject, w.Spec.Target, every)
 	return nil
@@ -374,6 +376,13 @@ func ago(t time.Time) string {
 		return "never"
 	}
 	return time.Since(t).Round(time.Second).String() + " ago"
+}
+
+func formatInterval(d time.Duration) string {
+	if d%time.Second == 0 {
+		return fmt.Sprintf("%ds", int64(d/time.Second))
+	}
+	return d.String()
 }
 
 func firstLine(s string) string {

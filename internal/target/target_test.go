@@ -190,11 +190,20 @@ func TestNewRejectsBadConfig(t *testing.T) {
 		"bad url":        {Type: "webhook", URL: "ftp://x"},
 		"bad timeout":    {Type: "exec", Command: []string{"true"}, Timeout: "soon"},
 		"missing secret": {Type: "webhook", URL: "http://x", SecretEnv: "UNSET_SECRET_ENV"},
+		"unset url env":  {Type: "webhook", URL: "${UNSET_TARGET_URL}"},
+		"unset hdr env":  {Type: "webhook", URL: "http://x", Headers: map[string]string{"Authorization": "Bearer ${UNSET_TARGET_HDR}"}},
 		"templated exe":  {Type: "exec", Command: []string{"{{.Args.bin}}", "x"}},
+		"field typo":     {Type: "exec", Command: []string{"true", "{{.Summry}}"}},
 	} {
 		if _, err := New("x", cfg); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+	if _, err := New("x", Config{Type: "webhook", URL: "http://example.com/${UNSET_URL_VAR}"}); err == nil || !strings.Contains(err.Error(), "UNSET_URL_VAR") {
+		t.Fatalf("unset url env: err = %v, want error naming UNSET_URL_VAR", err)
+	}
+	if _, err := New("x", Config{Type: "webhook", URL: "http://example.com", Headers: map[string]string{"Authorization": "Bearer ${UNSET_HDR_VAR}"}}); err == nil || !strings.Contains(err.Error(), "UNSET_HDR_VAR") {
+		t.Fatalf("unset header env: err = %v, want error naming UNSET_HDR_VAR", err)
 	}
 }
 
@@ -257,6 +266,29 @@ func TestValidateArgsCatchesWithBlockAndAllowsStateLookup(t *testing.T) {
 	}
 	if err := tg.ValidateArgs(nil); err != nil {
 		t.Errorf("state lookup rejected before delivery: %v", err)
+	}
+}
+
+func TestValidateArgsCatchesTyposAndArgsAfterState(t *testing.T) {
+	// Conditional field typo caught at ValidateArgs.
+	tg, err := New("t", Config{Type: "exec", Command: []string{"notify", `{{if eq .Args.mode "a"}}{{.Summry}}{{end}}`}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tg.ValidateArgs(map[string]string{"mode": "a"}); err == nil || !strings.Contains(err.Error(), "Summry") {
+		t.Fatalf("conditional typo: err = %v, want error naming Summry", err)
+	}
+
+	// .State lookup in the same argv element must not short-circuit checking .Args.
+	tg, err = New("t", Config{Type: "exec", Command: []string{"notify", "{{.State.status}} {{.Args.to}}"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tg.ValidateArgs(nil); err == nil || !strings.Contains(err.Error(), `"to"`) {
+		t.Fatalf(".State before .Args.to: err = %v, want error naming to", err)
+	}
+	if err := tg.ValidateArgs(map[string]string{"to": "bot:x"}); err != nil {
+		t.Fatalf(".State before .Args.to with arg supplied: %v", err)
 	}
 }
 

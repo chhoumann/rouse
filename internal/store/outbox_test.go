@@ -290,3 +290,91 @@ func TestCoalescedClaimHasNoRowLimit(t *testing.T) {
 		t.Fatalf("%d rows left undelivered", left)
 	}
 }
+
+func TestDeliveredFailedReleaseRejectEmptyClaim(t *testing.T) {
+	s := open(t, tempDB(t))
+	enqueue(t, s, "a", 1, t0)
+	enqueue(t, s, "b", 1, t0)
+	// Dead-letter row on stream b so we have both a pending row (stream a)
+	// and a dead row (stream b) with empty lease_token.
+	c, err := s.Claim(ctx, t0, time.Minute, never)
+	if err != nil || c == nil {
+		t.Fatalf("claim: %+v %v", c, err)
+	}
+	if err := s.Failed(ctx, c, t0.Add(time.Minute), 1, "boom"); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, bad := range []*Claim{nil, {}} {
+		if err := s.Delivered(ctx, bad, t0); err == nil {
+			t.Errorf("Delivered(%#v) succeeded, want error", bad)
+		}
+		if err := s.Failed(ctx, bad, t0.Add(time.Minute), 1, "bad"); err == nil {
+			t.Errorf("Failed(%#v) succeeded, want error", bad)
+		}
+		if err := s.Release(ctx, bad, t0); err == nil {
+			t.Errorf("Release(%#v) succeeded, want error", bad)
+		}
+	}
+
+	pending, err := s.Outbox(ctx, Pending, 10)
+	if err != nil || len(pending) != 1 || pending[0].LastError != "" {
+		t.Fatalf("pending rows mutated by empty claim: %+v (err %v)", pending, err)
+	}
+	dead, err := s.Outbox(ctx, Dead, 10)
+	if err != nil || len(dead) != 1 || dead[0].LastError != "boom" {
+		t.Fatalf("dead rows mutated by empty claim: %+v (err %v)", dead, err)
+	}
+}
+
+func TestRetryBehindLiveLeaseDoesNotStealLease(t *testing.T) {
+	for _, coalesce := range []bool{false, true} {
+		t.Run(fmt.Sprintf("coalesce=%v", coalesce), func(t *testing.T) {
+			s := open(t, tempDB(t))
+			enqueue(t, s, "a", 1, t0)
+			enqueue(t, s, "a", 2, t0)
+
+			// Dead-letter row 1.
+			c1, err := s.Claim(ctx, t0, time.Minute, never)
+			if err != nil || c1 == nil || stateV(t, c1.Rows[0]) != "1" {
+				t.Fatalf("claim row 1: %+v %v", c1, err)
+			}
+			row1ID := c1.Rows[0].ID
+			if err := s.Failed(ctx, c1, t0.Add(time.Minute), 1, "boom"); err != nil {
+				t.Fatal(err)
+			}
+
+			// Claim row 2 with a live lease until t0 + 10m.
+			leaseEnd := t0.Add(10 * time.Minute)
+			c2, err := s.Claim(ctx, t0, 10*time.Minute, never)
+			if err != nil || c2 == nil || stateV(t, c2.Rows[0]) != "2" {
+				t.Fatalf("claim row 2: %+v %v", c2, err)
+			}
+
+			// Retry row 1 while row 2's lease is still live.
+			now := t0.Add(time.Minute)
+			if err := s.Retry(ctx, row1ID, now); err != nil {
+				t.Fatal(err)
+			}
+
+			policy := func(string) bool { return coalesce }
+			if stolen, err := s.Claim(ctx, now, time.Minute, policy); err != nil || stolen != nil {
+				t.Fatalf("Claim stole or bypassed live lease: %+v (err %v)", stolen, err)
+			}
+			at, ok, err := s.NextAttemptAt(ctx)
+			if err != nil || !ok || !at.Equal(leaseEnd) {
+				t.Fatalf("NextAttemptAt = %v (ok %v, err %v), want row 2's lease expiry %v", at, ok, err, leaseEnd)
+			}
+
+			// Row 2's original delivery still completes cleanly.
+			if err := s.Delivered(ctx, c2, now); err != nil {
+				t.Fatal(err)
+			}
+			// Now row 1 is immediately claimable.
+			c1Retry, err := s.Claim(ctx, now, time.Minute, policy)
+			if err != nil || c1Retry == nil || len(c1Retry.Rows) != 1 || c1Retry.Rows[0].ID != row1ID {
+				t.Fatalf("claim row 1 after row 2 delivered: %+v (err %v)", c1Retry, err)
+			}
+		})
+	}
+}

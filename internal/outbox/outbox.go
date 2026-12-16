@@ -31,12 +31,26 @@ const (
 	DefaultBackoffMax  = 5 * time.Minute
 )
 
+func (w *Worker) now() time.Time {
+	if w.Now != nil {
+		return w.Now()
+	}
+	return time.Now()
+}
+
+func (w *Worker) log() *slog.Logger {
+	if w.Log != nil {
+		return w.Log
+	}
+	return slog.Default()
+}
+
 func (w *Worker) Run(ctx context.Context) {
 	for {
 		for {
 			delivered, err := w.DeliverOne(ctx)
 			if err != nil && ctx.Err() == nil {
-				w.Log.Error("outbox", "err", err)
+				w.log().Error("outbox", "err", err)
 			}
 			if !delivered || ctx.Err() != nil {
 				break
@@ -44,7 +58,7 @@ func (w *Worker) Run(ctx context.Context) {
 		}
 		wait := time.Hour
 		if at, ok, err := w.Store.NextAttemptAt(ctx); err == nil && ok {
-			wait = max(at.Sub(w.Now()), 0) + time.Millisecond
+			wait = max(at.Sub(w.now()), 0) + time.Millisecond
 		}
 		timer := time.NewTimer(wait)
 		select {
@@ -61,7 +75,7 @@ func (w *Worker) Run(ctx context.Context) {
 // DeliverOne claims and delivers one group of rows. It reports whether
 // anything was claimed.
 func (w *Worker) DeliverOne(ctx context.Context) (bool, error) {
-	claim, err := w.Store.Claim(ctx, w.Now(), w.lease(), func(name string) bool {
+	claim, err := w.Store.Claim(ctx, w.now(), w.lease(), func(name string) bool {
 		t := w.Targets[name]
 		return t != nil && t.Coalesce
 	})
@@ -72,23 +86,26 @@ func (w *Worker) DeliverOne(ctx context.Context) (bool, error) {
 	last := claim.Rows[len(claim.Rows)-1]
 	t := w.Targets[last.Target]
 	if t == nil {
-		return true, w.Store.Failed(recordCtx, claim, w.Now(), 0, fmt.Sprintf("no target named %q in config", last.Target))
+		return true, w.Store.Failed(recordCtx, claim, w.now(), 0, fmt.Sprintf("no target named %q in config", last.Target))
 	}
 	env, err := envelope(claim.Rows)
 	if err == nil {
 		err = t.Deliver(ctx, env)
 	}
 	if err != nil {
+		if ctx.Err() != nil {
+			return true, w.Store.Release(recordCtx, claim, w.now())
+		}
 		// A row coalesced into a retrying backlog must not reset its backoff.
 		attempts := 0
 		for _, r := range claim.Rows {
 			attempts = max(attempts, r.Attempts)
 		}
-		w.Log.Warn("delivery failed", "target", t.Name, "subject", last.Subject, "event", last.EventID, "attempt", attempts, "err", err)
-		return true, w.Store.Failed(recordCtx, claim, w.Now().Add(w.backoff(attempts)), t.MaxAttempts, err.Error())
+		w.log().Warn("delivery failed", "target", t.Name, "subject", last.Subject, "event", last.EventID, "attempt", attempts, "err", err)
+		return true, w.Store.Failed(recordCtx, claim, w.now().Add(w.backoff(attempts)), t.MaxAttempts, err.Error())
 	}
-	w.Log.Info("delivered", "target", t.Name, "subject", last.Subject, "event", last.EventID, "count", len(claim.Rows))
-	return true, w.Store.Delivered(recordCtx, claim, w.Now())
+	w.log().Info("delivered", "target", t.Name, "subject", last.Subject, "event", last.EventID, "count", len(claim.Rows))
+	return true, w.Store.Delivered(recordCtx, claim, w.now())
 }
 
 // lease outlasts the slowest target's timeout, so a live delivery always
@@ -103,11 +120,22 @@ func (w *Worker) lease() time.Duration {
 }
 
 func (w *Worker) backoff(attempt int) time.Duration {
-	d := w.BackoffBase
-	for i := 1; i < attempt && d < w.BackoffMax; i++ {
+	base := w.BackoffBase
+	if base <= 0 {
+		base = DefaultBackoffBase
+	}
+	capDur := w.BackoffMax
+	if capDur <= 0 {
+		capDur = DefaultBackoffMax
+	}
+	if base > capDur {
+		base = capDur
+	}
+	d := base
+	for i := 1; i < attempt && d < capDur; i++ {
 		d *= 2
 	}
-	d = min(d, w.BackoffMax)
+	d = min(d, capDur)
 	return d/2 + rand.N(d/2+1)
 }
 

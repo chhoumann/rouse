@@ -33,6 +33,7 @@ type Cache struct {
 type entry struct {
 	etag, lastModified string
 	body               []byte
+	notFound           bool
 }
 
 // Next starts a poll that reads c, which may be nil.
@@ -62,7 +63,7 @@ func (c *Cache) last(url string, perPage int, key string) ([]any, bool) {
 	var items []any
 	for page := 1; ; page++ {
 		e, ok := c.prev[pageURL(url, perPage, page)]
-		if !ok {
+		if !ok || e.notFound {
 			return items, page > 1
 		}
 		var doc any
@@ -152,7 +153,7 @@ func (f *Fetcher) Get(ctx context.Context, cache *Cache, url string, header http
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusNotModified && cached {
+	if resp.StatusCode == http.StatusNotModified && cached && !prev.notFound {
 		cache.store(url, prev)
 		return prev.body, false, nil
 	}
@@ -187,21 +188,10 @@ func unwrapURL(err error) error {
 // as "Bearer". The whole body is redacted before it is cut, so no secret
 // shows in part across the cut.
 func excerpt(body []byte, url string, header http.Header) string {
-	secrets := redact.URLSecrets(url)
-	for name, vs := range header {
-		if protocolHeaders[name] {
-			continue
-		}
-		for _, v := range vs {
-			_, credential, _ := strings.Cut(v, " ")
-			secrets = append(secrets, v, credential)
-		}
-	}
+	secrets := append(redact.URLSecrets(url), redact.HeaderSecrets(header)...)
 	s := redact.Secrets(strings.TrimSpace(string(body)), secrets...)
 	return strings.TrimSpace(s[:min(len(s), 200)])
 }
-
-var protocolHeaders = map[string]bool{"Accept": true, "User-Agent": true, "X-Github-Api-Version": true}
 
 // rateLimit reads Retry-After and the X-RateLimit-* convention on 403 and
 // 429. A 429, or a 403 whose body speaks of a rate limit, with neither is
@@ -235,18 +225,9 @@ func (f *Fetcher) rateLimit(resp *http.Response, body []byte) (time.Time, bool) 
 // fresh is true if any page changed.
 func (f *Fetcher) GetPages(ctx context.Context, cache *Cache, url string, header http.Header, perPage int, key string) (items []any, fresh bool, err error) {
 	for page := 1; ; page++ {
-		body, pageFresh, err := f.Get(ctx, cache, pageURL(url, perPage, page), header)
+		batch, pageFresh, err := f.getPage(ctx, cache, url, header, perPage, page, key)
 		if err != nil {
 			return nil, false, err
-		}
-		var doc any
-		if err := transition.Decode(body, &doc); err != nil {
-			return nil, false, fmt.Errorf("GET %s: %w", redact.URL(url), err)
-		}
-		list, _ := transition.Lookup(doc, key)
-		batch, ok := list.([]any)
-		if !ok {
-			return nil, false, fmt.Errorf("GET %s: page %d has no list %q", redact.URL(url), page, key)
 		}
 		items = append(items, batch...)
 		fresh = fresh || pageFresh
@@ -254,6 +235,23 @@ func (f *Fetcher) GetPages(ctx context.Context, cache *Cache, url string, header
 			return items, fresh, nil
 		}
 	}
+}
+
+func (f *Fetcher) getPage(ctx context.Context, cache *Cache, url string, header http.Header, perPage, page int, key string) (batch []any, fresh bool, err error) {
+	body, fresh, err := f.Get(ctx, cache, pageURL(url, perPage, page), header)
+	if err != nil {
+		return nil, false, err
+	}
+	var doc any
+	if err := transition.Decode(body, &doc); err != nil {
+		return nil, false, fmt.Errorf("GET %s: %w", redact.URL(url), err)
+	}
+	list, _ := transition.Lookup(doc, key)
+	batch, ok := list.([]any)
+	if !ok {
+		return nil, false, fmt.Errorf("GET %s: page %d has no list %q", redact.URL(url), page, key)
+	}
+	return batch, fresh, nil
 }
 
 func pageURL(url string, perPage, page int) string {

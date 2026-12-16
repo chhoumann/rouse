@@ -92,6 +92,9 @@ func (s *Store) Counts(ctx context.Context) (Counts, error) {
 			into[status] = n
 		}
 		rows.Close()
+		if err := rows.Err(); err != nil {
+			return c, err
+		}
 	}
 	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM events`).Scan(&c.Events)
 	return c, err

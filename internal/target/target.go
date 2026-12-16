@@ -16,9 +16,11 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"text/template"
+	"text/template/parse"
 	"time"
 	"unicode"
 
@@ -118,20 +120,100 @@ func New(name string, cfg Config) (*Target, error) {
 }
 
 // ValidateArgs runs the command's templates on args the way Deliver does, so
-// a watch or route missing an arg they read fails when it is added, not at
-// delivery. The rest of the envelope is known only at delivery, so its maps
-// are hidden behind nil fields, and a missing map key can only be an arg.
+// a watch or route missing an arg they read (or misspelling an Envelope field)
+// fails when it is added, not at delivery. State and Before are populated with
+// placeholders for the keys each template reads so runtime-only lookups do not
+// fail or short-circuit before .Args is checked.
 func (t *Target) ValidateArgs(args map[string]string) error {
-	data := struct {
-		Envelope
-		State, Before any
-	}{Envelope: Envelope{Args: args}}
 	for i, tmpl := range t.argv {
-		if err := tmpl.Execute(io.Discard, data); err != nil && strings.Contains(err.Error(), "map has no entry for key") {
+		dummy := statePlaceholder(tmpl.Tree.Root)
+		data := Envelope{Args: args, Transition: transition.Transition{State: dummy, Before: dummy}}
+		if err := tmpl.Execute(io.Discard, data); err != nil &&
+			(strings.Contains(err.Error(), "map has no entry for key") || strings.Contains(err.Error(), "can't evaluate field")) {
 			return fmt.Errorf("target %s: command[%d]: %w", t.Name, i, err)
 		}
 	}
 	return nil
+}
+
+func statePlaceholder(root *parse.ListNode) map[string]any {
+	m := map[string]any{}
+	if root == nil {
+		return m
+	}
+	var addPath func(dst map[string]any, parts []string)
+	addPath = func(dst map[string]any, parts []string) {
+		if len(parts) == 0 {
+			return
+		}
+		k := parts[0]
+		if len(parts) == 1 {
+			if _, exists := dst[k]; !exists {
+				dst[k] = nil
+			}
+			return
+		}
+		sub, ok := dst[k].(map[string]any)
+		if !ok {
+			sub = map[string]any{}
+			dst[k] = sub
+		}
+		addPath(sub, parts[1:])
+	}
+	var walk func(parse.Node)
+	walkBranch := func(b parse.BranchNode) {
+		walk(b.Pipe)
+		walk(b.List)
+		if b.ElseList != nil {
+			walk(b.ElseList)
+		}
+	}
+	walk = func(n parse.Node) {
+		switch n := n.(type) {
+		case *parse.ListNode:
+			for _, child := range n.Nodes {
+				walk(child)
+			}
+		case *parse.ActionNode:
+			walk(n.Pipe)
+		case *parse.PipeNode:
+			for _, decl := range n.Decl {
+				walk(decl)
+			}
+			for _, cmd := range n.Cmds {
+				walk(cmd)
+			}
+		case *parse.CommandNode:
+			for _, arg := range n.Args {
+				walk(arg)
+			}
+		case *parse.IfNode:
+			walkBranch(n.BranchNode)
+		case *parse.RangeNode:
+			walkBranch(n.BranchNode)
+		case *parse.WithNode:
+			walkBranch(n.BranchNode)
+		case *parse.FieldNode:
+			if len(n.Ident) >= 2 && (n.Ident[0] == "State" || n.Ident[0] == "Before") {
+				addPath(m, n.Ident[1:])
+			} else if len(n.Ident) >= 1 {
+				addPath(m, n.Ident)
+			}
+		case *parse.ChainNode:
+			walk(n.Node)
+			if len(n.Field) >= 1 {
+				addPath(m, n.Field)
+			}
+		case *parse.VariableNode:
+			if len(n.Ident) >= 2 {
+				addPath(m, n.Ident[1:])
+			}
+		case *parse.StringNode:
+			addPath(m, []string{n.Text})
+		}
+	}
+	walk(root)
+	return m
 }
 
 func (t *Target) Deliver(ctx context.Context, env Envelope) error {
@@ -155,6 +237,15 @@ func execTarget(cfg Config) (func(context.Context, []byte, Envelope) error, []*t
 	for i, arg := range cfg.Command {
 		tmpl, err := template.New("arg").Option("missingkey=error").Parse(arg)
 		if err != nil {
+			return nil, nil, fmt.Errorf("command[%d]: %w", i, err)
+		}
+		clone, err := tmpl.Clone()
+		if err != nil {
+			return nil, nil, fmt.Errorf("command[%d]: %w", i, err)
+		}
+		dummy := statePlaceholder(tmpl.Tree.Root)
+		data := Envelope{Transition: transition.Transition{State: dummy, Before: dummy}}
+		if err := clone.Option("missingkey=zero").Execute(io.Discard, data); err != nil && strings.Contains(err.Error(), "can't evaluate field") {
 			return nil, nil, fmt.Errorf("command[%d]: %w", i, err)
 		}
 		argv[i] = tmpl
@@ -222,19 +313,51 @@ func envName(s string) string {
 // to another origin.
 var noRedirects = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
+// ExpandEnv expands ${VAR} and $VAR references in s from the process
+// environment and fails if any referenced variable is unset.
+func ExpandEnv(s string) (string, error) {
+	var missing string
+	out := os.Expand(s, func(name string) string {
+		v, ok := os.LookupEnv(name)
+		if !ok {
+			if missing == "" {
+				missing = name
+			}
+			return ""
+		}
+		return v
+	})
+	if missing != "" {
+		return "", fmt.Errorf("unset environment variable $%s", missing)
+	}
+	return out, nil
+}
+
 func webhookTarget(cfg Config) (func(context.Context, []byte, Envelope) error, error) {
-	rawURL := os.ExpandEnv(cfg.URL)
+	rawURL, err := ExpandEnv(cfg.URL)
+	if err != nil {
+		return nil, fmt.Errorf("url: %w", err)
+	}
 	if !strings.HasPrefix(rawURL, "http://") && !strings.HasPrefix(rawURL, "https://") {
 		return nil, fmt.Errorf("webhook needs an http(s) url, got %q", redact.URL(rawURL))
 	}
 	shown := redact.URL(rawURL)
-	urlSecrets := redact.URLSecrets(rawURL)
+	headers := make(http.Header, len(cfg.Headers))
+	for k, v := range cfg.Headers {
+		val, err := ExpandEnv(v)
+		if err != nil {
+			return nil, fmt.Errorf("header %s: %w", k, err)
+		}
+		headers.Set(k, val)
+	}
 	var secret []byte
 	if cfg.SecretEnv != "" {
 		if secret = []byte(os.Getenv(cfg.SecretEnv)); len(secret) == 0 {
 			return nil, fmt.Errorf("secret: $%s is empty", cfg.SecretEnv)
 		}
 	}
+	secrets := append([]string{string(secret)}, redact.URLSecrets(rawURL)...)
+	secrets = append(secrets, redact.HeaderSecrets(headers)...)
 	sigHeader := cfg.SignatureHeader
 	if sigHeader == "" {
 		sigHeader = "X-Rouse-Signature"
@@ -247,12 +370,8 @@ func webhookTarget(cfg Config) (func(context.Context, []byte, Envelope) error, e
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("User-Agent", "rouse")
 		req.Header.Set("X-Rouse-Event", strconv.FormatInt(env.EventID, 10))
-		secrets := append([]string{string(secret)}, urlSecrets...)
-		for k, v := range cfg.Headers {
-			v = os.ExpandEnv(v)
-			req.Header.Set(k, v)
-			_, credential, _ := strings.Cut(v, " ")
-			secrets = append(secrets, v, credential)
+		for k, vs := range headers {
+			req.Header[k] = slices.Clone(vs)
 		}
 		if secret != nil {
 			mac := hmac.New(sha256.New, secret)

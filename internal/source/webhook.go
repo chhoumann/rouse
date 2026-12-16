@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"strings"
@@ -61,7 +62,17 @@ type Item struct {
 	Observation transition.Observation
 }
 
-var ErrUnauthorized = errors.New("unauthorized")
+type Delivery struct {
+	ID    string
+	Items []Item
+}
+
+var (
+	ErrUnauthorized    = errors.New("unauthorized")
+	ErrPayloadTooLarge = errors.New("payload too large")
+	ErrBadPayload      = errors.New("bad payload")
+	ErrInvalidItems    = errors.New("invalid items")
+)
 
 // NewRoute validates spec and reads its secret from the environment.
 func NewRoute(spec RouteSpec) (*Route, error) {
@@ -93,6 +104,9 @@ func NewRoute(spec RouteSpec) (*Route, error) {
 	if len(spec.Fields) == 0 {
 		return nil, errors.New("fields are required")
 	}
+	if _, reserved := spec.Fields["prev"]; reserved {
+		return nil, errors.New(`field name "prev" is reserved`)
+	}
 	if err := spec.Match.Validate(); err != nil {
 		return nil, fmt.Errorf("match: %w", err)
 	}
@@ -107,9 +121,37 @@ func NewRoute(spec RouteSpec) (*Route, error) {
 // Open reports whether the route accepts deliveries without credentials.
 func (r *Route) Open() bool { return r.spec.Auth.Type == "none" }
 
-// Authorize checks credentials sent in headers (bearer, header) in constant
+// ParseRequest authenticates req, reads and verifies its JSON body up to
+// MaxBody, and extracts its delivery ID and matched items. Header-based
+// credentials (bearer, header) are checked before the body is read.
+func (r *Route) ParseRequest(w http.ResponseWriter, req *http.Request) (Delivery, error) {
+	if err := r.authorize(req.Header); err != nil {
+		return Delivery{}, err
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, req.Body, MaxBody))
+	if err != nil {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			return Delivery{}, fmt.Errorf("%w: %w", ErrPayloadTooLarge, err)
+		}
+		return Delivery{}, fmt.Errorf("%w: %w", ErrBadPayload, err)
+	}
+	if err := r.verify(req.Header, body); err != nil {
+		return Delivery{}, err
+	}
+	var doc any
+	if err := transition.Decode(body, &doc); err != nil {
+		return Delivery{}, fmt.Errorf("%w: payload is not JSON: %w", ErrBadPayload, err)
+	}
+	items, err := r.items(doc)
+	if err != nil {
+		return Delivery{}, fmt.Errorf("%w: %w", ErrInvalidItems, err)
+	}
+	return Delivery{ID: r.deliveryID(req.Header, doc), Items: items}, nil
+}
+
+// authorize checks credentials sent in headers (bearer, header) in constant
 // time, so a bad one is refused before the body is read.
-func (r *Route) Authorize(h http.Header) error {
+func (r *Route) authorize(h http.Header) error {
 	ok := true
 	switch r.spec.Auth.Type {
 	case "bearer":
@@ -124,8 +166,8 @@ func (r *Route) Authorize(h http.Header) error {
 	return nil
 }
 
-// Verify checks an hmac-sha256 signature over body in constant time.
-func (r *Route) Verify(h http.Header, body []byte) error {
+// verify checks an hmac-sha256 signature over body in constant time.
+func (r *Route) verify(h http.Header, body []byte) error {
 	if r.spec.Auth.Type != "hmac-sha256" {
 		return nil
 	}
@@ -139,8 +181,8 @@ func (r *Route) Verify(h http.Header, body []byte) error {
 	return nil
 }
 
-// DeliveryID is the delivery's ID for dedupe, or "" when it has none.
-func (r *Route) DeliveryID(h http.Header, doc any) string {
+// deliveryID is the delivery's ID for dedupe, or "" when it has none.
+func (r *Route) deliveryID(h http.Header, doc any) string {
 	switch {
 	case r.spec.DeliveryHeader != "":
 		if id := h.Get(r.spec.DeliveryHeader); id != "" {
@@ -154,7 +196,7 @@ func (r *Route) DeliveryID(h http.Header, doc any) string {
 	return ""
 }
 
-func (r *Route) Items(doc any) ([]Item, error) {
+func (r *Route) items(doc any) ([]Item, error) {
 	items := []any{doc}
 	if r.spec.Items != "" {
 		v, _ := transition.Lookup(doc, r.spec.Items)

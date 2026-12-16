@@ -27,6 +27,7 @@ import (
 
 	"github.com/chhoumann/rouse/internal/api"
 	"github.com/chhoumann/rouse/internal/fakegithub"
+	"github.com/chhoumann/rouse/internal/store"
 	"github.com/chhoumann/rouse/internal/target"
 	"github.com/chhoumann/rouse/internal/transition"
 )
@@ -460,6 +461,9 @@ watches:
 	}
 	if got["/config"] != "hunter2" {
 		t.Fatalf("a config watch did not expand its header: X-Token %q", got["/config"])
+	}
+	if stored := h.get("from-config"); stored.Spec.Headers["X-Token"] != "${SECRET_TOKEN}" {
+		t.Fatalf("config watch stored expanded header in SQLite: %q", stored.Spec.Headers["X-Token"])
 	}
 }
 
@@ -1117,6 +1121,25 @@ func TestNewRejectsBadConfig(t *testing.T) {
 		"repo watch with once_done": func(c *Config) {
 			c.Watches = []api.WatchSpec{{ID: "w", Kind: "github.repo", Ref: "a/b", Target: "a", OnceDone: true}}
 		},
+		"target with unset url env": func(c *Config) {
+			c.Targets["hook"] = target.Config{Type: "webhook", URL: "${UNSET_DAEMON_TARGET_URL}"}
+		},
+		"target with unset header env": func(c *Config) {
+			c.Targets["hook"] = target.Config{Type: "webhook", URL: "http://127.0.0.1:1", Headers: map[string]string{"Authorization": "Bearer ${UNSET_DAEMON_TARGET_HDR}"}}
+		},
+		"config http watch with unset header env": func(c *Config) {
+			c.Watches = []api.WatchSpec{{
+				ID: "w", Kind: "http.json", Ref: "http://127.0.0.1:1/x", Fields: map[string]string{"s": "s"}, Target: "a",
+				Headers: map[string]string{"Authorization": "Bearer ${UNSET_WATCH_HDR}"},
+			}}
+		},
+		"http watch with reserved field prev": func(c *Config) {
+			c.Watches = []api.WatchSpec{{ID: "w", Kind: "http.json", Ref: "http://127.0.0.1:1/x", Fields: map[string]string{"prev": "s"}, Target: "a"}}
+		},
+		"route with reserved field prev": func(c *Config) {
+			c.Routes = []RouteConfig{{Name: "r", Targets: []string{"a"}}}
+			c.Routes[0].Auth.Type, c.Routes[0].Subject, c.Routes[0].Fields = "none", "x", map[string]string{"prev": "x"}
+		},
 	}
 	for name, edit := range cases {
 		cfg := testConfig(t)
@@ -1125,6 +1148,18 @@ func TestNewRejectsBadConfig(t *testing.T) {
 			d.Close()
 			t.Errorf("%s: accepted", name)
 		}
+	}
+	// Verify unset config watch header names the missing variable.
+	badHdr := testConfig(t)
+	badHdr.Watches = []api.WatchSpec{{
+		ID: "w", Kind: "http.json", Ref: "http://127.0.0.1:1/x", Fields: map[string]string{"s": "s"}, Target: "a",
+		Headers: map[string]string{"X-Token": "${MISSING_WATCH_SECRET}"},
+	}}
+	if d, err := New(badHdr, quiet()); err == nil || !strings.Contains(err.Error(), "MISSING_WATCH_SECRET") {
+		if d != nil {
+			d.Close()
+		}
+		t.Fatalf("unset config watch header: err = %v, want error naming MISSING_WATCH_SECRET", err)
 	}
 	cfg := testConfig(t)
 	cfg.Listen = "127.0.0.1:0"
@@ -1701,5 +1736,146 @@ func TestFailedRepoPollStillReportsTheChangeLater(t *testing.T) {
 	h.polled(w.ID)
 	if gh.FullResponses() != full || gh.NotModified() == notModified {
 		t.Fatalf("unchanged polls got %d full responses and %d 304s, want only 304s", gh.FullResponses()-full, gh.NotModified()-notModified)
+	}
+}
+
+// A daemon starting after a crash recovers any outbox rows left delivering
+// immediately instead of waiting for their lease to expire.
+func TestRestartRecoversOrphanedDeliveringRowsImmediately(t *testing.T) {
+	bot := newWakeRecorder(t)
+	bot.setDown(true)
+	cfg := fmt.Sprintf(`
+targets:
+  bot: {type: webhook, url: %s}
+routes:
+  - {name: alerts, auth: {type: none}, subject: "{{.rule}}", fields: {status: status}, targets: [bot]}
+`, bot.srv.URL)
+	dir := t.TempDir()
+	h := startIn(t, dir, cfg, quiet())
+	if code, out := h.post("/hooks/alerts", http.Header{}, `{"rule":"cpu","status":"firing"}`); code != http.StatusAccepted {
+		t.Fatalf("post: %d %v", code, out)
+	}
+	eventually(t, "pending outbox row", func() bool {
+		var rows []api.OutboxRow
+		h.client.Do(context.Background(), "GET", "/api/v1/outbox", map[string][]string{"status": {"pending"}}, nil, &rows)
+		return len(rows) == 1 && rows[0].Attempts >= 1
+	})
+	h.stop()
+
+	// Simulate a prior process crashing mid-delivery with a long unexpired lease.
+	s, err := store.Open(filepath.Join(dir, "rouse.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Retry(context.Background(), 1, time.Now()); err != nil {
+		s.Close()
+		t.Fatal(err)
+	}
+	claim, err := s.Claim(context.Background(), time.Now(), 10*time.Hour, func(string) bool { return false })
+	if err != nil || claim == nil {
+		s.Close()
+		t.Fatalf("claim for crash simulation: claim=%+v err=%v", claim, err)
+	}
+	s.Close()
+
+	bot.setDown(false)
+	h = startIn(t, dir, cfg, quiet())
+	eventually(t, "orphaned delivering row recovered on startup", func() bool { return len(bot.got()) == 1 })
+	if got := bot.got()[0]; got.Subject != "cpu" {
+		t.Fatalf("recovered wake = %+v", got)
+	}
+}
+
+// A value-based ignore filter on workflows must apply after unknown runs
+// resolve to their stored state, so workflows and workflows_state always agree.
+func TestRepoWorkflowsValueIgnoreStaysInSyncWithState(t *testing.T) {
+	gh := fakegithub.New()
+	defer gh.Close()
+	gh.SetRepo("acme/app", func(r *fakegithub.Repo) {
+		r.Runs = []fakegithub.Check{{Name: "CI", Status: "completed", Conclusion: "failure", WorkflowID: 1, RunNumber: 1}}
+	})
+	t.Setenv("GITHUB_TOKEN", "test-token")
+	dir := t.TempDir()
+	h := startIn(t, dir, fmt.Sprintf(`
+github_api_url: %s
+targets:
+  a: {type: exec, command: ["true"]}
+watches:
+  - {id: repo, kind: github.repo, ref: "acme/app", target: a, interval: 20ms}
+`, gh.URL), quiet())
+	h.polled("repo")
+	h.stop()
+
+	// Now CI is in flight ("unknown") and config adds a value-based ignore
+	// filter on "failure". Resolving "unknown" -> stored "failure" must be
+	// filtered before computing workflows_state so both agree on empty / "none".
+	gh.SetRepo("acme/app", func(r *fakegithub.Repo) {
+		r.Runs = append(r.Runs, fakegithub.Check{Name: "CI", Status: "in_progress", WorkflowID: 1, RunNumber: 2})
+	})
+	h = startIn(t, dir, fmt.Sprintf(`
+github_api_url: %s
+targets:
+  a: {type: exec, command: ["true"]}
+watches:
+  - id: repo
+    kind: github.repo
+    ref: "acme/app"
+    target: a
+    interval: 20ms
+    policy:
+      ignore:
+        - {field: workflows, match: {value: {equals: "failure"}}}
+`, gh.URL), quiet())
+	h.polled("repo")
+
+	events := h.events("github.repo:acme/app")
+	wantEvents(t, events, "substantive: github.repo:acme/app: workflows changed (-workflow:CI), workflows_state failure -> none")
+	if s := repoEvent(t, events[0]).State; len(s.Workflows) != 0 || s.WorkflowsState != "none" {
+		t.Fatalf("workflows = %v, workflows_state = %q; want empty and none", s.Workflows, s.WorkflowsState)
+	}
+}
+
+func TestControlPlaneValidationAndBounds(t *testing.T) {
+	t.Setenv("ROUSE_TOKEN", "tok")
+	h := start(t, "targets:\n  a: {type: exec, command: [\"true\"]}\n")
+
+	// Typo in outbox status query param returns 400 listing valid values.
+	var rows []api.OutboxRow
+	err := h.client.Do(context.Background(), "GET", "/api/v1/outbox", map[string][]string{"status": {"pendng"}}, nil, &rows)
+	var apiErr *api.APIError
+	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusBadRequest {
+		t.Fatalf("bad outbox status: err = %v, want 400", err)
+	}
+	for _, valid := range []string{"pending", "delivering", "delivered", "dead"} {
+		if !strings.Contains(apiErr.Message, valid) {
+			t.Errorf("bad outbox status message %q does not list %q", apiErr.Message, valid)
+		}
+	}
+
+	// Oversized POST /api/v1/watches body returns 413.
+	big := `{"kind":"http.json","ref":"http://127.0.0.1:1/x","target":"a","fields":{"s":"` + strings.Repeat("x", maxAPIBody+100) + `"}}`
+	req, _ := http.NewRequest("POST", h.base+"/api/v1/watches", strings.NewReader(big))
+	req.Header.Set("Authorization", "Bearer tok")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized watch body: status %d, want 413", resp.StatusCode)
+	}
+
+	// API http.json watch with reserved field "prev" returns 400.
+	err = h.client.Do(context.Background(), "POST", "/api/v1/watches", nil,
+		api.WatchSpec{Kind: "http.json", Ref: "http://127.0.0.1:1/x", Target: "a", Fields: map[string]string{"prev": "x"}}, nil)
+	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusBadRequest || !strings.Contains(apiErr.Message, "prev") {
+		t.Fatalf("reserved field prev via API: err = %v, want 400 naming prev", err)
+	}
+
+	// limitParam caps excessively large limits at maxLimit.
+	r := httptest.NewRequest("GET", "/api/v1/events?limit=999999", nil)
+	if got, err := limitParam(r, 20); err != nil || got != maxLimit {
+		t.Fatalf("limitParam(999999) = %d, %v; want %d, nil", got, err, maxLimit)
 	}
 }

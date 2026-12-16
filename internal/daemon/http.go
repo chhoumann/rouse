@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -65,37 +64,24 @@ func (d *Daemon) hook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, errors.New("no such route"))
 		return
 	}
-	if err := rt.route.Authorize(r.Header); err != nil {
-		writeError(w, http.StatusUnauthorized, err)
-		return
-	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, source.MaxBody))
+	del, err := rt.route.ParseRequest(w, r)
 	if err != nil {
 		code := http.StatusBadRequest
-		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+		switch {
+		case errors.Is(err, source.ErrUnauthorized):
+			code = http.StatusUnauthorized
+		case errors.Is(err, source.ErrPayloadTooLarge):
 			code = http.StatusRequestEntityTooLarge
+		case errors.Is(err, source.ErrInvalidItems):
+			code = http.StatusUnprocessableEntity
 		}
 		writeError(w, code, err)
 		return
 	}
-	if err := rt.route.Verify(r.Header, body); err != nil {
-		writeError(w, http.StatusUnauthorized, err)
-		return
-	}
-	var doc any
-	if err := transition.Decode(body, &doc); err != nil {
-		writeError(w, http.StatusBadRequest, fmt.Errorf("payload is not JSON: %w", err))
-		return
-	}
-	items, err := rt.route.Items(doc)
-	if err != nil {
-		writeError(w, http.StatusUnprocessableEntity, err)
-		return
-	}
 
 	now := d.now()
-	batch := store.Batch{Route: rt.cfg.Name, DeliveryID: rt.route.DeliveryID(r.Header, doc)}
-	for _, item := range items {
+	batch := store.Batch{Route: rt.cfg.Name, DeliveryID: del.ID}
+	for _, item := range del.Items {
 		obs := item.Observation
 		batch.Updates = append(batch.Updates, store.Update{
 			Stream: store.RouteStream(rt.cfg.Name, item.Subject), Subject: item.Subject, Route: rt.cfg.Name,
@@ -120,15 +106,25 @@ func (d *Daemon) hook(w http.ResponseWriter, r *http.Request) {
 	if res.Nudged > 0 {
 		signal(d.pollWake)
 	}
-	writeJSON(w, http.StatusAccepted, map[string]int{"items": len(items), "transitions": res.Transitions, "nudged": res.Nudged})
+	writeJSON(w, http.StatusAccepted, map[string]int{"items": len(del.Items), "transitions": res.Transitions, "nudged": res.Nudged})
 }
+
+const (
+	maxAPIBody = 1 << 20
+	maxLimit   = 1000
+)
 
 func (d *Daemon) apiAddWatch(w http.ResponseWriter, r *http.Request) {
 	var spec api.WatchSpec
+	r.Body = http.MaxBytesReader(w, r.Body, maxAPIBody)
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&spec); err != nil {
-		writeError(w, http.StatusBadRequest, err)
+		code := http.StatusBadRequest
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			code = http.StatusRequestEntityTooLarge
+		}
+		writeError(w, code, err)
 		return
 	}
 	if spec.ID != "" {
@@ -156,7 +152,12 @@ func (d *Daemon) apiWatches(w http.ResponseWriter, r *http.Request) {
 	}
 	out := []api.Watch{}
 	for _, wt := range watches {
-		out = append(out, toAPIWatch(wt))
+		aw, err := d.toAPIWatch(wt)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+		out = append(out, aw)
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -167,7 +168,12 @@ func (d *Daemon) apiWatch(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, toAPIWatch(wt))
+	aw, err := d.toAPIWatch(wt)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, aw)
 }
 
 func (d *Daemon) apiDeleteWatch(w http.ResponseWriter, r *http.Request) {
@@ -225,7 +231,15 @@ func (d *Daemon) apiOutbox(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	rows, err := d.store.Outbox(r.Context(), r.URL.Query().Get("status"), limit)
+	status := r.URL.Query().Get("status")
+	switch status {
+	case "", store.Pending, store.Delivering, store.Delivered, store.Dead:
+	default:
+		writeError(w, http.StatusBadRequest, fmt.Errorf("unknown status %q (want %s, %s, %s, %s)",
+			status, store.Pending, store.Delivering, store.Delivered, store.Dead))
+		return
+	}
+	rows, err := d.store.Outbox(r.Context(), status, limit)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -265,11 +279,14 @@ func (d *Daemon) apiStatus(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func toAPIWatch(w store.Watch) api.Watch {
+func (d *Daemon) toAPIWatch(w store.Watch) (api.Watch, error) {
 	var spec api.WatchSpec
-	json.Unmarshal(w.Spec, &spec)
+	if err := json.Unmarshal(w.Spec, &spec); err != nil {
+		d.log.Error("corrupt watch spec", "watch", w.ID, "err", err)
+		return api.Watch{}, fmt.Errorf("watch %s: corrupt spec: %w", w.ID, err)
+	}
 	return api.Watch{ID: w.ID, Subject: w.Subject, Status: w.Status, Origin: w.Origin, Spec: spec,
-		NextPollAt: w.NextPollAt, LastPollAt: w.LastPollAt, LastError: w.LastError, CreatedAt: w.CreatedAt}
+		NextPollAt: w.NextPollAt, LastPollAt: w.LastPollAt, LastError: w.LastError, CreatedAt: w.CreatedAt}, nil
 }
 
 func limitParam(r *http.Request, fallback int) (int, error) {
@@ -281,7 +298,7 @@ func limitParam(r *http.Request, fallback int) (int, error) {
 	if err != nil || n < 1 {
 		return 0, errors.New("limit must be a positive integer")
 	}
-	return n, nil
+	return min(n, maxLimit), nil
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

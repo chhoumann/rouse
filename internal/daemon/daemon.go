@@ -38,19 +38,20 @@ type Options struct {
 }
 
 type Daemon struct {
-	cfg       Config
-	opts      Options
-	log       *slog.Logger
-	now       func() time.Time
-	store     *store.Store
-	lock      *os.File
-	targets   map[string]*target.Target
-	routes    map[string]*route
-	fetcher   *source.Fetcher
-	github    *source.GitHub
-	token     string
-	dedupeTTL time.Duration
-	started   time.Time
+	cfg           Config
+	opts          Options
+	log           *slog.Logger
+	now           func() time.Time
+	store         *store.Store
+	lock          *os.File
+	targets       map[string]*target.Target
+	routes        map[string]*route
+	configHeaders map[string]map[string]string
+	fetcher       *source.Fetcher
+	github        *source.GitHub
+	token         string
+	dedupeTTL     time.Duration
+	started       time.Time
 
 	pollWake, outWake chan struct{}
 
@@ -96,17 +97,18 @@ func New(cfg Config, opts Options) (*Daemon, error) {
 	}
 	d := &Daemon{
 		cfg: cfg, opts: opts, log: opts.Log, now: opts.Now,
-		targets:   map[string]*target.Target{},
-		routes:    map[string]*route{},
-		token:     os.Getenv(cfg.APITokenEnv),
-		dedupeTTL: 24 * time.Hour,
-		pollWake:  make(chan struct{}, 1),
-		outWake:   make(chan struct{}, 1),
-		pollers:   map[string]*poller{},
+		targets:       map[string]*target.Target{},
+		routes:        map[string]*route{},
+		configHeaders: map[string]map[string]string{},
+		token:         os.Getenv(cfg.APITokenEnv),
+		dedupeTTL:     24 * time.Hour,
+		pollWake:      make(chan struct{}, 1),
+		outWake:       make(chan struct{}, 1),
+		pollers:       map[string]*poller{},
 	}
 	// A request must finish well inside the default 60s poll interval.
 	d.fetcher = source.NewFetcher(30*time.Second, d.now)
-	d.github = &source.GitHub{BaseURL: cfg.GitHubAPIURL, Fetcher: d.fetcher, Token: &source.Token{}}
+	d.github = &source.GitHub{BaseURL: cfg.GitHubAPIURL, Fetcher: d.fetcher, Token: &source.Token{Now: d.fetcher.Now}}
 	if cfg.DedupeTTL != "" {
 		ttl, err := time.ParseDuration(cfg.DedupeTTL)
 		if err != nil || ttl <= 0 {
@@ -150,6 +152,10 @@ func New(cfg Config, opts Options) (*Daemon, error) {
 		return nil, err
 	}
 	if err := d.store.Reconcile(context.Background(), routeNames, watches, d.now()); err != nil {
+		d.Close()
+		return nil, err
+	}
+	if err := d.store.ResetOrphanedDeliveries(context.Background(), d.now()); err != nil {
 		d.Close()
 		return nil, err
 	}
@@ -279,7 +285,36 @@ func (d *Daemon) configWatches() ([]store.Watch, error) {
 		if err != nil {
 			return nil, fmt.Errorf("watch %s: %w", spec.ID, err)
 		}
+		if len(spec.Headers) > 0 {
+			resolved := make(map[string]string, len(spec.Headers))
+			for name, v := range spec.Headers {
+				val, err := expandEnv(v)
+				if err != nil {
+					return nil, fmt.Errorf("watch %s: header %s: %w", spec.ID, name, err)
+				}
+				resolved[name] = val
+			}
+			d.configHeaders[spec.ID] = resolved
+		}
 		out = append(out, w)
+	}
+	return out, nil
+}
+
+func expandEnv(s string) (string, error) {
+	var missing string
+	out := os.Expand(s, func(name string) string {
+		v, ok := os.LookupEnv(name)
+		if !ok {
+			if missing == "" {
+				missing = name
+			}
+			return ""
+		}
+		return v
+	})
+	if missing != "" {
+		return "", fmt.Errorf("unset environment variable $%s", missing)
 	}
 	return out, nil
 }
@@ -303,15 +338,17 @@ func (d *Daemon) prepareWatch(spec api.WatchSpec) (store.Watch, error) {
 	if _, err := d.watchPolicy(spec); err != nil {
 		return store.Watch{}, fmt.Errorf("policy: %w", err)
 	}
-	interval := time.Minute
+	interval := api.DefaultInterval
 	if spec.Interval != "" {
 		if interval, err = time.ParseDuration(spec.Interval); err != nil || interval <= 0 {
 			return store.Watch{}, fmt.Errorf("interval: want a positive duration, got %q", spec.Interval)
 		}
 	}
-	raw, err := json.Marshal(spec)
-	if err != nil {
-		return store.Watch{}, err
+	var raw json.RawMessage
+	if spec.ID != "" {
+		if raw, err = json.Marshal(spec); err != nil {
+			return store.Watch{}, err
+		}
 	}
 	return store.Watch{ID: spec.ID, Subject: subject, Spec: raw, Interval: interval}, nil
 }
@@ -337,7 +374,10 @@ func (d *Daemon) insertWatch(ctx context.Context, spec api.WatchSpec, w store.Wa
 		if ok {
 			signal(d.pollWake)
 			stored, err := d.store.Watch(ctx, w.ID)
-			return toAPIWatch(stored), err
+			if err != nil {
+				return api.Watch{}, err
+			}
+			return d.toAPIWatch(stored)
 		}
 	}
 	return api.Watch{}, errors.New("watch id collision, try again")
@@ -544,9 +584,7 @@ func (d *Daemon) pollOnce(ctx context.Context, w store.Watch, p *poller) bool {
 		return false
 	}
 	if w.Origin == store.OriginConfig {
-		for name, v := range spec.Headers {
-			spec.Headers[name] = os.ExpandEnv(v)
-		}
+		spec.Headers = d.configHeaders[w.ID]
 	}
 	cache := p.cache.Next()
 	obs, changed, err := k.poll(ctx, d, cache, spec)
@@ -565,9 +603,9 @@ func (d *Daemon) pollOnce(ctx context.Context, w store.Watch, p *poller) bool {
 			Stream: store.WatchStream(w.ID), Subject: w.Subject, WatchID: w.ID,
 			Targets: []string{spec.Target}, Args: spec.Args,
 			Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
-				next := policy.Filter(obs)
+				next := obs
 				if k.derive != nil {
-					next = k.derive(prev.Fields, obs, next)
+					next = k.derive(prev.Fields, obs, policy)
 				}
 				return transition.Evaluate(prev, next, policy, started)
 			},

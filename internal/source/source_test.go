@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -211,47 +212,64 @@ func sign(secret, body string) string {
 	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
 }
 
-func TestRouteAuth(t *testing.T) {
+type failReader struct{ read bool }
+
+func (f *failReader) Read([]byte) (int, error) {
+	f.read = true
+	return 0, errors.New("body should not be read")
+}
+
+func TestRouteParseRequestAuth(t *testing.T) {
 	t.Setenv("HOOK_SECRET", "k")
-	body := []byte(`{"a":1}`)
+	body := `{"a":1}`
 	cases := []struct {
 		auth Auth
 		good http.Header
 		bad  []http.Header
 	}{
 		{Auth{Type: "hmac-sha256", Header: "X-Sig", Prefix: "sha256=", SecretEnv: "HOOK_SECRET"},
-			http.Header{"X-Sig": {sign("k", string(body))}}, []http.Header{{"X-Sig": {sign("wrong", string(body))}}, {}}},
+			http.Header{"X-Sig": {sign("k", body)}}, []http.Header{{"X-Sig": {sign("wrong", body)}}, {}}},
 		{Auth{Type: "bearer", SecretEnv: "HOOK_SECRET"},
 			http.Header{"Authorization": {"Bearer k"}}, []http.Header{{"Authorization": {"Bearer kk"}}, {"Authorization": {"k"}}}},
 		{Auth{Type: "header", Header: "X-Token", SecretEnv: "HOOK_SECRET"},
 			http.Header{"X-Token": {"k"}}, []http.Header{{}}},
 	}
-	check := func(r *Route, h http.Header) error {
-		if err := r.Authorize(h); err != nil {
-			return err
-		}
-		return r.Verify(h, body)
+	parse := func(r *Route, h http.Header, body io.Reader) (Delivery, error) {
+		req := httptest.NewRequest(http.MethodPost, "/hooks/x", body)
+		req.Header = h.Clone()
+		return r.ParseRequest(httptest.NewRecorder(), req)
 	}
 	for _, c := range cases {
 		r, err := NewRoute(RouteSpec{Auth: c.auth, Subject: "x", Fields: map[string]string{"a": "a"}})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := check(r, c.good); err != nil {
+		if _, err := parse(r, c.good, strings.NewReader(body)); err != nil {
 			t.Errorf("%s: good request rejected: %v", c.auth.Type, err)
 		}
 		for _, bad := range c.bad {
-			if err := check(r, bad); !errors.Is(err, ErrUnauthorized) {
-				t.Errorf("%s: bad request %v accepted", c.auth.Type, bad)
+			fr := &failReader{}
+			var reader io.Reader = strings.NewReader(body)
+			if c.auth.Type == "bearer" || c.auth.Type == "header" {
+				reader = fr
+			}
+			if _, err := parse(r, bad, reader); !errors.Is(err, ErrUnauthorized) {
+				t.Errorf("%s: bad request %v got err %v, want ErrUnauthorized", c.auth.Type, bad, err)
+			}
+			if fr.read {
+				t.Errorf("%s: header auth read the body before refusing", c.auth.Type)
 			}
 		}
 	}
 	if _, err := NewRoute(RouteSpec{Auth: Auth{Type: "bearer", SecretEnv: "UNSET_SECRET_ENV"}, Subject: "x", Fields: map[string]string{"a": "a"}}); err == nil {
 		t.Fatal("route with an empty secret was accepted")
 	}
+	if _, err := NewRoute(RouteSpec{Auth: Auth{Type: "none"}, Subject: "x", Fields: map[string]string{"prev": "a"}}); err == nil || !strings.Contains(err.Error(), "prev") {
+		t.Fatalf("route with reserved field prev: err = %v", err)
+	}
 }
 
-func TestRouteItemsAndDeliveryID(t *testing.T) {
+func TestRouteParseRequestItemsAndDeliveryID(t *testing.T) {
 	r, err := NewRoute(RouteSpec{
 		Auth:           Auth{Type: "none"},
 		DeliveryHeader: "X-Delivery",
@@ -263,33 +281,34 @@ func TestRouteItemsAndDeliveryID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var doc any
-	_ = transition.Decode([]byte(`{"alerts":[
+	parse := func(rt *Route, h http.Header, body string) (Delivery, error) {
+		req := httptest.NewRequest(http.MethodPost, "/hooks/x", strings.NewReader(body))
+		req.Header = h.Clone()
+		return rt.ParseRequest(httptest.NewRecorder(), req)
+	}
+	payload := `{"alerts":[
 		{"status":"firing","labels":{"alertname":"CPU","instance":"a","severity":"page"}},
-		{"status":"firing","labels":{"alertname":"Disk","instance":"b","severity":"info"}}]}`), &doc)
-	items, err := r.Items(doc)
-	if err != nil || len(items) != 1 || items[0].Subject != "CPU:a" || items[0].Observation["status"] != "firing" {
-		t.Fatalf("items = %+v, err %v", items, err)
+		{"status":"firing","labels":{"alertname":"Disk","instance":"b","severity":"info"}}]}`
+	del, err := parse(r, http.Header{"X-Delivery": {"d-1"}}, payload)
+	if err != nil || del.ID != "header:d-1" || len(del.Items) != 1 || del.Items[0].Subject != "CPU:a" || del.Items[0].Observation["status"] != "firing" {
+		t.Fatalf("delivery = %+v, err %v", del, err)
 	}
-	_ = transition.Decode([]byte(`{"alerts":[{"status":"firing","labels":{"severity":"page"}}]}`), &doc)
-	if _, err := r.Items(doc); err == nil {
-		t.Fatal("a subject template over missing keys was accepted")
+	if del, err := parse(r, http.Header{}, payload); err != nil || del.ID != "" {
+		t.Fatalf("a delivery without an id got %q (err %v): content is not an occurrence", del.ID, err)
 	}
-
-	if id := r.DeliveryID(http.Header{"X-Delivery": {"d-1"}}, doc); id != "header:d-1" {
-		t.Fatalf("delivery id = %q", id)
+	if _, err := parse(r, http.Header{}, `{not json`); !errors.Is(err, ErrBadPayload) {
+		t.Fatalf("non-JSON payload: err = %v, want ErrBadPayload", err)
 	}
-	if id := r.DeliveryID(http.Header{}, doc); id != "" {
-		t.Fatalf("a delivery without an id got %q: content is not an occurrence", id)
+	if _, err := parse(r, http.Header{}, `{"alerts":[{"status":"firing","labels":{"severity":"page"}}]}`); !errors.Is(err, ErrInvalidItems) {
+		t.Fatalf("missing subject key: err = %v, want ErrInvalidItems", err)
 	}
 
 	byField, err := NewRoute(RouteSpec{Auth: Auth{Type: "none"}, DeliveryField: "event.id", Subject: "x", Fields: map[string]string{"a": "a"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = transition.Decode([]byte(`{"event":{"id":17}}`), &doc)
-	if id := byField.DeliveryID(http.Header{"X-Delivery": {"forged"}}, doc); id != "field:17" {
-		t.Fatalf("delivery id from the signed payload = %q", id)
+	if del, err := parse(byField, http.Header{"X-Delivery": {"forged"}}, `{"event":{"id":17},"a":1}`); err != nil || del.ID != "field:17" {
+		t.Fatalf("delivery id from the signed payload = %q (err %v)", del.ID, err)
 	}
 	if _, err := NewRoute(RouteSpec{Auth: Auth{Type: "none"}, DeliveryHeader: "X", DeliveryField: "id", Subject: "x", Fields: map[string]string{"a": "a"}}); err == nil {
 		t.Fatal("a route with both delivery_header and delivery_field was accepted")
@@ -433,7 +452,8 @@ func TestTokenRetriesAMiss(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	t.Setenv("GITHUB_TOKEN", "")
 	t.Setenv("GH_TOKEN", "")
-	var tok Token
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	tok := Token{Now: func() time.Time { return now }}
 	if got := tok.Get(ctx); got != "" {
 		t.Fatalf("token = %q", got)
 	}
@@ -441,9 +461,26 @@ func TestTokenRetriesAMiss(t *testing.T) {
 	if got := tok.Get(ctx); got != "" {
 		t.Fatal("a miss was retried at once, so every poll would run gh")
 	}
-	tok.retryAt = time.Now().Add(-time.Second)
+	now = now.Add(tokenRetry)
 	if got := tok.Get(ctx); got != "late" {
 		t.Fatalf("after the retry delay: token = %q, want the token set after the first miss", got)
+	}
+}
+
+func TestTokenCancelDoesNotBackoff(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("GITHUB_TOKEN", "")
+	t.Setenv("GH_TOKEN", "")
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	tok := Token{Now: func() time.Time { return now }}
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	if got := tok.Get(cctx); got != "" {
+		t.Fatalf("token = %q", got)
+	}
+	t.Setenv("GITHUB_TOKEN", "recovered")
+	if got := tok.Get(ctx); got != "recovered" {
+		t.Fatalf("after a cancelled miss: token = %q, want immediate retry without backoff", got)
 	}
 }
 
@@ -704,5 +741,72 @@ func TestFailedRepoPollLeavesTheCacheAlone(t *testing.T) {
 	obs, changed, err := g.Repo(ctx, committed.Next(), r)
 	if err != nil || !changed || transition.String(obs["issues"]) != `{"#1":{"author":"","labels":[],"title":"new"}}` {
 		t.Fatalf("after a failed poll: changed=%v issues %v err=%v, want the new issue", changed, obs["issues"], err)
+	}
+}
+
+func TestGitHubPROnActionsDisabledRepo(t *testing.T) {
+	srv := fakegithub.New()
+	defer srv.Close()
+	srv.SetRepo("acme/app", func(r *fakegithub.Repo) { r.ActionsDisabled = true })
+	srv.SetPR("acme/app#7", func(p *fakegithub.PR) {
+		p.HeadSHA = "abc"
+		p.CheckRuns = []fakegithub.Check{{Name: "lint", Status: "completed", Conclusion: "success"}}
+		p.Statuses = []fakegithub.Status{{Context: "ci/build", State: "success"}}
+	})
+	g, r := githubFor(srv), Ref{Owner: "acme", Repo: "app", Number: 7}
+	c := (*Cache)(nil).Next()
+	obs, changed, err := g.PR(ctx, c, r)
+	if err != nil || !changed {
+		t.Fatalf("first poll on Actions-disabled repo: changed=%v err=%v", changed, err)
+	}
+	if got := transition.String(obs["checks"]); got != `{"ci/build":"success","lint":"success"}` {
+		t.Fatalf("checks = %s, want non-Actions checks intact", got)
+	}
+	c.Seal()
+
+	if _, changed, err := g.PR(ctx, c.Next(), r); err != nil || changed {
+		t.Fatalf("second poll on Actions-disabled repo: changed=%v err=%v, want changed=false", changed, err)
+	}
+}
+
+func TestRepoWithActionsDisabledStabilizesAndDetectsTransition(t *testing.T) {
+	srv := fakegithub.New()
+	defer srv.Close()
+	srv.SetRepo("acme/app", func(r *fakegithub.Repo) {
+		r.Runs = []fakegithub.Check{{Name: "CI", Status: "completed", Conclusion: "success", WorkflowID: 1, RunNumber: 1}}
+	})
+	g, r := githubFor(srv), Ref{Owner: "acme", Repo: "app"}
+
+	// First poll with Actions enabled.
+	c := (*Cache)(nil).Next()
+	if _, changed, err := g.Repo(ctx, c, r); err != nil || !changed {
+		t.Fatalf("enabled poll: changed=%v err=%v", changed, err)
+	}
+	c.Seal()
+
+	// Disable Actions -> transition must be fresh so workflows clear.
+	srv.SetRepo("acme/app", func(r *fakegithub.Repo) { r.ActionsDisabled = true })
+	c = c.Next()
+	obs, changed, err := g.Repo(ctx, c, r)
+	if err != nil || !changed || transition.String(obs["workflows"]) != "{}" {
+		t.Fatalf("enabled->disabled poll: changed=%v workflows=%v err=%v", changed, obs["workflows"], err)
+	}
+	c.Seal()
+
+	// Subsequent poll while still disabled must report changed=false.
+	c = c.Next()
+	if _, changed, err := g.Repo(ctx, c, r); err != nil || changed {
+		t.Fatalf("steady disabled poll: changed=%v err=%v, want changed=false", changed, err)
+	}
+	c.Seal()
+
+	// Non-404 errors (e.g. 502) on /actions/runs must fail the poll, not be swallowed.
+	srv.Fail("/actions/runs")
+	before := srv.Requests("/actions/runs")
+	if _, _, err := g.Repo(ctx, c.Next(), r); err == nil {
+		t.Fatal("502 on /actions/runs succeeded")
+	}
+	if got := srv.Requests("/actions/runs") - before; got != 1 {
+		t.Fatalf("502 on first /actions/runs sent %d requests, want 1 (should not proceed to releases)", got)
 	}
 }

@@ -447,6 +447,14 @@ func (s *Server) repoComments(w http.ResponseWriter, r *http.Request) {
 // actionsRuns serves the workflow runs of one commit, by head_sha, or else
 // of the repository, filtered by branch and event as GitHub does.
 func (s *Server) actionsRuns(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	repo := s.repos[r.PathValue("o")+"/"+r.PathValue("r")]
+	disabled := repo != nil && repo.ActionsDisabled
+	s.mu.Unlock()
+	if disabled {
+		http.NotFound(w, r)
+		return
+	}
 	q := r.URL.Query()
 	if q.Has("head_sha") {
 		s.commitList("workflow_runs", func(c commit) []any { return workflowRuns(c.workflowRuns) })(w, r)
@@ -454,7 +462,7 @@ func (s *Server) actionsRuns(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	repo := s.repos[r.PathValue("o")+"/"+r.PathValue("r")]
+	repo = s.repos[r.PathValue("o")+"/"+r.PathValue("r")]
 	if repo == nil || repo.ActionsDisabled {
 		http.NotFound(w, r)
 		return

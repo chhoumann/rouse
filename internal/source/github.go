@@ -157,11 +157,35 @@ func (p *poll) optional(url string, out any) bool {
 		return false
 	}
 	p.object(url, out)
-	var se *StatusError
-	if errors.As(p.err, &se) && se.Code == http.StatusNotFound {
-		// Nothing cached answers for a 404, so the poll must count as fresh.
-		p.err, p.fresh = nil, true
+	if p.ignoreNotFound(url) {
 		return false
+	}
+	return p.err == nil
+}
+
+// optionalList is list for a resource that may be missing: a 404 is not an
+// error and returns nil.
+func (p *poll) optionalList(url, key string) []any {
+	if p.err != nil {
+		return nil
+	}
+	items := p.list(url, key)
+	if p.ignoreNotFound(pageURL(url, perPage, 1)) {
+		return nil
+	}
+	return items
+}
+
+func (p *poll) ignoreNotFound(url string) bool {
+	var se *StatusError
+	if !errors.As(p.err, &se) || se.Code != http.StatusNotFound {
+		return false
+	}
+	prev, cached := p.cache.load(url)
+	p.cache.store(url, entry{notFound: true})
+	p.err = nil
+	if !cached || !prev.notFound {
+		p.fresh = true
 	}
 	return true
 }
@@ -249,8 +273,9 @@ func (g *GitHub) PR(ctx context.Context, cache *Cache, r Ref) (transition.Observ
 	runs := p.list(g.repoURL(r, "/commits/%s/check-runs", sha), "check_runs")
 	statuses := p.list(g.repoURL(r, "/commits/%s/status", sha), "statuses")
 	// Workflow runs from forks that wait for maintainer approval show up only
-	// here, as conclusion action_required, before any check run exists.
-	workflows := p.list(g.repoURL(r, "/actions/runs?head_sha=%s", sha), "workflow_runs")
+	// here, as conclusion action_required, before any check run exists. With
+	// Actions disabled, this endpoint answers 404.
+	workflows := p.optionalList(g.repoURL(r, "/actions/runs?head_sha=%s", sha), "workflow_runs")
 
 	checks := map[string]any{}
 	for _, c := range runs {
@@ -667,6 +692,8 @@ func sortedAny(list []string) []any {
 // per default poll interval, so a later login is picked up without running gh
 // on every poll.
 type Token struct {
+	Now func() time.Time
+
 	mu      sync.Mutex
 	token   string
 	retryAt time.Time
@@ -674,13 +701,21 @@ type Token struct {
 
 const tokenRetry = time.Minute
 
+func (t *Token) now() time.Time {
+	if t.Now != nil {
+		return t.Now()
+	}
+	return time.Now()
+}
+
 // Get returns the token, or "" to poll unauthenticated.
 func (t *Token) Get(ctx context.Context) string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.token == "" && !time.Now().Before(t.retryAt) {
-		if t.token = resolveToken(ctx); t.token == "" {
-			t.retryAt = time.Now().Add(tokenRetry)
+	now := t.now()
+	if t.token == "" && !now.Before(t.retryAt) {
+		if t.token = resolveToken(ctx); t.token == "" && ctx.Err() == nil {
+			t.retryAt = now.Add(tokenRetry)
 		}
 	}
 	return t.token

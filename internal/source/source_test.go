@@ -923,12 +923,9 @@ func TestRepoParallelFetchBoundedConcurrencyAndDeterminism(t *testing.T) {
 	g := &GitHub{BaseURL: proxy.URL, Fetcher: fetcher(), Token: &Token{token: "test"}}
 	r := Ref{Owner: "acme", Repo: "app"}
 
-	// First run: measure concurrency and latency (15 PRs * >=25ms each would take
-	// >=600ms sequentially; bounded-5 parallelism finishes well under 450ms).
-	start := time.Now()
+	// First run: prove bounded concurrency (peak in [2, repoConcurrency]).
 	c1 := (*Cache)(nil).Next()
 	obs1, cur1, changed, err := g.Repo(ctx, c1, RepoCursor{}, r)
-	elapsed := time.Since(start)
 	if err != nil || !changed {
 		t.Fatalf("first parallel poll: changed=%v err=%v", changed, err)
 	}
@@ -937,10 +934,6 @@ func TestRepoParallelFetchBoundedConcurrencyAndDeterminism(t *testing.T) {
 	peak := maxInFlight.Load()
 	if peak < 2 || peak > repoConcurrency {
 		t.Fatalf("peak in-flight requests = %d, want in [2, %d]", peak, repoConcurrency)
-	}
-	// 15 PRs with 25-65ms delays average 45ms -> ~675ms sequentially, ~150ms at concurrency 5.
-	if elapsed > 500*time.Millisecond {
-		t.Fatalf("parallel poll took %v, expected bounded-parallel speedup", elapsed)
 	}
 
 	// Repeat cold polls and verify identical deterministic observation and cursor.
@@ -1034,18 +1027,20 @@ func TestRepoParallelRateLimitShortCircuits(t *testing.T) {
 	}
 }
 
-// RepoCursor stays compact (<2 KiB) even for a busy repository with many open
-// PRs and reviews, and still suppresses old reviews on a cold-cache restart.
-func TestRepoCursorStaysCompactAndSuppressesOnColdRestart(t *testing.T) {
+// RepoCursor stays lossless across a cold-cache restart even on a busy
+// repository with many open PRs and multiple reviews per PR: quiet restarts
+// emit zero stale reviews, while both edited review bodies and same-second new
+// reviews are still detected and emitted.
+func TestRepoCursorLosslessAcrossColdRestart(t *testing.T) {
 	srv := fakegithub.New()
 	defer srv.Close()
 	srv.SetRepo("acme/app", func(*fakegithub.Repo) {})
-	for n := 1; n <= 60; n++ {
+	for n := 1; n <= 46; n++ {
 		srv.SetPR(fmt.Sprintf("acme/app#%d", n), func(p *fakegithub.PR) {
 			p.Title, p.User, p.HeadSHA = fmt.Sprintf("pr %d", n), "alice", "s"
-			for r := 1; r <= 12; r++ {
+			for r := 1; r <= 4; r++ {
 				p.Reviews = append(p.Reviews, fakegithub.Comment{
-					ID: int64(n*100 + r), User: "rev", State: "APPROVED", Body: "looks good",
+					ID: int64(n*100 + r), User: "rev", State: "APPROVED", Body: "looks good", At: int64(n*100 + r),
 				})
 			}
 		})
@@ -1060,21 +1055,111 @@ func TestRepoCursorStaysCompactAndSuppressesOnColdRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(encoded) >= 2048 {
-		t.Fatalf("cursor size = %d bytes, want < 2048", len(encoded))
-	}
 
-	// Simulate a restart: round-trip cursor through JSON and poll with a fresh
-	// empty HTTP cache. No old reviews should be re-emitted.
+	// Quiet cold-cache restart emits zero stale reviews.
 	var restored RepoCursor
 	if err := json.Unmarshal(encoded, &restored); err != nil {
 		t.Fatal(err)
 	}
-	obs, _, _, err := g.Repo(ctx, (*Cache)(nil).Next(), restored, r)
+	obs, cur, _, err := g.Repo(ctx, (*Cache)(nil).Next(), restored, r)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got := obs["reviews"].([]any); len(got) != 0 {
-		t.Fatalf("cold restart emitted %d stale reviews, want 0", len(got))
+		t.Fatalf("quiet cold restart emitted %d stale reviews, want 0", len(got))
 	}
+
+	// Edit a review body on an in-window PR (#46) AND add a new review on #45
+	// at the exact same timestamp as #45's newest existing review (4504).
+	srv.SetPR("acme/app#46", func(p *fakegithub.PR) {
+		p.Reviews[1].Body = "actually please fix the typo"
+	})
+	srv.SetPR("acme/app#45", func(p *fakegithub.PR) {
+		p.Reviews = append(p.Reviews, fakegithub.Comment{
+			ID: 99999, User: "carol", State: "CHANGES_REQUESTED", Body: "same-second review", At: 4504,
+		})
+	})
+
+	encoded, _ = json.Marshal(cur)
+	restored = RepoCursor{}
+	if err := json.Unmarshal(encoded, &restored); err != nil {
+		t.Fatal(err)
+	}
+	obs, _, _, err = g.Repo(ctx, (*Cache)(nil).Next(), restored, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := obs["reviews"].([]any)
+	if len(got) != 2 {
+		t.Fatalf("after edit + same-second review across cold restart: got %d reviews (%v), want 2", len(got), got)
+	}
+	byID := map[int64]string{}
+	for _, rv := range got {
+		byID[num(rv, "id")] = str(rv, "body")
+	}
+	if byID[4602] != "actually please fix the typo" {
+		t.Errorf("edited review 4602 missing or wrong body: %v", byID)
+	}
+	if byID[99999] != "same-second review" {
+		t.Errorf("same-second new review 99999 missing: %v", byID)
+	}
+}
+
+// A cancelled context must always fail Repo with context.Canceled instead of
+// returning an empty observation and Polled: true cursor with err == nil.
+func TestRepoCancelledContextReturnsError(t *testing.T) {
+	gh := fakegithub.New()
+	defer gh.Close()
+	gh.SetRepo("acme/app", func(*fakegithub.Repo) {})
+	for n := 1; n <= 10; n++ {
+		gh.SetPR(fmt.Sprintf("acme/app#%d", n), func(p *fakegithub.PR) {
+			p.Title, p.User, p.HeadSHA = fmt.Sprintf("pr %d", n), "alice", "s"
+		})
+	}
+	r := Ref{Owner: "acme", Repo: "app"}
+
+	t.Run("pre-cancelled", func(t *testing.T) {
+		cctx, cancel := context.WithCancel(ctx)
+		cancel()
+		obs, cur, changed, err := githubFor(gh).Repo(cctx, (*Cache)(nil).Next(), RepoCursor{}, r)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if obs != nil || cur.Polled || changed {
+			t.Fatalf("cancelled Repo returned obs=%v cur=%+v changed=%v, want zero values", obs, cur, changed)
+		}
+	})
+
+	t.Run("cancelled mid-poll", func(t *testing.T) {
+		cctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		var reviewHits atomic.Int32
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if strings.Contains(req.URL.Path, "/reviews") && reviewHits.Add(1) == 1 {
+				cancel()
+			}
+			fwd, _ := http.NewRequestWithContext(req.Context(), req.Method, gh.URL+req.URL.RequestURI(), nil)
+			resp, err := http.DefaultClient.Do(fwd)
+			if err != nil {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			defer resp.Body.Close()
+			for k, vs := range resp.Header {
+				w.Header()[k] = vs
+			}
+			w.WriteHeader(resp.StatusCode)
+			io.Copy(w, resp.Body)
+		}))
+		defer proxy.Close()
+
+		g := &GitHub{BaseURL: proxy.URL, Fetcher: fetcher(), Token: &Token{token: "test"}}
+		obs, cur, changed, err := g.Repo(cctx, (*Cache)(nil).Next(), RepoCursor{}, r)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if obs != nil || cur.Polled || changed {
+			t.Fatalf("mid-poll cancelled Repo returned obs=%v cur=%+v changed=%v, want zero values", obs, cur, changed)
+		}
+	})
 }

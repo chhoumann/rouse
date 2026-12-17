@@ -271,6 +271,10 @@ func (p *poll) forEach(limit, n int, fn func(i int)) {
 	if n <= 0 || p.failed() {
 		return
 	}
+	if err := p.ctx.Err(); err != nil {
+		p.note(false, err)
+		return
+	}
 	workers := min(limit, n)
 	var idx atomic.Int64
 	var wg sync.WaitGroup
@@ -279,7 +283,11 @@ func (p *poll) forEach(limit, n int, fn func(i int)) {
 		go func() {
 			defer wg.Done()
 			for {
-				if p.failed() || p.ctx.Err() != nil {
+				if p.failed() {
+					return
+				}
+				if err := p.ctx.Err(); err != nil {
+					p.note(false, err)
 					return
 				}
 				i := int(idx.Add(1) - 1)
@@ -291,6 +299,9 @@ func (p *poll) forEach(limit, n int, fn func(i int)) {
 		}()
 	}
 	wg.Wait()
+	if err := p.ctx.Err(); err != nil && !p.failed() {
+		p.note(false, err)
+	}
 }
 
 func (p *poll) runBounded(limit int, tasks ...func()) {
@@ -331,10 +342,14 @@ func (p *poll) note(fresh bool, err error) {
 }
 
 func (p *poll) result(obs transition.Observation) (transition.Observation, bool, error) {
+	ctxErr := p.ctx.Err()
 	p.cancel()
 	p.mu.Lock()
 	err, fresh := p.err, p.fresh
 	p.mu.Unlock()
+	if err == nil && ctxErr != nil {
+		err = ctxErr
+	}
 	if err != nil {
 		return nil, false, err
 	}
@@ -497,10 +512,9 @@ func (g *GitHub) Issue(ctx context.Context, cache *Cache, r Ref) (transition.Obs
 // new, edited or dismissed ones, and on a pull request new to the window,
 // ones submitted since the last poll read it.
 const (
-	reviewedPRs        = 25
-	repoConcurrency    = 5
-	maxRepoCursorBytes = 1900
-	maxOutOfWindowPRs  = 20
+	reviewedPRs       = 25
+	repoConcurrency   = 5
+	maxOutOfWindowPRs = 20
 )
 
 // RepoCursor holds the compact, durable poll state for a github.repo watch.
@@ -508,23 +522,12 @@ const (
 // exact (no false review wakes, no dropped >100-comment bursts) while leaving
 // source.Cache strictly an ephemeral HTTP validator cache.
 type RepoCursor struct {
-	Polled            bool                     `json:"polled,omitempty"`
-	CommentMark       string                   `json:"comment_mark,omitempty"`
-	ReviewCommentMark string                   `json:"review_comment_mark,omitempty"`
-	WindowFloor       string                   `json:"window_floor,omitempty"`
-	PRUpdatedAt       map[int64]string         `json:"pr_updated_at,omitempty"`
-	WindowReviews     map[int64]PRReviewCursor `json:"window_reviews,omitempty"`
-}
-
-// PRReviewCursor records seen review state for one pull request in the 25-PR
-// review window. Exact mode stores Seen (short hashes of each projected
-// review). When many reviews would push the cursor past the size budget,
-// compact mode stores Digest + MaxAt instead so quiet restarts stay exact
-// while bounding cursor size under 2 KiB.
-type PRReviewCursor struct {
-	Digest string   `json:"d,omitempty"`
-	Seen   []string `json:"s,omitempty"`
-	MaxAt  string   `json:"m,omitempty"`
+	Polled            bool               `json:"polled,omitempty"`
+	CommentMark       string             `json:"comment_mark,omitempty"`
+	ReviewCommentMark string             `json:"review_comment_mark,omitempty"`
+	WindowFloor       string             `json:"window_floor,omitempty"`
+	PRUpdatedAt       map[int64]string   `json:"pr_updated_at,omitempty"`
+	WindowReviews     map[int64][]string `json:"window_reviews,omitempty"`
 }
 
 // Repo observes a repository:
@@ -635,68 +638,15 @@ func (g *GitHub) Repo(ctx context.Context, cache *Cache, cursor RepoCursor, r Re
 		return obs, RepoCursor{}, fresh, err
 	}
 
-	type prSummary struct {
-		digest, maxAt string
-	}
-	summaries := make(map[int64]prSummary, len(window))
-	nextWindow := make(map[int64]PRReviewCursor, len(window))
+	nextWindow := make(map[int64][]string, len(window))
 	reviews := []any{}
 	for i, pr := range window {
 		n := num(pr, "number")
-		prevPR, inWindow := cursor.WindowReviews[n]
-
-		type projReview struct {
-			item        map[string]any
-			hash        string
-			state       string
-			submittedAt string
-		}
-		var projected []projReview
-		var hashes []string
-		maxAt := ""
-		for _, rv := range prReviews[i] {
-			state, body := str(rv, "state"), str(rv, "body")
-			// An empty COMMENTED review only holds review comments, which comments has.
-			if state == "PENDING" || (state == "COMMENTED" && body == "") {
-				continue
-			}
-			author, submittedAt := str(rv, "user.login"), str(rv, "submitted_at")
-			id := at(rv, "id")
-			h := reviewHash(id, author, state, body, submittedAt)
-			hashes = append(hashes, h)
-			if submittedAt > maxAt {
-				maxAt = submittedAt
-			}
-			projected = append(projected, projReview{
-				item: map[string]any{
-					"id": id, "pr": at(pr, "number"), "author": author,
-					"state": state, "body": body, "submitted_at": submittedAt,
-				},
-				hash:        h,
-				state:       state,
-				submittedAt: submittedAt,
-			})
-		}
-		digest := reviewDigest(hashes)
-		summaries[n] = prSummary{digest: digest, maxAt: maxAt}
-
-		sortedHashes := slices.Clone(hashes)
-		slices.Sort(sortedHashes)
-		sortedHashes = slices.Compact(sortedHashes)
-		if len(sortedHashes) > 0 {
-			nextWindow[n] = PRReviewCursor{Seen: sortedHashes}
-		} else {
-			nextWindow[n] = PRReviewCursor{}
-		}
-
-		// Suppress reviews already accounted for by the previous cursor.
-		if inWindow && prevPR.Digest != "" && digest == prevPR.Digest {
-			continue
-		}
+		prevSeen, inWindow := cursor.WindowReviews[n]
 		var seenSet map[string]bool
-		if inWindow && prevPR.Digest == "" && len(prevPR.Seen) > 0 {
-			seenSet = make(map[string]bool, len(prevPR.Seen))
-			for _, h := range prevPR.Seen {
+		if inWindow && len(prevSeen) > 0 {
+			seenSet = make(map[string]bool, len(prevSeen))
+			for _, h := range prevSeen {
 				seenSet[h] = true
 			}
 		}
@@ -707,21 +657,37 @@ func (g *GitHub) Repo(ctx context.Context, cache *Cache, cursor RepoCursor, r Re
 				cutoff = cursor.WindowFloor
 			}
 		}
-		for _, rv := range projected {
+
+		hashes := []string{}
+		for _, rv := range prReviews[i] {
+			state, body := str(rv, "state"), str(rv, "body")
+			// An empty COMMENTED review only holds review comments, which comments has.
+			if state == "PENDING" || (state == "COMMENTED" && body == "") {
+				continue
+			}
+			author, submittedAt := str(rv, "user.login"), str(rv, "submitted_at")
+			id := at(rv, "id")
+			h := reviewHash(id, author, state, body, submittedAt)
+			hashes = append(hashes, h)
+
 			switch {
 			// A review the last poll read as it is now is no news.
-			case inWindow && prevPR.Digest == "" && seenSet[rv.hash]:
-				continue
-			case inWindow && prevPR.Digest != "" && rv.submittedAt <= prevPR.MaxAt && rv.state != "DISMISSED":
+			case inWindow && seenSet[h]:
 				continue
 			// Nor is one a pull request new to the window had at the last poll,
 			// unless it is dismissed: GitHub does not date a dismissal, which
 			// may have come after the last poll read the review.
-			case !inWindow && cutoff != "" && rv.submittedAt <= cutoff && rv.state != "DISMISSED":
+			case !inWindow && cutoff != "" && submittedAt <= cutoff && state != "DISMISSED":
 				continue
 			}
-			reviews = append(reviews, rv.item)
+			reviews = append(reviews, map[string]any{
+				"id": id, "pr": at(pr, "number"), "author": author,
+				"state": state, "body": body, "submitted_at": submittedAt,
+			})
 		}
+		slices.Sort(hashes)
+		hashes = slices.Compact(hashes)
+		nextWindow[n] = hashes
 	}
 
 	nextCursor := RepoCursor{
@@ -742,10 +708,6 @@ func (g *GitHub) Repo(ctx context.Context, cache *Cache, cursor RepoCursor, r Re
 			nextCursor.WindowFloor = str(rest[keep], "updated_at")
 		}
 	}
-	compactRepoCursor(&nextCursor, func(n int64) (string, string) {
-		s := summaries[n]
-		return s.digest, s.maxAt
-	}, active[len(window):])
 
 	// A full page may have pushed newer runs of a workflow off it, so a run
 	// older than every run on a full page may not be its workflow's newest.
@@ -798,70 +760,6 @@ func reviewHash(id any, author, state, body, submittedAt string) string {
 	})
 	sum := sha256.Sum256(raw)
 	return base64.RawURLEncoding.EncodeToString(sum[:8])
-}
-
-func reviewDigest(hashes []string) string {
-	if len(hashes) == 0 {
-		return ""
-	}
-	sorted := slices.Clone(hashes)
-	slices.Sort(sorted)
-	h := sha256.New()
-	for _, s := range sorted {
-		h.Write([]byte(s))
-		h.Write([]byte{0})
-	}
-	return base64.RawURLEncoding.EncodeToString(h.Sum(nil)[:8])
-}
-
-// compactRepoCursor keeps the JSON-encoded cursor under maxRepoCursorBytes.
-// It preserves exact per-review hashes for small/typical repos and degrades
-// the busiest PRs first to Digest+MaxAt, then trims oldest PRUpdatedAt entries
-// into WindowFloor if still needed.
-func compactRepoCursor(c *RepoCursor, summary func(int64) (digest, maxAt string), outOfWindow []any) {
-	encodedLen := func() int {
-		b, _ := json.Marshal(c)
-		return len(b)
-	}
-	if encodedLen() <= maxRepoCursorBytes {
-		return
-	}
-	// Sort window PRs by descending Seen count (tie-break PR number) so we
-	// compact the largest review lists first, deterministically.
-	type prCount struct {
-		n     int64
-		count int
-	}
-	var candidates []prCount
-	for n, rc := range c.WindowReviews {
-		if len(rc.Seen) > 2 {
-			candidates = append(candidates, prCount{n: n, count: len(rc.Seen)})
-		}
-	}
-	slices.SortFunc(candidates, func(a, b prCount) int {
-		return cmp.Or(cmp.Compare(b.count, a.count), cmp.Compare(a.n, b.n))
-	})
-	for _, cand := range candidates {
-		digest, maxAt := summary(cand.n)
-		c.WindowReviews[cand.n] = PRReviewCursor{Digest: digest, MaxAt: maxAt}
-		if encodedLen() <= maxRepoCursorBytes {
-			return
-		}
-	}
-	// If still over budget, trim oldest out-of-window PRUpdatedAt entries into
-	// WindowFloor. outOfWindow is sorted newest-first, so walk backwards.
-	for i := min(len(outOfWindow), maxOutOfWindowPRs) - 1; i >= 0 && encodedLen() > maxRepoCursorBytes; i-- {
-		n := num(outOfWindow[i], "number")
-		if ts, ok := c.PRUpdatedAt[n]; ok {
-			if ts > c.WindowFloor {
-				c.WindowFloor = ts
-			}
-			delete(c.PRUpdatedAt, n)
-		}
-	}
-	if len(c.PRUpdatedAt) == 0 {
-		c.PRUpdatedAt = nil
-	}
 }
 
 // addWorkflow sets workflows[name] to state. Two workflows may share a name.

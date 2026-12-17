@@ -145,10 +145,8 @@ func applyUpdate(ctx context.Context, tx *sql.Tx, now time.Time, u Update, out *
 	var prev transition.Snapshot
 	var raw, prevCursor string
 	err := tx.QueryRowContext(ctx, `SELECT state, cursor FROM snapshots WHERE stream = ?`, u.Stream).Scan(&raw, &prevCursor)
-	hasRow := true
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
-		hasRow = false
 		prevCursor = "{}"
 	case err != nil:
 		return err
@@ -176,7 +174,7 @@ func applyUpdate(ctx context.Context, tx *sql.Tx, now time.Time, u Update, out *
 		}
 		nextCursor = string(u.Cursor)
 	}
-	if !hasRow || string(state) != raw || nextCursor != prevCursor {
+	if string(state) != raw || nextCursor != prevCursor {
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO snapshots (stream, subject, state, cursor, updated_at) VALUES (?, ?, ?, ?, ?)
 			ON CONFLICT(stream) DO UPDATE SET state = excluded.state, cursor = excluded.cursor, updated_at = excluded.updated_at`,

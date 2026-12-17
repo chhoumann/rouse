@@ -213,28 +213,22 @@ type Error struct {
 	Error string `json:"error"`
 }
 
+// HealthStatus is the response body for GET /healthz.
 type HealthStatus struct {
 	OK bool `json:"ok"`
 }
 
+// HookDuplicate is the 200 OK response body when a webhook delivery ID was
+// already processed.
 type HookDuplicate struct {
 	Duplicate bool `json:"duplicate"`
 }
 
+// HookResult is the 202 Accepted response body for POST /hooks/{route}.
 type HookResult struct {
 	Items       int `json:"items"`
 	Transitions int `json:"transitions"`
 	Nudged      int `json:"nudged"`
-}
-
-type DeleteWatchResult struct {
-	ID      string `json:"id"`
-	Removed bool   `json:"removed"`
-}
-
-type RetryOutboxResult struct {
-	ID       string `json:"id"`
-	Retrying bool   `json:"retrying"`
 }
 
 type Client struct {

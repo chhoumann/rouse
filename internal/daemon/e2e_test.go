@@ -2162,9 +2162,9 @@ func TestControlPlaneValidationAndBounds(t *testing.T) {
 	}
 }
 
-// Active API watches persisted in SQLite have their policies compiled once at
-// startup and keep working across daemon restarts.
-func TestRestartPrecompilesPersistedAPIWatchPolicies(t *testing.T) {
+// Active API watches persisted in SQLite keep their compiled policy semantics
+// across daemon restarts.
+func TestRestartKeepsPersistedAPIWatchPolicy(t *testing.T) {
 	var state atomic.Value
 	state.Store("a")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2183,14 +2183,7 @@ func TestRestartPrecompilesPersistedAPIWatchPolicies(t *testing.T) {
 	h.stop()
 
 	h = startIn(t, dir, cfg, quiet())
-	h.d.mu.Lock()
-	p := h.d.pollers[w.ID]
-	precompiled := p != nil && p.ready
-	h.d.mu.Unlock()
-	if !precompiled {
-		t.Fatal("persisted API watch policy was not precompiled on startup")
-	}
-
+	h.polled(w.ID)
 	state.Store("b")
 	eventually(t, "restarted API watch to emit", func() bool { return len(h.events(w.Subject)) == 1 })
 	wantEvents(t, h.events(w.Subject), "substantive: "+w.Subject+": s a -> b")

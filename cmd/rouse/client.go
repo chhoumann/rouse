@@ -209,6 +209,16 @@ func list(ctx context.Context, c *api.Client, args []string, out io.Writer) erro
 	return tw.Flush()
 }
 
+type deleteWatchResult struct {
+	ID      string `json:"id"`
+	Removed bool   `json:"removed"`
+}
+
+type retryOutboxResult struct {
+	ID       string `json:"id"`
+	Retrying bool   `json:"retrying"`
+}
+
 func unwatch(ctx context.Context, c *api.Client, args []string, out io.Writer) error {
 	fs, asJSON := jsonFlag("unwatch")
 	pos, err := parseFlags(fs, args, 1)
@@ -222,7 +232,7 @@ func unwatch(ctx context.Context, c *api.Client, args []string, out io.Writer) e
 		return err
 	}
 	if *asJSON {
-		return printJSON(out, api.DeleteWatchResult{ID: pos[0], Removed: true})
+		return printJSON(out, deleteWatchResult{ID: pos[0], Removed: true})
 	}
 	fmt.Fprintf(out, "removed %s\n", pos[0])
 	return nil
@@ -326,7 +336,7 @@ func outbox(ctx context.Context, c *api.Client, args []string, out io.Writer) er
 			return err
 		}
 		if *asJSON {
-			return printJSON(out, api.RetryOutboxResult{ID: pos[0], Retrying: true})
+			return printJSON(out, retryOutboxResult{ID: pos[0], Retrying: true})
 		}
 		fmt.Fprintf(out, "retrying %s\n", pos[0])
 		return nil

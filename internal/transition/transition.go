@@ -233,10 +233,7 @@ func (p Policy) substantive(name string) bool {
 }
 
 func (p Policy) allows(env map[string]any) bool {
-	if !p.emitWhen.Empty() && !p.emitWhen.Holds(env) {
-		return false
-	}
-	return p.suppressWhen.Empty() || !p.suppressWhen.Holds(env)
+	return p.emitWhen.Holds(env) && (p.suppressWhen.Empty() || !p.suppressWhen.Holds(env))
 }
 
 // Filter returns a copy of next without the items and entries p ignores.

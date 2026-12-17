@@ -137,7 +137,7 @@ func (d *Daemon) apiAddWatch(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	watch, err := d.insertWatch(r.Context(), prepared)
+	watch, err := d.insertWatch(r.Context(), spec, prepared)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return

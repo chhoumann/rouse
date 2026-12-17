@@ -211,7 +211,7 @@ func (r *Route) items(doc any) ([]Item, error) {
 	}
 	var out []Item
 	for i, item := range items {
-		if !r.match.Empty() && !r.match.Holds(item) {
+		if !r.match.Holds(item) {
 			continue
 		}
 		var b strings.Builder

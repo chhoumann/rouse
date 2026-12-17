@@ -64,7 +64,8 @@ type Daemon struct {
 }
 
 // poller is a watch's in-memory poll state. It goes when the watch completes
-// or is deleted.
+// or is deleted. spec, kind, policy, ready, and cache belong exclusively to
+// the watch's active poll goroutine (serialized by polling).
 type poller struct {
 	spec    api.WatchSpec
 	kind    kind
@@ -73,13 +74,6 @@ type poller struct {
 	cache   *source.Cache
 	polling bool
 	rerun   bool
-}
-
-type preparedWatch struct {
-	watch  store.Watch
-	spec   api.WatchSpec
-	kind   kind
-	policy transition.Policy
 }
 
 type route struct {
@@ -150,7 +144,7 @@ func New(cfg Config, opts Options) (*Daemon, error) {
 		}
 		routeNames = append(routeNames, rc.Name)
 	}
-	watches, prepared, err := d.configWatches()
+	watches, err := d.configWatches()
 	if err != nil {
 		return nil, err
 	}
@@ -174,10 +168,6 @@ func New(cfg Config, opts Options) (*Daemon, error) {
 		Store: d.store, Targets: d.targets, Now: d.now, Log: d.log,
 		BackoffBase: cmp.Or(d.opts.BackoffBase, outbox.DefaultBackoffBase),
 		BackoffMax:  cmp.Or(d.opts.BackoffMax, outbox.DefaultBackoffMax),
-	}
-	if err := d.initPollers(context.Background(), prepared); err != nil {
-		d.Close()
-		return nil, err
 	}
 	return d, nil
 }
@@ -290,120 +280,75 @@ func loopback(addr string) bool {
 	return host == "localhost" || (ip != nil && ip.IsLoopback())
 }
 
-func (d *Daemon) configWatches() ([]store.Watch, map[string]preparedWatch, error) {
+func (d *Daemon) configWatches() ([]store.Watch, error) {
 	var out []store.Watch
-	prepared := make(map[string]preparedWatch, len(d.cfg.Watches))
 	seen := map[string]bool{}
 	for _, spec := range d.cfg.Watches {
 		if spec.ID == "" {
-			return nil, nil, errors.New("config watches need an id")
+			return nil, errors.New("config watches need an id")
 		}
 		if seen[spec.ID] {
-			return nil, nil, fmt.Errorf("watch %s: duplicate id", spec.ID)
+			return nil, fmt.Errorf("watch %s: duplicate id", spec.ID)
 		}
 		seen[spec.ID] = true
-		pw, err := d.prepareWatch(spec)
+		w, err := d.prepareWatch(spec)
 		if err != nil {
-			return nil, nil, fmt.Errorf("watch %s: %w", spec.ID, err)
+			return nil, fmt.Errorf("watch %s: %w", spec.ID, err)
 		}
 		if len(spec.Headers) > 0 {
 			resolved := make(map[string]string, len(spec.Headers))
 			for name, v := range spec.Headers {
 				val, err := target.ExpandEnv(v)
 				if err != nil {
-					return nil, nil, fmt.Errorf("watch %s: header %s: %w", spec.ID, name, err)
+					return nil, fmt.Errorf("watch %s: header %s: %w", spec.ID, name, err)
 				}
 				resolved[name] = val
 			}
 			d.configHeaders[spec.ID] = resolved
 		}
-		prepared[spec.ID] = pw
-		out = append(out, pw.watch)
+		out = append(out, w)
 	}
-	return out, prepared, nil
+	return out, nil
 }
 
-func (d *Daemon) initPollers(ctx context.Context, prepared map[string]preparedWatch) error {
-	watches, err := d.store.Watches(ctx)
-	if err != nil {
-		return err
-	}
-	for _, w := range watches {
-		if w.Status != store.Active {
-			continue
-		}
-		if pw, ok := prepared[w.ID]; ok {
-			spec := pw.spec
-			if w.Origin == store.OriginConfig {
-				spec.Headers = d.configHeaders[w.ID]
-			}
-			d.pollers[w.ID] = &poller{spec: spec, kind: pw.kind, policy: pw.policy, ready: true}
-			continue
-		}
-		var spec api.WatchSpec
-		if err := json.Unmarshal(w.Spec, &spec); err != nil {
-			d.log.Warn("load persisted watch", "watch", w.ID, "err", err)
-			continue
-		}
-		k, ok := kinds[spec.Kind]
-		if !ok {
-			d.log.Warn("load persisted watch", "watch", w.ID, "err", "unknown kind "+spec.Kind)
-			continue
-		}
-		policy, err := d.watchPolicy(spec)
-		if err != nil {
-			d.log.Warn("load persisted watch", "watch", w.ID, "err", err)
-			continue
-		}
-		d.pollers[w.ID] = &poller{spec: spec, kind: k, policy: policy, ready: true}
-	}
-	return nil
-}
-
-func (d *Daemon) prepareWatch(spec api.WatchSpec) (preparedWatch, error) {
+func (d *Daemon) prepareWatch(spec api.WatchSpec) (store.Watch, error) {
 	k, ok := kinds[spec.Kind]
 	if !ok {
-		return preparedWatch{}, fmt.Errorf("unknown kind %q (want %s)", spec.Kind, kindNames())
+		return store.Watch{}, fmt.Errorf("unknown kind %q (want %s)", spec.Kind, kindNames())
 	}
 	subject, err := k.subject(spec)
 	if err != nil {
-		return preparedWatch{}, err
+		return store.Watch{}, err
 	}
 	t := d.targets[spec.Target]
 	if t == nil {
-		return preparedWatch{}, fmt.Errorf("no target named %q in config", spec.Target)
+		return store.Watch{}, fmt.Errorf("no target named %q in config", spec.Target)
 	}
 	if err := t.ValidateArgs(spec.Args); err != nil {
-		return preparedWatch{}, err
+		return store.Watch{}, err
 	}
-	policy, err := d.watchPolicy(spec)
-	if err != nil {
-		return preparedWatch{}, fmt.Errorf("policy: %w", err)
+	if _, err := d.watchPolicy(spec); err != nil {
+		return store.Watch{}, fmt.Errorf("policy: %w", err)
 	}
 	interval := api.DefaultInterval
 	if spec.Interval != "" {
 		if interval, err = time.ParseDuration(spec.Interval); err != nil || interval <= 0 {
-			return preparedWatch{}, fmt.Errorf("interval: want a positive duration, got %q", spec.Interval)
+			return store.Watch{}, fmt.Errorf("interval: want a positive duration, got %q", spec.Interval)
 		}
 	}
 	var raw json.RawMessage
 	if spec.ID != "" {
 		if raw, err = json.Marshal(spec); err != nil {
-			return preparedWatch{}, err
+			return store.Watch{}, err
 		}
 	}
-	return preparedWatch{
-		watch:  store.Watch{ID: spec.ID, Subject: subject, Spec: raw, Interval: interval},
-		spec:   spec,
-		kind:   k,
-		policy: policy,
-	}, nil
+	return store.Watch{ID: spec.ID, Subject: subject, Spec: raw, Interval: interval}, nil
 }
 
-// insertWatch stores prepared as an API watch under a fresh ID, due now.
-func (d *Daemon) insertWatch(ctx context.Context, prepared preparedWatch) (api.Watch, error) {
+// insertWatch stores w, prepared from spec, as an API watch under a fresh
+// ID, due now.
+func (d *Daemon) insertWatch(ctx context.Context, spec api.WatchSpec, w store.Watch) (api.Watch, error) {
 	now := d.now()
-	spec, w := prepared.spec, prepared.watch
 	w.Origin, w.NextPollAt, w.CreatedAt = store.OriginAPI, now, now
 	// A second collision of 128 random bits is not a real event, so two tries
 	// are enough and a failure is loud.
@@ -419,9 +364,6 @@ func (d *Daemon) insertWatch(ctx context.Context, prepared preparedWatch) (api.W
 			return api.Watch{}, err
 		}
 		if ok {
-			d.mu.Lock()
-			d.pollers[w.ID] = &poller{spec: spec, kind: prepared.kind, policy: prepared.policy, ready: true}
-			d.mu.Unlock()
 			signal(d.pollWake)
 			stored, err := d.store.Watch(ctx, w.ID)
 			if err != nil {

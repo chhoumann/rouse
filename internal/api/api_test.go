@@ -257,8 +257,10 @@ func TestClientTypedMethods(t *testing.T) {
 		checkAuth(r)
 		json.NewEncoder(w).Encode([]Watch{{ID: "w_1"}, {ID: "w_2"}})
 	})
+	var gotWatchEscapedPath string
 	mux.HandleFunc("GET /api/v1/watches/{id}", func(w http.ResponseWriter, r *http.Request) {
 		checkAuth(r)
+		gotWatchEscapedPath = r.URL.EscapedPath()
 		if r.PathValue("id") == "missing" {
 			w.WriteHeader(http.StatusNotFound)
 			json.NewEncoder(w).Encode(Error{Error: "not found"})
@@ -319,8 +321,8 @@ func TestClientTypedMethods(t *testing.T) {
 	}
 
 	got, err := c.Watch(ctx, "w/special")
-	if err != nil || got.ID != "w/special" {
-		t.Fatalf("Watch(escaped) = %+v, %v", got, err)
+	if err != nil || got.ID != "w/special" || gotWatchEscapedPath != "/api/v1/watches/w%2Fspecial" {
+		t.Fatalf("Watch(escaped) = %+v (wire path %q), %v", got, gotWatchEscapedPath, err)
 	}
 	if _, err := c.Watch(ctx, "missing"); !IsNotFound(err) {
 		t.Fatalf("Watch(missing): err = %v, want IsNotFound", err)

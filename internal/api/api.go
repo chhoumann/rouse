@@ -259,9 +259,22 @@ type APIError struct {
 
 func (e *APIError) Error() string { return e.Message }
 
+// AddWatchOptions configures watch registration behavior on POST /api/v1/watches.
+type AddWatchOptions struct {
+	NoVerify bool
+}
+
 func (c *Client) AddWatch(ctx context.Context, spec WatchSpec) (Watch, error) {
+	return c.AddWatchWithOptions(ctx, spec, AddWatchOptions{})
+}
+
+func (c *Client) AddWatchWithOptions(ctx context.Context, spec WatchSpec, opts AddWatchOptions) (Watch, error) {
+	var q url.Values
+	if opts.NoVerify {
+		q = url.Values{"no_verify": {"true"}}
+	}
 	var out Watch
-	err := c.do(ctx, http.MethodPost, "/api/v1/watches", nil, spec, &out)
+	err := c.do(ctx, http.MethodPost, "/api/v1/watches", q, spec, &out)
 	return out, err
 }
 

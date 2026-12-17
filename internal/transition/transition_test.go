@@ -560,3 +560,16 @@ func TestCompareMatchesEvaluateOnFilteredInputWithoutRefiltering(t *testing.T) {
 		t.Fatal("Compare accepted an uncompiled zero-value Policy")
 	}
 }
+
+func TestErrorTransitionSummary(t *testing.T) {
+	tr := Transition{
+		Kind:  Error,
+		State: map[string]any{},
+		Error: "GET https://api.github.com/repos/acme/app/pulls/7: 404 Not Found\nextra",
+		At:    t0,
+	}
+	want := `github.pr:acme/app#7: poll error: GET https://api.github.com/repos/acme/app/pulls/7: 404 Not Found\nextra`
+	if got := Summary("github.pr:acme/app#7", tr); got != want {
+		t.Fatalf("summary = %q\nwant      %q", got, want)
+	}
+}

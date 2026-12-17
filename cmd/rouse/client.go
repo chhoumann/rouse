@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
@@ -76,6 +77,7 @@ func watch(ctx context.Context, c *api.Client, args []string, out io.Writer) err
 	cooldown := fs.String("cooldown", "", "")
 	emitInitial := fs.Bool("emit-initial", false, "")
 	onceDone := fs.Bool("once-done", false, "")
+	noVerify := fs.Bool("no-verify", false, "")
 	asJSON := fs.Bool("json", false, "")
 	fs.Var(&argFlags, "arg", "")
 	fs.Var(&noisy, "noisy", "")
@@ -150,8 +152,12 @@ func watch(ctx context.Context, c *api.Client, args []string, out io.Writer) err
 	}
 	spec.Policy.Cooldown = *cooldown
 
-	w, err := c.AddWatch(ctx, spec)
+	w, err := c.AddWatchWithOptions(ctx, spec, api.AddWatchOptions{NoVerify: *noVerify})
 	if err != nil {
+		var apiErr *api.APIError
+		if !*noVerify && errors.As(err, &apiErr) && (apiErr.Code == http.StatusUnprocessableEntity || apiErr.Code == http.StatusBadGateway) {
+			return fmt.Errorf("%w (use --no-verify to register without checking the source)", err)
+		}
 		return err
 	}
 	if *asJSON {

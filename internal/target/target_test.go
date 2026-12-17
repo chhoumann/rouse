@@ -346,3 +346,154 @@ func TestWebhookErrorsHideSecrets(t *testing.T) {
 		}
 	}
 }
+
+func TestErrorEnvelopeDeliversToExecAndWebhook(t *testing.T) {
+	errEnv := Envelope{
+		EventID: 99, Subject: "github.pr:acme/app#7", WatchID: "w_err", Target: "agent",
+		Args:    map[string]string{"session": "s-1", "thread": "t-1"},
+		Summary: "github.pr:acme/app#7: poll error: GET https://api.github.com/repos/acme/app/pulls/7: 404 Not Found",
+		Count:   1,
+		Transition: transition.Transition{
+			Kind:  transition.Error,
+			State: map[string]any{},
+			Error: "GET https://api.github.com/repos/acme/app/pulls/7: 404 Not Found",
+			At:    time.Date(2026, 12, 17, 7, 0, 0, 0, time.UTC),
+		},
+	}
+
+	out := filepath.Join(t.TempDir(), "record.json")
+	t.Setenv("HELPER_OUT", out)
+	tg, err := New("agent", Config{
+		Type:    "exec",
+		Command: []string{os.Args[0], "--id={{.Args.session}}", "--kind={{.Kind}}", "--subject={{.Subject}}", "--text=rouse: {{.Summary}}", "--err={{.Error}}"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tg.Deliver(context.Background(), errEnv); err != nil {
+		t.Fatalf("exec deliver error envelope: %v", err)
+	}
+	var rec struct {
+		Argv  []string
+		Stdin string
+		Env   []string
+	}
+	data, _ := os.ReadFile(out)
+	if err := json.Unmarshal(data, &rec); err != nil {
+		t.Fatal(err)
+	}
+	wantArgv := []string{
+		"--id=s-1",
+		"--kind=error",
+		"--subject=github.pr:acme/app#7",
+		"--text=rouse: " + errEnv.Summary,
+		"--err=" + errEnv.Error,
+	}
+	if !slices.Equal(rec.Argv, wantArgv) {
+		t.Fatalf("argv = %q, want %q", rec.Argv, wantArgv)
+	}
+	if !slices.Contains(rec.Env, "ROUSE_KIND=error") || !slices.Contains(rec.Env, "ROUSE_SUMMARY="+errEnv.Summary) {
+		t.Fatalf("env = %q", rec.Env)
+	}
+	var got Envelope
+	if err := json.Unmarshal([]byte(rec.Stdin), &got); err != nil {
+		t.Fatalf("stdin unmarshal: %v (%s)", err, rec.Stdin)
+	}
+	if got.Kind != transition.Error || got.Error != errEnv.Error || got.Subject != errEnv.Subject {
+		t.Fatalf("stdin envelope = %+v", got)
+	}
+
+	var webhookBody []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		webhookBody, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	hook, err := New("bot", Config{Type: "webhook", URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hook.Deliver(context.Background(), errEnv); err != nil {
+		t.Fatalf("webhook deliver error envelope: %v", err)
+	}
+	var gotHook Envelope
+	if err := json.Unmarshal(webhookBody, &gotHook); err != nil {
+		t.Fatalf("webhook body unmarshal: %v (%s)", err, webhookBody)
+	}
+	if gotHook.Kind != transition.Error || gotHook.Error != errEnv.Error || gotHook.Summary != errEnv.Summary {
+		t.Fatalf("webhook envelope = %+v", gotHook)
+	}
+}
+
+func TestErrorEnvelopeRendersMissingStateKeysAsEmptyWithoutRelaxingNormalOrArgs(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "record.json")
+	t.Setenv("HELPER_OUT", out)
+	tg, err := New("agent", Config{
+		Type:    "exec",
+		Command: []string{os.Args[0], "--to={{.Args.to}}", "--s={{.State.s}}", "--nested={{.State.nested.k}}", "--before={{.Before.s}}", "--kind={{.Kind}}"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	readRec := func() (argv []string, stdin string) {
+		t.Helper()
+		var rec struct {
+			Argv  []string
+			Stdin string
+		}
+		data, err := os.ReadFile(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(data, &rec); err != nil {
+			t.Fatal(err)
+		}
+		return rec.Argv, rec.Stdin
+	}
+
+	// Kind=error with populated State preserves State.s and renders missing nested/before as "".
+	popErr := Envelope{
+		EventID: 1, Subject: "http.json:http://x", WatchID: "w_1", Target: "agent",
+		Args: map[string]string{"to": "me"}, Summary: "http.json:http://x: poll error: 404", Count: 1,
+		Transition: transition.Transition{Kind: transition.Error, State: map[string]any{"s": "b"}, Error: "404"},
+	}
+	if err := tg.Deliver(context.Background(), popErr); err != nil {
+		t.Fatalf("deliver populated error envelope: %v", err)
+	}
+	argv, _ := readRec()
+	if want := []string{"--to=me", "--s=b", "--nested=", "--before=", "--kind=error"}; !slices.Equal(argv, want) {
+		t.Fatalf("populated error argv = %q, want %q", argv, want)
+	}
+
+	// Kind=error with empty State (e.g. --no-verify watch failing on poll #1)
+	// renders missing state keys as "" while keeping stdin JSON state as {}.
+	emptyErr := popErr
+	emptyErr.State = map[string]any{}
+	if err := tg.Deliver(context.Background(), emptyErr); err != nil {
+		t.Fatalf("deliver empty-state error envelope: %v", err)
+	}
+	argv, stdin := readRec()
+	if want := []string{"--to=me", "--s=", "--nested=", "--before=", "--kind=error"}; !slices.Equal(argv, want) {
+		t.Fatalf("empty-state error argv = %q, want %q", argv, want)
+	}
+	if !strings.Contains(stdin, `"state":{}`) {
+		t.Fatalf("stdin JSON should keep unmodified empty state, got: %s", stdin)
+	}
+
+	// Kind=error still rejects missing required .Args keys.
+	missingArg := emptyErr
+	missingArg.Args = map[string]string{}
+	if err := tg.Deliver(context.Background(), missingArg); err == nil || !strings.Contains(err.Error(), `"to"`) {
+		t.Fatalf("error envelope missing .Args.to: err = %v, want missing key error", err)
+	}
+
+	// Normal substantive transitions keep strict missingkey=error on .State.
+	normalMissing := Envelope{
+		EventID: 2, Subject: "http.json:http://x", WatchID: "w_1", Target: "agent",
+		Args: map[string]string{"to": "me"}, Summary: "http.json:http://x: changed", Count: 1,
+		Transition: transition.Transition{Kind: transition.Substantive, State: map[string]any{}},
+	}
+	if err := tg.Deliver(context.Background(), normalMissing); err == nil || !strings.Contains(err.Error(), `"s"`) {
+		t.Fatalf("substantive envelope missing .State.s: err = %v, want missingkey=error", err)
+	}
+}

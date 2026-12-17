@@ -127,6 +127,9 @@ CREATE INDEX outbox_group ON outbox(stream, target, status, id);
 ALTER TABLE snapshots ADD COLUMN cursor TEXT NOT NULL DEFAULT '{}';
 ALTER TABLE watches ADD COLUMN reset_key TEXT NOT NULL DEFAULT '';
 UPDATE watches SET reset_key = COALESCE(json_extract(spec, '$.ref'), '') WHERE reset_key = '';
+`, `
+ALTER TABLE watches ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE watches ADD COLUMN error_woken INTEGER NOT NULL DEFAULT 0;
 `}
 
 func (s *Store) migrate(ctx context.Context) error {

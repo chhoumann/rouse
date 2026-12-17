@@ -183,6 +183,15 @@ func (h *harness) watch(spec api.WatchSpec) api.Watch {
 	return w
 }
 
+func (h *harness) watchNoVerify(spec api.WatchSpec) api.Watch {
+	h.t.Helper()
+	w, err := h.client.AddWatchWithOptions(context.Background(), spec, api.AddWatchOptions{NoVerify: true})
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return w
+}
+
 func (h *harness) get(id string) api.Watch {
 	h.t.Helper()
 	w, err := h.client.Watch(context.Background(), id)
@@ -740,8 +749,10 @@ watches:
 }
 
 func TestWatchMissingATargetArgIsRejected(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`{"s":"ok"}`)) }))
+	defer srv.Close()
 	h := start(t, "targets:\n  orca: {type: exec, command: [\"true\", --to, \"{{.Args.to}}\"]}\n")
-	spec := api.WatchSpec{Kind: "http.json", Ref: "http://127.0.0.1:1/x", Fields: map[string]string{"s": "s"}, Target: "orca"}
+	spec := api.WatchSpec{Kind: "http.json", Ref: srv.URL + "/x", Fields: map[string]string{"s": "s"}, Target: "orca"}
 	_, err := h.client.AddWatch(context.Background(), spec)
 	var apiErr *api.APIError
 	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusBadRequest || !strings.Contains(apiErr.Message, `"to"`) {
@@ -775,7 +786,7 @@ targets:
 routes:
   - {name: nudge, auth: {type: none}, subject: "{{.subject}}", fields: {x: x}, targets: [a], fold: true}
 `)
-	w := h.watch(api.WatchSpec{Kind: "http.json", Ref: srv.URL, Fields: map[string]string{"s": "s"}, Target: "a", Interval: "1h"})
+	w := h.watchNoVerify(api.WatchSpec{Kind: "http.json", Ref: srv.URL, Fields: map[string]string{"s": "s"}, Target: "a", Interval: "1h"})
 	<-arrived
 	state.Store("B")
 	if code, out := h.post("/hooks/nudge", http.Header{}, fmt.Sprintf(`{"subject":%q}`, w.Subject)); code != http.StatusAccepted || out["nudged"] != 1.0 {
@@ -1171,7 +1182,7 @@ func TestPollErrorEchoingTheURLHidesItsQuery(t *testing.T) {
 			opts := quiet()
 			opts.Log = slog.New(slog.NewTextHandler(&logs, nil))
 			h := startIn(t, t.TempDir(), "targets:\n  a: {type: exec, command: [\"true\"]}\n", opts)
-			w := h.watch(api.WatchSpec{Kind: "http.json", Ref: srv.URL + "/status?id=1&sig=topsecret", Fields: map[string]string{"s": "s"}, Target: "a", Interval: "20ms"})
+			w := h.watchNoVerify(api.WatchSpec{Kind: "http.json", Ref: srv.URL + "/status?id=1&sig=topsecret", Fields: map[string]string{"s": "s"}, Target: "a", Interval: "20ms"})
 			eventually(t, "a failed poll", func() bool { return h.get(w.ID).LastError != "" })
 
 			stored, err := h.d.store.Watch(context.Background(), w.ID)
@@ -2329,5 +2340,552 @@ watches:
 	}
 	if got := strings.Join(ids, " "); got != "carol:1000 alice:1" {
 		t.Fatalf("comments = %q, want %q", got, "carol:1000 alice:1")
+	}
+}
+
+func TestRegistrationVerificationFailsFastAndRedactsSecrets(t *testing.T) {
+	gh := fakegithub.New()
+	defer gh.Close()
+	t.Setenv("GITHUB_TOKEN", "test-token")
+	t.Setenv("ROUSE_TOKEN", "tok")
+
+	var status atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(int(status.Load()))
+		fmt.Fprintf(w, "denied auth=%s url=http://%s%s query=%s", r.Header.Get("Authorization"), r.Host, r.URL, r.URL.RawQuery)
+	}))
+	defer srv.Close()
+
+	h := start(t, fmt.Sprintf("github_api_url: %s\ntargets:\n  a: {type: exec, command: [\"true\"]}\n", gh.URL))
+
+	// Missing GitHub PR fails fast with 422 and is not persisted.
+	_, err := h.client.AddWatch(context.Background(),
+		api.WatchSpec{Kind: "github.pr", Ref: "acme/app#404", Target: "a"})
+	var apiErr *api.APIError
+	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusUnprocessableEntity || !strings.Contains(apiErr.Message, "404") {
+		t.Fatalf("missing PR: err = %v, want 422 mentioning 404", err)
+	}
+
+	// 401 http.json fails fast with 422 and redacts URL query and header secrets.
+	status.Store(http.StatusUnauthorized)
+	_, err = h.client.AddWatch(context.Background(), api.WatchSpec{
+		Kind: "http.json", Ref: srv.URL + "/x?token=q-secret-123",
+		Fields: map[string]string{"s": "s"}, Target: "a",
+		Headers: map[string]string{"Authorization": "Bearer hdr-secret-456"},
+	})
+	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusUnprocessableEntity || !strings.Contains(apiErr.Message, "401") {
+		t.Fatalf("401 http.json: err = %v, want 422 mentioning 401", err)
+	}
+	for _, secret := range []string{"q-secret-123", "hdr-secret-456"} {
+		if strings.Contains(apiErr.Message, secret) {
+			t.Errorf("registration error %q leaked %q", apiErr.Message, secret)
+		}
+	}
+
+	// 500 http.json fails fast with 502.
+	status.Store(http.StatusInternalServerError)
+	_, err = h.client.AddWatch(context.Background(), api.WatchSpec{
+		Kind: "http.json", Ref: srv.URL + "/x", Fields: map[string]string{"s": "s"}, Target: "a",
+	})
+	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusBadGateway || !strings.Contains(apiErr.Message, "500") {
+		t.Fatalf("500 http.json: err = %v, want 502 mentioning 500", err)
+	}
+
+	// Invalid no_verify query param returns 400.
+	body, _ := json.Marshal(api.WatchSpec{Kind: "http.json", Ref: srv.URL + "/x", Fields: map[string]string{"s": "s"}, Target: "a"})
+	req, _ := http.NewRequest("POST", h.base+"/api/v1/watches?no_verify=maybe", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer tok")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("bad no_verify: status = %d, want 400", resp.StatusCode)
+	}
+
+	// None of the failed registrations persisted a watch.
+	watches, err := h.client.Watches(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(watches) != 0 {
+		t.Fatalf("failed registrations persisted %d watch(es): %+v", len(watches), watches)
+	}
+}
+
+// A verified github.repo watch commits its initial durable RepoCursor
+// atomically alongside its baseline snapshot at registration time.
+func TestRegistrationVerificationCommitsInitialRepoCursorAtomically(t *testing.T) {
+	gh := fakegithub.New()
+	defer gh.Close()
+	gh.SetRepo("acme/app", func(*fakegithub.Repo) {})
+	gh.SetIssue("acme/app#1", func(i *fakegithub.Issue) {
+		i.Title = "crash"
+		i.Comments = []fakegithub.Comment{{ID: 1, User: "alice", Body: "hi"}}
+	})
+	h := startGitHub(t, gh)
+
+	w := h.watch(api.WatchSpec{Kind: "github.repo", Ref: "acme/app", Target: "a", Interval: "1h"})
+	cur, err := h.d.store.Cursor(context.Background(), store.WatchStream(w.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(cur) == "{}" || !strings.Contains(string(cur), `"polled":true`) {
+		t.Fatalf("verified github.repo initial cursor = %s, want persisted RepoCursor with polled=true", cur)
+	}
+}
+
+func TestRegistrationVerificationBaselinesWithoutDoublePollAndEmitInitial(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Write([]byte(`{"status":"ok"}`))
+	}))
+	defer srv.Close()
+	agent := newWakeRecorder(t)
+	h := start(t, fmt.Sprintf("targets:\n  agent: {type: webhook, url: %s}\n", agent.srv.URL))
+
+	// Default watch: verifies once, stores baseline, schedules next poll an interval out (no t=0 double-poll).
+	w1 := h.watch(api.WatchSpec{
+		Kind: "http.json", Ref: srv.URL + "/a", Fields: map[string]string{"status": "status"},
+		Target: "agent", Interval: "1h",
+	})
+	if w1.LastPollAt.IsZero() || w1.NextPollAt.Sub(w1.LastPollAt) < 30*time.Minute {
+		t.Fatalf("verified watch schedule: last=%v next=%v", w1.LastPollAt, w1.NextPollAt)
+	}
+	time.Sleep(80 * time.Millisecond)
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("verified watch polled %d times at registration, want 1", got)
+	}
+	if evs := h.events(w1.Subject); len(evs) != 0 {
+		t.Fatalf("silent baseline emitted %v", summaries(evs))
+	}
+
+	// Watch with emit_initial=true: verifies once, commits baseline and emits the initial wake immediately.
+	yes := true
+	w2 := h.watch(api.WatchSpec{
+		Kind: "http.json", Ref: srv.URL + "/b", Fields: map[string]string{"status": "status"},
+		Target: "agent", Interval: "1h", Policy: api.PolicySpec{EmitInitial: &yes},
+	})
+	eventually(t, "initial wake delivered", func() bool { return len(agent.got()) == 1 })
+	if wake := agent.got()[0]; wake.Kind != transition.Initial || wake.WatchID != w2.ID || wake.State["status"] != "ok" {
+		t.Fatalf("initial wake = %+v", wake)
+	}
+	time.Sleep(80 * time.Millisecond)
+	if got := hits.Load(); got != 2 {
+		t.Fatalf("total hits after two verified watches = %d, want 2", got)
+	}
+}
+
+func TestNoVerifyRegistersUnreachableWatchImmediately(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	srv.Close() // closed immediately -> unreachable
+	h := start(t, "targets:\n  a: {type: exec, command: [\"true\"]}\n")
+
+	w := h.watchNoVerify(api.WatchSpec{
+		Kind: "http.json", Ref: srv.URL, Fields: map[string]string{"s": "s"}, Target: "a", Interval: "1h",
+	})
+	stored := h.get(w.ID)
+	if stored.ID != w.ID || stored.Status != "active" {
+		t.Fatalf("no_verify watch = %+v", stored)
+	}
+}
+
+func TestPermanentFailureEmitsSingleErrorWakeBacksOffAndResetsOnRecovery(t *testing.T) {
+	var code atomic.Int32
+	code.Store(http.StatusOK)
+	var polls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		polls.Add(1)
+		c := int(code.Load())
+		if c != http.StatusOK {
+			w.WriteHeader(c)
+			fmt.Fprintf(w, "upstream %d auth=%s url=http://%s%s", c, r.Header.Get("Authorization"), r.Host, r.URL)
+			return
+		}
+		w.Write([]byte(`{"s":"ok"}`))
+	}))
+	defer srv.Close()
+
+	agent := newWakeRecorder(t)
+	opts := quiet()
+	opts.PollBackoffMax = 200 * time.Millisecond
+	h := startIn(t, t.TempDir(), fmt.Sprintf("targets:\n  agent: {type: webhook, url: %s}\n", agent.srv.URL), opts)
+
+	w := h.watch(api.WatchSpec{
+		Kind: "http.json", Ref: srv.URL + "/status?key=url-s3cret", Fields: map[string]string{"s": "s"},
+		Headers: map[string]string{"Authorization": "Bearer hdr-s3cret"},
+		Target:  "agent", Interval: "20ms", Args: map[string]string{"session": "s-err"},
+	})
+
+	// Trigger permanent 404 failure.
+	code.Store(http.StatusNotFound)
+	eventually(t, "single error wake on 404", func() bool { return len(agent.got()) == 1 })
+	wake := agent.got()[0]
+	if wake.Kind != transition.Error || wake.WatchID != w.ID || wake.Subject != w.Subject || wake.Args["session"] != "s-err" {
+		t.Fatalf("error wake = %+v", wake)
+	}
+	if !strings.Contains(wake.Summary, "poll error:") || !strings.Contains(wake.Error, "404") {
+		t.Fatalf("error wake summary=%q error=%q", wake.Summary, wake.Error)
+	}
+	for _, secret := range []string{"url-s3cret", "hdr-s3cret"} {
+		if strings.Contains(wake.Summary, secret) || strings.Contains(wake.Error, secret) {
+			t.Errorf("error wake leaked secret %q: summary=%q error=%q", secret, wake.Summary, wake.Error)
+		}
+	}
+
+	// Wait for at least 3 consecutive failures: backoff must grow and NO second error wake may fire.
+	eventually(t, "multiple failed polls", func() bool {
+		stored, err := h.d.store.Watch(context.Background(), w.ID)
+		return err == nil && stored.ConsecutiveFailures >= 3
+	})
+	stored, err := h.d.store.Watch(context.Background(), w.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gap := stored.NextPollAt.Sub(stored.LastPollAt); gap < 80*time.Millisecond {
+		t.Fatalf("expected exponential backoff >= 80ms after %d failures, got %s", stored.ConsecutiveFailures, gap)
+	}
+	if !stored.ErrorWoken {
+		t.Fatal("ErrorWoken should be true during outage")
+	}
+	if len(agent.got()) != 1 {
+		t.Fatalf("got %d wakes during single outage, want exactly 1", len(agent.got()))
+	}
+
+	// Recover upstream: failure state resets and normal polling resumes.
+	code.Store(http.StatusOK)
+	eventually(t, "watch recovery", func() bool {
+		st, err := h.d.store.Watch(context.Background(), w.ID)
+		return err == nil && st.ConsecutiveFailures == 0 && !st.ErrorWoken && st.LastError == ""
+	})
+
+	// A second distinct permanent outage (410 Gone) emits one new error wake.
+	code.Store(http.StatusGone)
+	eventually(t, "second outage error wake on 410", func() bool { return len(agent.got()) == 2 })
+	if second := agent.got()[1]; second.Kind != transition.Error || !strings.Contains(second.Error, "410") {
+		t.Fatalf("second error wake = %+v", second)
+	}
+}
+
+func TestPermanentAuthAndForbiddenCodesTriggerErrorWake(t *testing.T) {
+	for _, statusCode := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run(fmt.Sprintf("status_%d", statusCode), func(t *testing.T) {
+			var code atomic.Int32
+			code.Store(http.StatusOK)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if c := int(code.Load()); c != http.StatusOK {
+					w.WriteHeader(c)
+					fmt.Fprintf(w, "access denied %d", c)
+					return
+				}
+				w.Write([]byte(`{"s":"ok"}`))
+			}))
+			defer srv.Close()
+
+			agent := newWakeRecorder(t)
+			h := start(t, fmt.Sprintf("targets:\n  agent: {type: webhook, url: %s}\n", agent.srv.URL))
+			w := h.watch(api.WatchSpec{Kind: "http.json", Ref: srv.URL, Fields: map[string]string{"s": "s"}, Target: "agent", Interval: "20ms"})
+
+			code.Store(int32(statusCode))
+			eventually(t, "permanent error wake", func() bool { return len(agent.got()) == 1 })
+			stored, _ := h.d.store.Watch(context.Background(), w.ID)
+			if stored.ConsecutiveFailures < 1 || !stored.ErrorWoken {
+				t.Fatalf("stored = %+v, want consecutive_failures>=1 and error_woken=true", stored)
+			}
+			if got := agent.got()[0]; got.Kind != transition.Error || !strings.Contains(got.Error, fmt.Sprintf("%d", statusCode)) {
+				t.Fatalf("wake = %+v", got)
+			}
+		})
+	}
+}
+
+func TestGitHub401RefreshesTokenBeforeErrorWake(t *testing.T) {
+	var rejectAll atomic.Bool
+	var acceptedTok atomic.Value
+	acceptedTok.Store("tok-old")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if rejectAll.Load() || r.Header.Get("Authorization") != "Bearer "+acceptedTok.Load().(string) {
+			w.WriteHeader(http.StatusUnauthorized)
+			w.Write([]byte(`{"message":"Bad credentials"}`))
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/issues/1") {
+			w.Write([]byte(`{"state":"open","labels":[],"assignees":[]}`))
+			return
+		}
+		w.Write([]byte(`[]`))
+	}))
+	defer srv.Close()
+
+	t.Setenv("GITHUB_TOKEN", "tok-old")
+	agent := newWakeRecorder(t)
+	h := start(t, fmt.Sprintf("github_api_url: %s\ntargets:\n  agent: {type: webhook, url: %s}\n", srv.URL, agent.srv.URL))
+
+	w := h.watch(api.WatchSpec{Kind: "github.issue", Ref: "acme/app#1", Target: "agent", Interval: "20ms"})
+
+	// Rotate token on both server and env: next poll gets 401 on cached tok-old,
+	// refreshes to tok-new, and succeeds without emitting an error wake.
+	acceptedTok.Store("tok-new")
+	t.Setenv("GITHUB_TOKEN", "tok-new")
+	h.polled(w.ID)
+	h.polled(w.ID)
+	if len(agent.got()) != 0 {
+		t.Fatalf("token rotation emitted spurious wakes: %+v", agent.got())
+	}
+
+	// Now reject all tokens -> permanent 401 emits exactly one error wake.
+	rejectAll.Store(true)
+	eventually(t, "permanent 401 error wake", func() bool { return len(agent.got()) == 1 })
+	if wake := agent.got()[0]; wake.Kind != transition.Error || !strings.Contains(wake.Error, "401") {
+		t.Fatalf("wake = %+v", wake)
+	}
+}
+
+func TestTransientFailuresEmitSingleErrorWakeAtThresholdAndReset(t *testing.T) {
+	var failing atomic.Bool
+	var failPolls atomic.Int32
+	allowFifth := make(chan struct{})
+	releaseFifth := sync.OnceFunc(func() { close(allowFifth) })
+	t.Cleanup(releaseFifth)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failing.Load() {
+			if failPolls.Add(1) == int32(DefaultTransientFailureThreshold) {
+				<-allowFifth
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+			w.Write([]byte("internal error"))
+			return
+		}
+		w.Write([]byte(`{"s":"ok"}`))
+	}))
+	defer srv.Close()
+
+	agent := newWakeRecorder(t)
+	opts := quiet()
+	opts.PollBackoffMax = 100 * time.Millisecond
+	h := startIn(t, t.TempDir(), fmt.Sprintf("targets:\n  agent: {type: webhook, url: %s}\n", agent.srv.URL), opts)
+
+	w := h.watch(api.WatchSpec{Kind: "http.json", Ref: srv.URL, Fields: map[string]string{"s": "s"}, Target: "agent", Interval: "40ms"})
+
+	// First N-1 (4) transient 500s must NOT emit an error wake and must stay at
+	// normal interval cadence (no exponential doubling yet).
+	failing.Store(true)
+	eventually(t, "4 transient failures recorded", func() bool {
+		st, err := h.d.store.Watch(context.Background(), w.ID)
+		return err == nil && st.ConsecutiveFailures == DefaultTransientFailureThreshold-1
+	})
+	st, _ := h.d.store.Watch(context.Background(), w.ID)
+	if st.ErrorWoken || len(agent.got()) != 0 {
+		t.Fatalf("emitted error wake before threshold: error_woken=%v wakes=%+v", st.ErrorWoken, agent.got())
+	}
+	if gap := st.NextPollAt.Sub(st.LastPollAt); gap >= 70*time.Millisecond {
+		t.Fatalf("transient failure %d backed off before error wake: gap=%s (want normal ~40ms interval)", st.ConsecutiveFailures, gap)
+	}
+
+	// Failure N (5) emits exactly one error wake and starts exponential backoff;
+	// subsequent failures do not emit a second wake.
+	releaseFifth()
+	eventually(t, "error wake at threshold", func() bool { return len(agent.got()) == 1 })
+	eventually(t, "failure past threshold", func() bool {
+		st, err := h.d.store.Watch(context.Background(), w.ID)
+		return err == nil && st.ConsecutiveFailures >= DefaultTransientFailureThreshold+2
+	})
+	if st, _ := h.d.store.Watch(context.Background(), w.ID); st.NextPollAt.Sub(st.LastPollAt) < 80*time.Millisecond {
+		t.Fatalf("expected backoff >= 80ms after error wake, got %s", st.NextPollAt.Sub(st.LastPollAt))
+	}
+	if len(agent.got()) != 1 {
+		t.Fatalf("got %d wakes during transient outage, want 1", len(agent.got()))
+	}
+	if wake := agent.got()[0]; wake.Kind != transition.Error || !strings.Contains(wake.Error, "500") {
+		t.Fatalf("transient error wake = %+v", wake)
+	}
+
+	// Recovery resets consecutive_failures and error_woken so a later outage wakes once again.
+	failing.Store(false)
+	eventually(t, "recovery from transient outage", func() bool {
+		st, err := h.d.store.Watch(context.Background(), w.ID)
+		return err == nil && st.ConsecutiveFailures == 0 && !st.ErrorWoken
+	})
+	failing.Store(true)
+	eventually(t, "second transient outage wake", func() bool { return len(agent.got()) == 2 })
+}
+
+func TestRateLimitDoesNotTriggerErrorWake(t *testing.T) {
+	for name, respond := range map[string]func(http.ResponseWriter){
+		"429 Too Many Requests": func(w http.ResponseWriter) {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			w.Write([]byte("slow down"))
+		},
+		"403 GitHub rate limit": func(w http.ResponseWriter) {
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.Header().Set("X-RateLimit-Reset", fmt.Sprintf("%d", time.Now().Add(time.Second).Unix()))
+			w.WriteHeader(http.StatusForbidden)
+			w.Write([]byte(`{"message":"API rate limit exceeded"}`))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var limited atomic.Bool
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if limited.Load() {
+					respond(w)
+					return
+				}
+				w.Write([]byte(`{"s":"ok"}`))
+			}))
+			defer srv.Close()
+
+			agent := newWakeRecorder(t)
+			h := start(t, fmt.Sprintf("targets:\n  agent: {type: webhook, url: %s}\n", agent.srv.URL))
+			w := h.watch(api.WatchSpec{Kind: "http.json", Ref: srv.URL, Fields: map[string]string{"s": "s"}, Target: "agent", Interval: "20ms"})
+
+			limited.Store(true)
+			eventually(t, "rate limit recorded", func() bool { return strings.Contains(h.get(w.ID).LastError, "rate limited") })
+			time.Sleep(80 * time.Millisecond)
+
+			stored, err := h.d.store.Watch(context.Background(), w.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stored.ConsecutiveFailures != 0 || stored.ErrorWoken {
+				t.Fatalf("rate limit corrupted failure state: %+v", stored)
+			}
+			if len(agent.got()) != 0 {
+				t.Fatalf("rate limit emitted spurious wake(s): %+v", agent.got())
+			}
+		})
+	}
+}
+
+// An exec target reading {{.State.s}} must deliver kind:"error" wakes cleanly
+// (both with last-known snapshot state and on a --no-verify watch with no
+// snapshot yet) without wedging or head-of-line blocking later transitions.
+func TestErrorWakePreservesStateAndNeverHeadOfLineBlocksExecTarget(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "deliveries.log")
+	hookPath := filepath.Join(dir, "hook.sh")
+	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s|%%s|%%s\\n' \"$1\" \"$2\" \"$3\" >> %q\n", logPath)
+	if err := os.WriteFile(hookPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	readLines := func() []string {
+		data, err := os.ReadFile(logPath)
+		if err != nil || len(data) == 0 {
+			return nil
+		}
+		return strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+	}
+
+	var mu sync.Mutex
+	mode := "ok"
+	val := "a"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		m, v := mode, val
+		mu.Unlock()
+		if r.URL.Path == "/missing" || m == "404" {
+			w.WriteHeader(http.StatusNotFound)
+			w.Write([]byte("not found"))
+			return
+		}
+		fmt.Fprintf(w, `{"s":%q}`, v)
+	}))
+	defer srv.Close()
+
+	h := start(t, fmt.Sprintf(`
+targets:
+  hook:
+    type: exec
+    command: [%q, "{{.Kind}}", "{{.State.s}}", "{{.Summary}}"]
+`, hookPath))
+
+	// (a) Post-baseline watch: a -> b, then 404 error (carries last state "b"),
+	// then recovery to c (b -> c delivers with zero head-of-line blocking).
+	w1 := h.watch(api.WatchSpec{Kind: "http.json", Ref: srv.URL + "/live", Fields: map[string]string{"s": "s"}, Target: "hook", Interval: "20ms"})
+	mu.Lock()
+	val = "b"
+	mu.Unlock()
+	eventually(t, "a -> b delivered", func() bool { return len(readLines()) == 1 })
+	if line := readLines()[0]; !strings.HasPrefix(line, "substantive|b|") {
+		t.Fatalf("first delivery = %q, want substantive|b|...", line)
+	}
+
+	mu.Lock()
+	mode = "404"
+	mu.Unlock()
+	eventually(t, "404 error wake delivered with preserved state b", func() bool { return len(readLines()) == 2 })
+	if line := readLines()[1]; !strings.HasPrefix(line, "error|b|") || !strings.Contains(line, "poll error:") {
+		t.Fatalf("error delivery = %q, want error|b|...poll error:...", line)
+	}
+
+	mu.Lock()
+	mode, val = "ok", "c"
+	mu.Unlock()
+	eventually(t, "recovery b -> c delivered without head-of-line block", func() bool { return len(readLines()) == 3 })
+	if line := readLines()[2]; !strings.HasPrefix(line, "substantive|c|") || !strings.Contains(line, "s b -> c") {
+		t.Fatalf("recovery delivery = %q, want substantive|c|...s b -> c", line)
+	}
+	_ = w1
+
+	// (b) --no-verify watch failing 404 on poll #1 (no snapshot yet):
+	// kind:"error" wake still renders cleanly with "" for {{.State.s}} and does
+	// not get stuck pending/dead in the outbox.
+	h.watchNoVerify(api.WatchSpec{Kind: "http.json", Ref: srv.URL + "/missing", Fields: map[string]string{"s": "s"}, Target: "hook", Interval: "20ms"})
+	eventually(t, "no-verify 404 error wake delivered", func() bool { return len(readLines()) == 4 })
+	if line := readLines()[3]; !strings.HasPrefix(line, "error||") || !strings.Contains(line, "poll error:") {
+		t.Fatalf("no-verify error delivery = %q, want error||...poll error:...", line)
+	}
+
+	pending, err := h.client.Outbox(context.Background(), "pending", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dead, err := h.client.Outbox(context.Background(), "dead", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 0 || len(dead) != 0 {
+		t.Fatalf("outbox left stuck rows: pending=%+v dead=%+v", pending, dead)
+	}
+}
+
+func TestRegistrationVerificationCancelsOnDaemonShutdown(t *testing.T) {
+	arrived := make(chan struct{}, 1)
+	release := make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseOnce)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case arrived <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer srv.Close()
+
+	h := start(t, "targets:\n  a: {type: exec, command: [\"true\"]}\n")
+	regErr := make(chan error, 1)
+	go func() {
+		_, err := h.client.AddWatch(context.Background(),
+			api.WatchSpec{Kind: "http.json", Ref: srv.URL, Fields: map[string]string{"s": "s"}, Target: "a"})
+		regErr <- err
+	}()
+	<-arrived
+
+	started := time.Now()
+	h.stop()
+	if elapsed := time.Since(started); elapsed > 3*time.Second {
+		t.Fatalf("daemon shutdown waited %s for in-flight verification poll", elapsed)
+	}
+	if err := <-regErr; err == nil {
+		t.Fatal("registration succeeded despite daemon shutdown during verification")
 	}
 }

@@ -51,6 +51,7 @@ Watch options:
   --complete-when f=a,b stop once field f is a or b (repeatable)
   --field name=path     http: field to extract, a dot path into the response (repeatable)
   --header 'K: V'       http: request header, sent as written (repeatable)
+  --no-verify           skip the initial poll and register immediately
   --json                print the API response as JSON
 
 Client commands reach the daemon over $ROUSE_SOCKET (default ~/.rouse/rouse.sock),

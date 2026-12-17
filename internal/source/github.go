@@ -85,15 +85,16 @@ type GitHub struct {
 // perPage is GitHub's maximum page size.
 const perPage = 100
 
-func (g *GitHub) header(ctx context.Context) http.Header {
+func (g *GitHub) header(ctx context.Context) (http.Header, string) {
 	h := http.Header{}
 	h.Set("Accept", "application/vnd.github+json")
 	h.Set("X-GitHub-Api-Version", "2022-11-28")
 	h.Set("User-Agent", "rouse")
-	if tok := g.Token.Get(ctx); tok != "" {
+	tok := g.Token.Get(ctx)
+	if tok != "" {
 		h.Set("Authorization", "Bearer "+tok)
 	}
-	return h
+	return h, tok
 }
 
 func (g *GitHub) repoURL(r Ref, format string, args ...any) string {
@@ -131,6 +132,7 @@ type poll struct {
 	cancel context.CancelFunc
 	cache  *Cache
 	header http.Header
+	token  string
 
 	mu    sync.Mutex
 	fresh bool
@@ -148,7 +150,7 @@ func (g *GitHub) start(ctx context.Context, cache *Cache) *poll {
 		cancel()
 		return p
 	}
-	p.header = g.header(pctx)
+	p.header, p.token = g.header(pctx)
 	return p
 }
 
@@ -327,7 +329,7 @@ func (p *poll) note(fresh bool, err error) {
 	case isRL:
 		err = p.g.limit(rl)
 	case errors.As(err, &se) && se.Code == http.StatusUnauthorized:
-		p.g.Token.Reset()
+		p.g.Token.ResetIf(p.token)
 	}
 	p.mu.Lock()
 	p.fresh = p.fresh || fresh
@@ -913,9 +915,10 @@ func sortedAny(list []string) []any {
 type Token struct {
 	Now func() time.Time
 
-	mu      sync.Mutex
-	token   string
-	retryAt time.Time
+	mu       sync.Mutex
+	token    string
+	rejected string
+	retryAt  time.Time
 }
 
 const tokenRetry = time.Minute
@@ -943,7 +946,27 @@ func (t *Token) Get(ctx context.Context) string {
 func (t *Token) Reset() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.token, t.retryAt = "", time.Time{}
+	t.rejected, t.token, t.retryAt = t.token, "", time.Time{}
+}
+
+// ResetIf clears the cached token only when it still matches failed, so a
+// concurrent 401 from an older token never wipes a freshly resolved one.
+func (t *Token) ResetIf(failed string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.token == failed {
+		t.rejected, t.token, t.retryAt = failed, "", time.Time{}
+	}
+}
+
+// Refresh resolves a token after a 401 reset and reports whether a different
+// non-empty token is now available.
+func (t *Token) Refresh(ctx context.Context) bool {
+	t.mu.Lock()
+	rejected := t.rejected
+	t.mu.Unlock()
+	next := t.Get(ctx)
+	return next != "" && next != rejected
 }
 
 func resolveToken(ctx context.Context) string {

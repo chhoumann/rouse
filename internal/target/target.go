@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -107,7 +108,7 @@ func New(name string, cfg Config) (*Target, error) {
 	var err error
 	switch cfg.Type {
 	case "exec":
-		t.deliver, t.argv, err = execTarget(cfg)
+		t.deliver, t.argv, err = execTarget(name, cfg)
 	case "webhook":
 		t.deliver, err = webhookTarget(cfg)
 	default:
@@ -125,12 +126,16 @@ func New(name string, cfg Config) (*Target, error) {
 // placeholders for the keys each template reads so runtime-only lookups do not
 // fail or short-circuit before .Args is checked.
 func (t *Target) ValidateArgs(args map[string]string) error {
-	for i, tmpl := range t.argv {
+	return validateArgs(t.Name, t.argv, args)
+}
+
+func validateArgs(name string, argv []*template.Template, args map[string]string) error {
+	for i, tmpl := range argv {
 		dummy := statePlaceholder(tmpl.Tree.Root)
 		data := Envelope{Args: args, Transition: transition.Transition{State: dummy, Before: dummy}}
 		if err := tmpl.Execute(io.Discard, data); err != nil &&
 			(strings.Contains(err.Error(), "map has no entry for key") || strings.Contains(err.Error(), "can't evaluate field")) {
-			return fmt.Errorf("target %s: command[%d]: %w", t.Name, i, err)
+			return fmt.Errorf("target %s: command[%d]: %w", name, i, err)
 		}
 	}
 	return nil
@@ -226,7 +231,119 @@ func (t *Target) Deliver(ctx context.Context, env Envelope) error {
 	return t.deliver(ctx, payload, env)
 }
 
-func execTarget(cfg Config) (func(context.Context, []byte, Envelope) error, []*template.Template, error) {
+// errorRenderEnvelope returns a shallow copy of env whose State and Before
+// maps preserve every existing key while filling missing keys referenced by
+// root with "" so kind:"error" deliveries render empty strings instead of
+// failing with missingkey=error or printing "<no value>".
+func errorRenderEnvelope(env Envelope, root *parse.ListNode) Envelope {
+	env.State = fillMissingState(env.State, root, "State")
+	env.Before = fillMissingState(env.Before, root, "Before")
+	return env
+}
+
+func fillMissingState(existing map[string]any, root *parse.ListNode, field string) map[string]any {
+	out := maps.Clone(existing)
+	if root == nil {
+		return out
+	}
+	ensureMap := func() map[string]any {
+		if out == nil {
+			out = map[string]any{}
+		}
+		return out
+	}
+	var addPath func(dst map[string]any, parts []string)
+	addPath = func(dst map[string]any, parts []string) {
+		if len(parts) == 0 {
+			return
+		}
+		k := parts[0]
+		if len(parts) == 1 {
+			if _, exists := dst[k]; !exists {
+				dst[k] = ""
+			}
+			return
+		}
+		existingVal, exists := dst[k]
+		if exists {
+			sub, ok := existingVal.(map[string]any)
+			if !ok {
+				return
+			}
+			cloned := maps.Clone(sub)
+			dst[k] = cloned
+			addPath(cloned, parts[1:])
+			return
+		}
+		sub := map[string]any{}
+		dst[k] = sub
+		addPath(sub, parts[1:])
+	}
+	bound := map[string]bool{}
+	var walk func(parse.Node)
+	walkBranch := func(b parse.BranchNode) {
+		walk(b.Pipe)
+		walk(b.List)
+		if b.ElseList != nil {
+			walk(b.ElseList)
+		}
+	}
+	walk = func(n parse.Node) {
+		switch n := n.(type) {
+		case *parse.ListNode:
+			for _, child := range n.Nodes {
+				walk(child)
+			}
+		case *parse.ActionNode:
+			walk(n.Pipe)
+		case *parse.PipeNode:
+			if len(n.Decl) == 1 && len(n.Cmds) == 1 && len(n.Cmds[0].Args) == 1 {
+				if fn, ok := n.Cmds[0].Args[0].(*parse.FieldNode); ok && len(fn.Ident) == 1 && fn.Ident[0] == field {
+					bound[n.Decl[0].Ident[0]] = true
+				}
+			}
+			for _, cmd := range n.Cmds {
+				walk(cmd)
+			}
+		case *parse.CommandNode:
+			for _, arg := range n.Args {
+				walk(arg)
+			}
+		case *parse.IfNode:
+			walkBranch(n.BranchNode)
+		case *parse.RangeNode:
+			walkBranch(n.BranchNode)
+		case *parse.WithNode:
+			walkBranch(n.BranchNode)
+		case *parse.FieldNode:
+			if len(n.Ident) >= 2 && n.Ident[0] == field {
+				addPath(ensureMap(), n.Ident[1:])
+			}
+		case *parse.VariableNode:
+			if len(n.Ident) >= 2 && bound[n.Ident[0]] {
+				addPath(ensureMap(), n.Ident[1:])
+			}
+		case *parse.ChainNode:
+			walk(n.Node)
+			if len(n.Field) >= 1 {
+				switch inner := n.Node.(type) {
+				case *parse.FieldNode:
+					if len(inner.Ident) == 1 && inner.Ident[0] == field {
+						addPath(ensureMap(), n.Field)
+					}
+				case *parse.VariableNode:
+					if len(inner.Ident) == 1 && bound[inner.Ident[0]] {
+						addPath(ensureMap(), n.Field)
+					}
+				}
+			}
+		}
+	}
+	walk(root)
+	return out
+}
+
+func execTarget(name string, cfg Config) (func(context.Context, []byte, Envelope) error, []*template.Template, error) {
 	if len(cfg.Command) == 0 {
 		return nil, nil, errors.New("exec needs command")
 	}
@@ -234,6 +351,7 @@ func execTarget(cfg Config) (func(context.Context, []byte, Envelope) error, []*t
 		return nil, nil, errors.New("command[0] must be a literal program, not a template")
 	}
 	argv := make([]*template.Template, len(cfg.Command))
+	errorArgv := make([]*template.Template, len(cfg.Command))
 	for i, arg := range cfg.Command {
 		tmpl, err := template.New("arg").Option("missingkey=error").Parse(arg)
 		if err != nil {
@@ -243,18 +361,29 @@ func execTarget(cfg Config) (func(context.Context, []byte, Envelope) error, []*t
 		if err != nil {
 			return nil, nil, fmt.Errorf("command[%d]: %w", i, err)
 		}
+		clone.Option("missingkey=zero")
 		dummy := statePlaceholder(tmpl.Tree.Root)
 		data := Envelope{Transition: transition.Transition{State: dummy, Before: dummy}}
-		if err := clone.Option("missingkey=zero").Execute(io.Discard, data); err != nil && strings.Contains(err.Error(), "can't evaluate field") {
+		if err := clone.Execute(io.Discard, data); err != nil && strings.Contains(err.Error(), "can't evaluate field") {
 			return nil, nil, fmt.Errorf("command[%d]: %w", i, err)
 		}
 		argv[i] = tmpl
+		errorArgv[i] = clone
 	}
 	deliver := func(ctx context.Context, payload []byte, env Envelope) error {
+		if env.Kind == transition.Error {
+			if err := validateArgs(name, argv, env.Args); err != nil {
+				return err
+			}
+		}
 		args := make([]string, len(argv))
 		for i, tmpl := range argv {
 			var b strings.Builder
-			if err := tmpl.Execute(&b, env); err != nil {
+			if env.Kind == transition.Error {
+				if err := errorArgv[i].Execute(&b, errorRenderEnvelope(env, tmpl.Tree.Root)); err != nil {
+					return fmt.Errorf("command[%d]: %w", i, err)
+				}
+			} else if err := tmpl.Execute(&b, env); err != nil {
 				return fmt.Errorf("command[%d]: %w", i, err)
 			}
 			args[i] = noNUL(b.String())

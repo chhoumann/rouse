@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/chhoumann/rouse/internal/api"
+	"github.com/chhoumann/rouse/internal/redact"
 	"github.com/chhoumann/rouse/internal/source"
 	"github.com/chhoumann/rouse/internal/store"
 	"github.com/chhoumann/rouse/internal/transition"
@@ -279,11 +280,23 @@ func (d *Daemon) apiStatus(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// toAPIWatch decodes a stored watch for API responses, masking http.json URL
+// credentials and header values while leaving the stored SQLite spec untouched.
 func (d *Daemon) toAPIWatch(w store.Watch) (api.Watch, error) {
 	var spec api.WatchSpec
 	if err := json.Unmarshal(w.Spec, &spec); err != nil {
 		d.log.Error("corrupt watch spec", "watch", w.ID, "err", err)
 		return api.Watch{}, fmt.Errorf("watch %s: corrupt spec: %w", w.ID, err)
+	}
+	if spec.Kind == "http.json" {
+		spec.Ref = redact.URL(spec.Ref)
+		if len(spec.Headers) > 0 {
+			masked := make(map[string]string, len(spec.Headers))
+			for k := range spec.Headers {
+				masked[k] = "[redacted]"
+			}
+			spec.Headers = masked
+		}
 	}
 	return api.Watch{ID: w.ID, Subject: w.Subject, Status: w.Status, Origin: w.Origin, Spec: spec,
 		NextPollAt: w.NextPollAt, LastPollAt: w.LastPollAt, LastError: w.LastError, CreatedAt: w.CreatedAt}, nil

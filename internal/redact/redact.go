@@ -1,4 +1,4 @@
-// Package redact keeps credentials out of subjects, logs and stored errors.
+// Package redact keeps credentials out of subjects, API responses, logs and stored errors.
 package redact
 
 import (
@@ -15,7 +15,7 @@ import (
 // fragment. A dropped query reads "?redacted".
 func URL(raw string) string {
 	u, err := url.Parse(raw)
-	if err != nil {
+	if err != nil || u.Opaque != "" {
 		return "<invalid url>"
 	}
 	u.User, u.Fragment, u.RawFragment = nil, "", ""

@@ -9,10 +9,17 @@ import (
 func TestURLRedactsCredentials(t *testing.T) {
 	cases := map[string]string{
 		"https://user:pass@example.com/hook?key=secret&a=1#frag": "https://example.com/hook?redacted",
+		"https://user@example.com/hook":                          "https://example.com/hook",
+		"https://:pass@example.com/hook":                         "https://example.com/hook",
+		"https://user:p@ss@example.com/hook?sig=secret&flag":     "https://example.com/hook?redacted",
 		"https://example.com/hook?flag":                          "https://example.com/hook?redacted",
 		"https://example.com/hook?":                              "https://example.com/hook?redacted",
+		"https://example.com/hook#secret":                        "https://example.com/hook",
 		"https://example.com/hook":                               "https://example.com/hook",
 		"://bad":                                                 "<invalid url>",
+		"http://user:pass@bad host/path?k=v":                     "<invalid url>",
+		"https:user:pass@example.com/hook?k=v":                   "<invalid url>",
+		"user:pass@example.com/hook":                             "<invalid url>",
 	}
 	for in, want := range cases {
 		if got := URL(in); got != want {

@@ -46,6 +46,12 @@ func newRecorder(t *testing.T) *recorder {
 	return r
 }
 
+func (r *recorder) count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.got)
+}
+
 type rig struct {
 	t   *testing.T
 	s   *store.Store
@@ -87,13 +93,13 @@ func TestCoalescedRetryKeepsTheBacklogsBackoff(t *testing.T) {
 	r := newRig(t, time.Minute)
 	r.enqueue("firing")
 	for range 4 {
-		r.w.DeliverOne(ctx)
-		next, _, _ := r.s.NextAttemptAt(ctx)
+		r.w.DeliverOne(ctx, "bot")
+		next, _, _ := r.s.NextAttemptAt(ctx, "bot")
 		r.now = next
 	}
 	r.enqueue("resolved")
-	r.w.DeliverOne(ctx)
-	next, _, _ := r.s.NextAttemptAt(ctx)
+	r.w.DeliverOne(ctx, "bot")
+	next, _, _ := r.s.NextAttemptAt(ctx, "bot")
 	if wait := next.Sub(r.now); wait < 8*time.Minute {
 		t.Fatalf("after the 5th failure the backlog waits %s, want at least half of 16m: a new row reset the backoff", wait)
 	}
@@ -104,12 +110,12 @@ func TestWorkerRetriesThenCoalescesBacklog(t *testing.T) {
 	s, rec, w, enqueue := r.s, r.rec, r.w, r.enqueue
 
 	enqueue("firing")
-	if ok, err := w.DeliverOne(ctx); !ok || err != nil {
+	if ok, err := w.DeliverOne(ctx, "bot"); !ok || err != nil {
 		t.Fatalf("first attempt: claimed=%v err=%v", ok, err)
 	}
 	enqueue("resolved")
 	enqueue("firing")
-	if ok, _ := w.DeliverOne(ctx); ok {
+	if ok, _ := w.DeliverOne(ctx, "bot"); ok {
 		t.Fatal("delivered during backoff")
 	}
 
@@ -117,10 +123,10 @@ func TestWorkerRetriesThenCoalescesBacklog(t *testing.T) {
 	rec.up = true
 	rec.mu.Unlock()
 	r.now = r.now.Add(time.Second)
-	if ok, err := w.DeliverOne(ctx); !ok || err != nil {
+	if ok, err := w.DeliverOne(ctx, "bot"); !ok || err != nil {
 		t.Fatalf("after recovery: claimed=%v err=%v", ok, err)
 	}
-	if ok, _ := w.DeliverOne(ctx); ok {
+	if ok, _ := w.DeliverOne(ctx, "bot"); ok {
 		t.Fatal("a second delivery followed the coalesced one")
 	}
 	if len(rec.got) != 1 {
@@ -161,9 +167,177 @@ func TestUnknownTargetGoesDead(t *testing.T) {
 		},
 	}}})
 	w := &Worker{Store: s, Targets: map[string]*target.Target{}, Now: time.Now, BackoffBase: time.Second, BackoffMax: time.Minute, Log: slog.New(slog.DiscardHandler)}
-	w.DeliverOne(ctx)
-	if dead, _ := s.Outbox(ctx, store.Dead, 10); len(dead) != 1 {
-		t.Fatal("a wake for an unconfigured target did not go dead")
+	if ok, err := w.DeliverOne(ctx, "gone"); !ok || err != nil {
+		t.Fatalf("DeliverOne(gone): ok=%v err=%v", ok, err)
+	}
+	dead, _ := s.Outbox(ctx, store.Dead, 10)
+	if len(dead) != 1 || dead[0].LastError != `no target named "gone" in config` {
+		t.Fatalf("dead = %+v, want 1 row with unknown target error", dead)
+	}
+}
+
+func TestWorkerRunDeadLettersUnknownTargetsWithEmptyTargets(t *testing.T) {
+	s, err := store.Open(filepath.Join(t.TempDir(), "rouse.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Now()
+	if _, err := s.Apply(ctx, now, store.Batch{Updates: []store.Update{{
+		Stream: "x", Subject: "x", Targets: []string{"gone"},
+		Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
+			return transition.Evaluate(prev, transition.Observation{"v": 1}, transition.Policy{EmitInitial: true}, now)
+		},
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+	w := &Worker{Store: s, Targets: map[string]*target.Target{}, Log: slog.New(slog.DiscardHandler)}
+	rctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		w.Run(rctx)
+		close(done)
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		dead, _ := s.Outbox(ctx, store.Dead, 10)
+		if len(dead) == 1 {
+			// Also test manual Retry + Notify dead-letters again cleanly.
+			if err := s.Retry(ctx, dead[0].ID, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			w.Notify()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for unknown target row to go dead")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	for {
+		dead, _ := s.Outbox(ctx, store.Dead, 10)
+		if len(dead) == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for retried unknown target row to go dead again")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Worker.Run did not exit on cancel with empty Targets")
+	}
+}
+
+func TestPerTargetWorkersIsolateHeadOfLineBlocking(t *testing.T) {
+	startedA, unblockA := make(chan struct{}), make(chan struct{})
+	deliveredA := make(chan target.Envelope, 1)
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var env target.Envelope
+		json.NewDecoder(r.Body).Decode(&env)
+		close(startedA)
+		<-unblockA
+		deliveredA <- env
+	}))
+	defer srvA.Close()
+	var unblockOnce sync.Once
+	releaseA := func() { unblockOnce.Do(func() { close(unblockA) }) }
+	defer releaseA()
+
+	deliveredB := make(chan target.Envelope, 1)
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var env target.Envelope
+		json.NewDecoder(r.Body).Decode(&env)
+		deliveredB <- env
+	}))
+	defer srvB.Close()
+
+	s, err := store.Open(filepath.Join(t.TempDir(), "rouse.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	targetA, err := target.New("a", target.Config{Type: "webhook", URL: srvA.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetB, err := target.New("b", target.Config{Type: "webhook", URL: srvB.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	if _, err := s.Apply(ctx, now, store.Batch{Updates: []store.Update{{
+		Stream: "s1", Subject: "s1", Targets: []string{"a", "b"},
+		Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
+			return transition.Evaluate(prev, transition.Observation{"v": 1}, transition.Policy{EmitInitial: true}, now)
+		},
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+
+	w := &Worker{
+		Store:   s,
+		Targets: map[string]*target.Target{"a": targetA, "b": targetB},
+		Log:     slog.New(slog.DiscardHandler),
+	}
+	rctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		w.Run(rctx)
+		close(done)
+	}()
+
+	// Wait for target A to enter Deliver and block.
+	select {
+	case <-startedA:
+	case <-time.After(5 * time.Second):
+		t.Fatal("target A never started delivery")
+	}
+
+	// Target B must deliver promptly while target A is still blocked.
+	select {
+	case env := <-deliveredB:
+		if env.Subject != "s1" || env.Target != "b" {
+			t.Fatalf("unexpected B envelope: %+v", env)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("target B was blocked by target A")
+	}
+
+	// Unblock target A and verify it completes too.
+	releaseA()
+	select {
+	case env := <-deliveredA:
+		if env.Subject != "s1" || env.Target != "a" {
+			t.Fatalf("unexpected A envelope: %+v", env)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("target A did not complete after unblock")
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		rows, _ := s.Outbox(ctx, store.Delivered, 10)
+		if len(rows) == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected 2 delivered rows, got %d", len(rows))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Worker.Run did not exit cleanly")
 	}
 }
 
@@ -204,7 +378,7 @@ func TestDeliverOneReleasesClaimOnCancel(t *testing.T) {
 	cctx, cancel := context.WithCancel(ctx)
 	done := make(chan error, 1)
 	go func() {
-		_, err := w.DeliverOne(cctx)
+		_, err := w.DeliverOne(cctx, "slow")
 		done <- err
 	}()
 	<-started
@@ -220,7 +394,7 @@ func TestDeliverOneReleasesClaimOnCancel(t *testing.T) {
 	if pending[0].Attempts != 0 || pending[0].LastError != "" {
 		t.Fatalf("released row = %+v, want attempts=0 and empty last_error", pending[0])
 	}
-	claim, err := s.Claim(ctx, now, time.Minute, func(string) bool { return false })
+	claim, err := s.Claim(ctx, "slow", now, false)
 	if err != nil || claim == nil {
 		t.Fatalf("released row not immediately claimable at now: claim=%+v err=%v", claim, err)
 	}
@@ -249,10 +423,16 @@ func TestZeroValueWorkerIsSafe(t *testing.T) {
 	}
 
 	w := &Worker{Store: s, Targets: map[string]*target.Target{"bot": bot}}
+	// Notify on zero-value Worker before Run must not panic or block.
+	w.Notify()
+	w.Notify()
 	if d := w.backoff(1); d <= 0 {
 		t.Fatalf("zero-value worker backoff = %s, want > 0", d)
 	}
-	if ok, err := w.DeliverOne(ctx); !ok || err != nil {
+	if ok, err := w.DeliverOne(ctx, "bot"); !ok || err != nil {
 		t.Fatalf("zero-value worker DeliverOne: ok=%v err=%v", ok, err)
+	}
+	if rec.count() != 1 {
+		t.Fatalf("got %d deliveries, want 1", rec.count())
 	}
 }

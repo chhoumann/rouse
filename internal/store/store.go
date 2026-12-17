@@ -115,6 +115,14 @@ CREATE TABLE outbox (
 CREATE INDEX outbox_due ON outbox(status, next_attempt_at);
 CREATE INDEX outbox_group ON outbox(stream, target, id);
 CREATE INDEX outbox_lease ON outbox(lease_token) WHERE lease_token != '';
+`, `
+DROP INDEX IF EXISTS outbox_lease;
+DROP INDEX IF EXISTS outbox_due;
+DROP INDEX IF EXISTS outbox_group;
+ALTER TABLE outbox DROP COLUMN lease_until;
+ALTER TABLE outbox DROP COLUMN lease_token;
+CREATE INDEX outbox_due ON outbox(status, target, next_attempt_at);
+CREATE INDEX outbox_group ON outbox(stream, target, status, id);
 `}
 
 func (s *Store) migrate(ctx context.Context) error {

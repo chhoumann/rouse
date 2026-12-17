@@ -328,3 +328,123 @@ func TestOpenRejectsNewerSchemaVersionWithoutDowngrading(t *testing.T) {
 		t.Fatalf("user_version = %d, want 99 (Open downgraded it)", version)
 	}
 }
+
+func TestOpenMigratesV1ToV2PreservingRows(t *testing.T) {
+	path := tempDB(t)
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed a real v1 database using migrations[0] and user_version = 1.
+	if _, err := raw.Exec(migrations[0]); err != nil {
+		raw.Close()
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`PRAGMA user_version = 1`); err != nil {
+		raw.Close()
+		t.Fatal(err)
+	}
+	for i, st := range []string{Pending, Delivering, Delivered, Dead} {
+		id := i + 1
+		if _, err := raw.Exec(`INSERT INTO events (id, stream, subject, kind, summary, transition, created_at) VALUES (?, 's', 'sub', 'substantive', ?, '{"kind":"substantive","state":{}}', 100)`,
+			id, "ev-"+st); err != nil {
+			raw.Close()
+			t.Fatal(err)
+		}
+		leaseUntil, leaseToken, lastErr, deliveredAt := int64(0), "", "", int64(0)
+		if st == Delivering {
+			leaseUntil, leaseToken = 999999, "tok-abc"
+		}
+		if st == Dead {
+			lastErr = "boom"
+		}
+		if st == Delivered {
+			deliveredAt = 200
+		}
+		if _, err := raw.Exec(`INSERT INTO outbox (id, event_id, stream, target, args, status, attempts, next_attempt_at, lease_until, lease_token, last_error, created_at, delivered_at)
+			VALUES (?, ?, 's', 'bot', '{"k":"v"}', ?, 1, 150, ?, ?, ?, 100, ?)`,
+			id, id, st, leaseUntil, leaseToken, lastErr, deliveredAt); err != nil {
+			raw.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s := open(t, path)
+
+	var version int
+	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != 2 {
+		t.Fatalf("user_version = %d, want 2", version)
+	}
+
+	// Verify lease_until and lease_token columns are gone.
+	colRows, err := s.db.Query(`PRAGMA table_info(outbox)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer colRows.Close()
+	cols := map[string]bool{}
+	for colRows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := colRows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			t.Fatal(err)
+		}
+		cols[name] = true
+	}
+	for _, dropped := range []string{"lease_until", "lease_token"} {
+		if cols[dropped] {
+			t.Fatalf("column %s still exists after migration 2", dropped)
+		}
+	}
+
+	// Verify outbox_lease index is gone and new indexes exist.
+	var leaseIdx int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'outbox_lease'`).Scan(&leaseIdx); err != nil {
+		t.Fatal(err)
+	}
+	if leaseIdx != 0 {
+		t.Fatal("outbox_lease index still exists after migration 2")
+	}
+	for _, idx := range []string{"outbox_due", "outbox_group"} {
+		var n int
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?`, idx).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != 1 {
+			t.Fatalf("index %s missing after migration 2", idx)
+		}
+	}
+
+	// Verify all four rows survived intact.
+	outboxRows, err := s.Outbox(ctx, "", 10)
+	if err != nil || len(outboxRows) != 4 {
+		t.Fatalf("outbox rows after migration = %+v (err %v), want 4", outboxRows, err)
+	}
+	byStatus := map[string]OutboxRow{}
+	for _, r := range outboxRows {
+		byStatus[r.Status] = r
+	}
+	for _, st := range []string{Pending, Delivering, Delivered, Dead} {
+		r, ok := byStatus[st]
+		if !ok {
+			t.Fatalf("missing row with status %s after migration", st)
+		}
+		if r.Summary != "ev-"+st || r.Args["k"] != "v" || r.Attempts != 1 {
+			t.Fatalf("migrated %s row corrupted: %+v", st, r)
+		}
+	}
+	if byStatus[Dead].LastError != "boom" {
+		t.Fatalf("dead row last_error = %q, want boom", byStatus[Dead].LastError)
+	}
+	if byStatus[Delivered].DeliveredAt.IsZero() {
+		t.Fatalf("delivered row lost delivered_at: %+v", byStatus[Delivered])
+	}
+}

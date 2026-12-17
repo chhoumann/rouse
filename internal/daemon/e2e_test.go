@@ -1740,7 +1740,7 @@ func TestFailedRepoPollStillReportsTheChangeLater(t *testing.T) {
 }
 
 // A daemon starting after a crash recovers any outbox rows left delivering
-// immediately instead of waiting for their lease to expire.
+// immediately on startup.
 func TestRestartRecoversOrphanedDeliveringRowsImmediately(t *testing.T) {
 	bot := newWakeRecorder(t)
 	bot.setDown(true)
@@ -1762,7 +1762,7 @@ routes:
 	})
 	h.stop()
 
-	// Simulate a prior process crashing mid-delivery with a long unexpired lease.
+	// Simulate a prior process crashing mid-delivery.
 	s, err := store.Open(filepath.Join(dir, "rouse.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -1771,7 +1771,7 @@ routes:
 		s.Close()
 		t.Fatal(err)
 	}
-	claim, err := s.Claim(context.Background(), time.Now(), 10*time.Hour, func(string) bool { return false })
+	claim, err := s.Claim(context.Background(), "bot", time.Now(), false)
 	if err != nil || claim == nil {
 		s.Close()
 		t.Fatalf("claim for crash simulation: claim=%+v err=%v", claim, err)

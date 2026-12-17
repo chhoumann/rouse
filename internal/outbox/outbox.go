@@ -1,5 +1,5 @@
-// Package outbox delivers queued wakes to targets with retries, leases and
-// per-subject coalescing.
+// Package outbox delivers queued wakes to targets with per-target workers,
+// retries and per-subject coalescing.
 package outbox
 
 import (
@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/chhoumann/rouse/internal/store"
@@ -14,7 +16,7 @@ import (
 	"github.com/chhoumann/rouse/internal/transition"
 )
 
-// Worker drains the outbox. Run one per database.
+// Worker drains the outbox with one goroutine per target. Run one per database.
 type Worker struct {
 	Store   *store.Store
 	Targets map[string]*target.Target
@@ -22,8 +24,11 @@ type Worker struct {
 	// Backoff after the nth failure is BackoffBase * 2^(n-1), capped at
 	// BackoffMax, with jitter down to half.
 	BackoffBase, BackoffMax time.Duration
-	Wake                    <-chan struct{}
 	Log                     *slog.Logger
+
+	mu        sync.Mutex
+	wakeCh    map[string]chan struct{}
+	unknownCh chan struct{}
 }
 
 const (
@@ -45,19 +50,106 @@ func (w *Worker) log() *slog.Logger {
 	return slog.Default()
 }
 
+func (w *Worker) targetNames() []string {
+	names := make([]string, 0, len(w.Targets))
+	for name := range w.Targets {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names
+}
+
+func (w *Worker) initChansLocked() {
+	if w.wakeCh == nil {
+		w.wakeCh = make(map[string]chan struct{}, len(w.Targets))
+	}
+	for name := range w.Targets {
+		if w.wakeCh[name] == nil {
+			w.wakeCh[name] = make(chan struct{}, 1)
+		}
+	}
+	if w.unknownCh == nil {
+		w.unknownCh = make(chan struct{}, 1)
+	}
+}
+
+// Notify wakes every target worker without blocking.
+func (w *Worker) Notify() {
+	w.mu.Lock()
+	w.initChansLocked()
+	for _, ch := range w.wakeCh {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	select {
+	case w.unknownCh <- struct{}{}:
+	default:
+	}
+	w.mu.Unlock()
+}
+
 func (w *Worker) Run(ctx context.Context) {
+	names := w.targetNames()
+
+	w.mu.Lock()
+	w.initChansLocked()
+	chans := make(map[string]chan struct{}, len(names))
+	for _, name := range names {
+		chans[name] = w.wakeCh[name]
+	}
+	unknownCh := w.unknownCh
+	w.mu.Unlock()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		w.reapUnknownLoop(ctx, names, unknownCh)
+	}()
+
+	for _, name := range names {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			w.runTarget(ctx, name, chans[name])
+		}()
+	}
+	wg.Wait()
+}
+
+func (w *Worker) reapUnknownLoop(ctx context.Context, known []string, wake <-chan struct{}) {
+	for {
+		if n, err := w.Store.FailUnknownTargets(ctx, known, w.now()); err != nil && ctx.Err() == nil {
+			w.log().Error("outbox fail unknown targets", "err", err)
+		} else if n > 0 {
+			w.log().Warn("dead-lettered rows for unknown targets", "count", n)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-wake:
+		}
+	}
+}
+
+func (w *Worker) runTarget(ctx context.Context, name string, wake <-chan struct{}) {
 	for {
 		for {
-			delivered, err := w.DeliverOne(ctx)
+			delivered, err := w.DeliverOne(ctx, name)
 			if err != nil && ctx.Err() == nil {
-				w.log().Error("outbox", "err", err)
+				w.log().Error("outbox", "target", name, "err", err)
 			}
 			if !delivered || ctx.Err() != nil {
 				break
 			}
 		}
+		if ctx.Err() != nil {
+			return
+		}
 		wait := time.Hour
-		if at, ok, err := w.Store.NextAttemptAt(ctx); err == nil && ok {
+		if at, ok, err := w.Store.NextAttemptAt(ctx, name); err == nil && ok {
 			wait = max(at.Sub(w.now()), 0) + time.Millisecond
 		}
 		timer := time.NewTimer(wait)
@@ -65,29 +157,27 @@ func (w *Worker) Run(ctx context.Context) {
 		case <-ctx.Done():
 			timer.Stop()
 			return
-		case <-w.Wake:
+		case <-wake:
 		case <-timer.C:
 		}
 		timer.Stop()
 	}
 }
 
-// DeliverOne claims and delivers one group of rows. It reports whether
-// anything was claimed.
-func (w *Worker) DeliverOne(ctx context.Context) (bool, error) {
-	claim, err := w.Store.Claim(ctx, w.now(), w.lease(), func(name string) bool {
-		t := w.Targets[name]
-		return t != nil && t.Coalesce
-	})
+// DeliverOne claims and delivers one group of rows for targetName. It reports
+// whether anything was claimed (or dead-lettered when targetName is unconfigured).
+func (w *Worker) DeliverOne(ctx context.Context, targetName string) (bool, error) {
+	t := w.Targets[targetName]
+	if t == nil {
+		n, err := w.Store.FailUnknownTargets(context.WithoutCancel(ctx), w.targetNames(), w.now())
+		return n > 0, err
+	}
+	claim, err := w.Store.Claim(ctx, targetName, w.now(), t.Coalesce)
 	if err != nil || claim == nil {
 		return false, err
 	}
 	recordCtx := context.WithoutCancel(ctx)
 	last := claim.Rows[len(claim.Rows)-1]
-	t := w.Targets[last.Target]
-	if t == nil {
-		return true, w.Store.Failed(recordCtx, claim, w.now(), 0, fmt.Sprintf("no target named %q in config", last.Target))
-	}
 	env, err := envelope(claim.Rows)
 	if err == nil {
 		err = t.Deliver(ctx, env)
@@ -106,17 +196,6 @@ func (w *Worker) DeliverOne(ctx context.Context) (bool, error) {
 	}
 	w.log().Info("delivered", "target", t.Name, "subject", last.Subject, "event", last.EventID, "count", len(claim.Rows))
 	return true, w.Store.Delivered(recordCtx, claim, w.now())
-}
-
-// lease outlasts the slowest target's timeout, so a live delivery always
-// records its outcome before its rows can be reclaimed. The extra 30s covers
-// the store write after delivery, which waits at most busy_timeout (5s).
-func (w *Worker) lease() time.Duration {
-	longest := target.DefaultTimeout
-	for _, t := range w.Targets {
-		longest = max(longest, t.Timeout)
-	}
-	return longest + 30*time.Second
 }
 
 func (w *Worker) backoff(attempt int) time.Duration {

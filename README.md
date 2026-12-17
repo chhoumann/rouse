@@ -69,7 +69,7 @@ rouse has four primitives. Each one knows nothing about Orca, Lookout, or any ot
 1. **Sources** turn the world into observations, which are maps of named JSON fields. Pollers send conditional requests (`ETag`, `Last-Modified`). A `304 Not Modified` response does no work. A poll's validators are kept only once its result is stored, so a poll that fails part way never hides a change from the next one. Webhook routes authenticate each delivery, dedupe it by its delivery ID when it has one, and extract fields from the payload.
 2. **The transition engine** (`internal/transition`) is a pure function, `Evaluate(prev, next, policy, now)`. It drops ignored list items and map entries, fingerprints the result as canonical JSON with SHA-256 (numbers compare by value, so `1` and `1.0` match), and compares it with the stored snapshot. A change to a substantive field always wakes and resets the noisy budget. A change to noisy fields only wakes while the budget lasts (`max_noisy_wakes`, `cooldown`). A change to quiet fields alone never wakes. Predicates can gate wakes (`emit_when`, `suppress_when`) and complete a subject (`auto_complete`). The change that completes a subject wakes unless a predicate gates it, even on its first observation or when it touched only quiet fields or noisy ones past the budget.
 3. **The store** (`internal/store`) is SQLite in WAL mode. One transaction records the webhook delivery ID, the new snapshot, the audit event, and the outbox rows. A crash leaves either all of them or none.
-4. **The outbox and targets** deliver wakes. The worker leases rows, retries failures with capped exponential backoff and jitter, and marks a row dead after `max_attempts`. Each subject delivers to each target in order. With `coalesce: true`, a backlog (a laptop asleep, a target down) arrives as one wake with the latest state and a list of the earlier transitions. There are two targets: `exec` runs a command with no shell, and `webhook` posts JSON.
+4. **The outbox and targets** deliver wakes with one worker per target, so a slow or failing target never stalls the others. Each worker retries failures with capped exponential backoff and jitter, and marks a row dead after `max_attempts`. Each subject delivers to each target in order. With `coalesce: true`, a backlog (a laptop asleep, a target down) arrives as one wake with the latest state and a list of the earlier transitions. There are two targets: `exec` runs a command with no shell, and `webhook` posts JSON.
 
 ## Watch kinds
 
@@ -199,7 +199,7 @@ The summary names up to four keys of a changed map: `+` added, `-` removed, `~` 
 }
 ```
 
-Delivery is at least once. A crash between a target accepting a wake and rouse recording it re-delivers that wake after its lease expires. Use `event_id` to dedupe.
+Delivery is at least once. A crash between a target accepting a wake and rouse recording it re-delivers that wake when rouse restarts. Use `event_id` to dedupe.
 
 ## Examples
 

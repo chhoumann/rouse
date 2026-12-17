@@ -4,19 +4,22 @@
 (* wake budget and completion, the transactional outbox, and webhook       *)
 (* delivery dedupe.                                                        *)
 (*                                                                         *)
-(* One subject, one target. A state has a substantive part s and a noisy   *)
-(* part n. The subject completes when s is in Terminal or n is in          *)
+(* One subject, multiple targets. A state has a substantive part s and a   *)
+(* noisy part n. The subject completes when s is in Terminal or n is in    *)
 (* TerminalNoisy, so completion can come from a change that would not wake *)
 (* on its own, as when auto_complete reads a quiet field. The subject is   *)
 (* observed two ways: polls read the live state, and webhook deliveries    *)
 (* carry the state at send time and may arrive any number of times. A      *)
 (* delivery has an ID, or NoID. A remembered ID is evaluated once; IDs     *)
 (* expire after the dedupe TTL. Every evaluation commits snapshot, seen    *)
-(* delivery ID, audit event and outbox row in one step, as store.Apply     *)
-(* does in one SQLite transaction. An emit gate (emit_when, suppress_when) *)
-(* may close for any evaluation. The worker claims every pending row at    *)
-(* once (coalescing). A delivery can fail and retry, fail for good (dead), *)
-(* or lose its lease to a crash.                                           *)
+(* delivery ID, audit event and per-target outbox rows in one step, as     *)
+(* store.Apply does in one SQLite transaction. An emit gate (emit_when,    *)
+(* suppress_when) may close for any evaluation. Each target has its own    *)
+(* concurrent worker: coalescing targets claim all pending rows at once,   *)
+(* and non-coalescing targets claim only the oldest pending row (FIFO).    *)
+(* Single-process ownership (flock) removes leases: a delivery can fail    *)
+(* and retry or go dead, and a daemon crash/restart resets every           *)
+(* delivering row across all targets back to pending before workers run.   *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -29,18 +32,25 @@ CONSTANTS
     MaxNoisy,       \* max_noisy_wakes
     Deliveries,     \* webhook delivery IDs
     NoID,           \* a delivery without an ID
+    Targets,        \* configured delivery targets
+    CoalesceTargets,\* targets that coalesce pending rows into one delivery
     MaxChanges,     \* bound on changes to the live state
-    MaxFaults,      \* bound on failed deliveries and lapsed leases
+    MaxFaults,      \* bound on failed deliveries and daemon crash/restarts
     MaxExpiries,    \* bound on dedupe TTL expiries per ID
     MaxReplays      \* bound on evaluations of ID-less deliveries
 
-ASSUME Terminal \subseteq SubVals /\ TerminalNoisy \subseteq NoisyVals /\ EmitInitial \in BOOLEAN /\ NoID \notin Deliveries
+ASSUME Terminal \subseteq SubVals
+    /\ TerminalNoisy \subseteq NoisyVals
+    /\ EmitInitial \in BOOLEAN
+    /\ NoID \notin Deliveries
+    /\ Targets # {}
+    /\ CoalesceTargets \subseteq Targets
 
 VARIABLES
     world,     \* the subject's live state
     snap,      \* stored snapshot: baseline taken, last state, noisy wakes used, completed
     log,       \* audit events: [kind, prev, next, done]
-    outbox,    \* outbox[i] is the status of the row for log[i]
+    outbox,    \* outbox[t][i] is the status of the row for log[i] on target t
     inbox,     \* webhook deliveries sent so far, each [id, st]
     seen,      \* delivery IDs in seen_deliveries
     evals,     \* evaluations per delivery ID (history)
@@ -59,7 +69,7 @@ Init ==
     /\ world \in States
     /\ snap = [has |-> FALSE, st |-> CHOOSE st \in States : TRUE, wakes |-> 0, done |-> FALSE]
     /\ log = <<>>
-    /\ outbox = <<>>
+    /\ outbox = [t \in Targets |-> <<>>]
     /\ inbox = {}
     /\ seen = {}
     /\ evals = [d \in Deliveries |-> 0]
@@ -81,7 +91,7 @@ Store(obs, wakes, done, open) ==
 Emit(kind, obs, wakes, done, open) ==
     /\ Store(obs, wakes, done, open)
     /\ log' = Append(log, [kind |-> kind, prev |-> snap.st, next |-> obs, done |-> done])
-    /\ outbox' = Append(outbox, "pending")
+    /\ outbox' = [t \in Targets |-> Append(outbox[t], "pending")]
 
 Silent(obs, wakes, done, open) ==
     /\ Store(obs, wakes, done, open)
@@ -154,39 +164,68 @@ Expire ==
         /\ expiries' = [expiries EXCEPT ![d] = @ + 1]
         /\ UNCHANGED <<world, snap, log, outbox, inbox, evals, lastSub, doneOpen, changes, faults, replays>>
 
-Mark(from, to) == [i \in DOMAIN outbox |-> IF outbox[i] = from THEN to ELSE outbox[i]]
+Mark(seq, from, to) == [i \in DOMAIN seq |-> IF seq[i] = from THEN to ELSE seq[i]]
 
-(* Claim every pending row of the stream: one coalesced delivery. *)
-Claim ==
-    /\ \E i \in DOMAIN outbox : outbox[i] = "pending"
-    /\ ~\E i \in DOMAIN outbox : outbox[i] = "delivering"
-    /\ outbox' = Mark("pending", "delivering")
+PendingHead(seq) ==
+    CHOOSE i \in DOMAIN seq :
+        seq[i] = "pending" /\ \A j \in 1..(i - 1) : seq[j] # "pending"
+
+(* Each target has its own worker. It claims only when no delivery is in   *)
+(* flight for (stream, t). Coalescing targets claim every pending row at   *)
+(* once; non-coalescing targets claim only the oldest pending row (FIFO).  *)
+Claim(t) ==
+    LET seq == outbox[t]
+    IN
+    /\ \E i \in DOMAIN seq : seq[i] = "pending"
+    /\ ~\E i \in DOMAIN seq : seq[i] = "delivering"
+    /\ outbox' = [outbox EXCEPT ![t] =
+           IF t \in CoalesceTargets
+           THEN Mark(seq, "pending", "delivering")
+           ELSE [seq EXCEPT ![PendingHead(seq)] = "delivering"]]
     /\ UNCHANGED <<world, snap, log, inbox, seen, evals, expiries, lastSub, doneOpen, changes, faults, replays>>
 
-Deliver ==
-    /\ \E i \in DOMAIN outbox : outbox[i] = "delivering"
-    /\ outbox' = Mark("delivering", "delivered")
+Deliver(t) ==
+    /\ \E i \in DOMAIN outbox[t] : outbox[t][i] = "delivering"
+    /\ outbox' = [outbox EXCEPT ![t] = Mark(outbox[t], "delivering", "delivered")]
     /\ UNCHANGED <<world, snap, log, inbox, seen, evals, expiries, lastSub, doneOpen, changes, faults, replays>>
 
-(* The target refused (retry later, or dead once out of attempts), or the  *)
-(* daemon died and the lease lapsed.                                       *)
-Fault ==
+(* The target refused: retry later (pending) or give up (dead). *)
+Fail(t) ==
     /\ faults < MaxFaults
-    /\ \E i \in DOMAIN outbox : outbox[i] = "delivering"
-    /\ \E to \in {"pending", "dead"} : outbox' = Mark("delivering", to)
+    /\ \E i \in DOMAIN outbox[t] : outbox[t][i] = "delivering"
+    /\ \E to \in {"pending", "dead"} :
+           outbox' = [outbox EXCEPT ![t] = Mark(outbox[t], "delivering", to)]
     /\ faults' = faults + 1
     /\ UNCHANGED <<world, snap, log, inbox, seen, evals, expiries, lastSub, doneOpen, changes, replays>>
 
-Next == Change \/ Poll \/ Send \/ Receive \/ Redeliver \/ Expire \/ Claim \/ Deliver \/ Fault
+(* Single-process ownership (flock) means a crash stops every worker at    *)
+(* once, and startup ResetOrphanedDeliveries returns all delivering rows   *)
+(* across all targets to pending before any worker resumes.                *)
+Restart ==
+    /\ faults < MaxFaults
+    /\ \E t \in Targets : \E i \in DOMAIN outbox[t] : outbox[t][i] = "delivering"
+    /\ outbox' = [t \in Targets |-> Mark(outbox[t], "delivering", "pending")]
+    /\ faults' = faults + 1
+    /\ UNCHANGED <<world, snap, log, inbox, seen, evals, expiries, lastSub, doneOpen, changes, replays>>
 
-Spec == Init /\ [][Next]_vars /\ WF_vars(Claim) /\ WF_vars(Deliver)
+Next ==
+    \/ Change \/ Poll \/ Send \/ Receive \/ Redeliver \/ Expire
+    \/ \E t \in Targets : Claim(t) \/ Deliver(t) \/ Fail(t)
+    \/ Restart
+
+Spec ==
+    /\ Init
+    /\ [][Next]_vars
+    /\ \A t \in Targets : WF_vars(Claim(t)) /\ WF_vars(Deliver(t))
 
 -----------------------------------------------------------------------------
 
 TypeOK ==
     /\ world \in States
     /\ snap.wakes \in 0..MaxNoisy
-    /\ \A i \in DOMAIN outbox : outbox[i] \in {"pending", "delivering", "delivered", "dead"}
+    /\ DOMAIN outbox = Targets
+    /\ \A t \in Targets : \A i \in DOMAIN outbox[t] :
+           outbox[t][i] \in {"pending", "delivering", "delivered", "dead"}
 
 (* Every wake after the baseline is a real change, of the kind it claims:  *)
 (* noisy when only the noisy part changed and the subject did not          *)
@@ -202,8 +241,18 @@ NoWakeOnUnchangedState ==
 NoisyWakesBounded ==
     Cardinality({i \in DOMAIN log : i > lastSub /\ log[i].kind = "noisy"}) <= MaxNoisy
 
-(* Every audit event has its outbox row. *)
-NoLostTransition == Len(outbox) = Len(log)
+(* Every audit event has an outbox row for every target. *)
+NoLostTransition == \A t \in Targets : Len(outbox[t]) = Len(log)
+
+(* Delivery preserves FIFO per (stream, target): no row is delivering or   *)
+(* delivered while an older row for the same target is still pending, and  *)
+(* non-coalescing targets have at most one row delivering at a time.       *)
+FIFOPerTarget ==
+    \A t \in Targets :
+        /\ \A i, j \in DOMAIN outbox[t] :
+               (i < j /\ outbox[t][j] \in {"delivering", "delivered"}) => outbox[t][i] # "pending"
+        /\ t \notin CoalesceTargets =>
+               Cardinality({i \in DOMAIN outbox[t] : outbox[t][i] = "delivering"}) <= 1
 
 (* A delivery ID is evaluated at most once per dedupe TTL window. *)
 DedupWithinTTL ==
@@ -221,10 +270,12 @@ CompletedIsFinal ==
 
 (* A delivered or dead row is never handed out again. *)
 SettledIsFinal ==
-    [][\A i \in DOMAIN outbox : outbox[i] \in {"delivered", "dead"} => outbox'[i] = outbox[i]]_vars
+    [][\A t \in Targets : \A i \in DOMAIN outbox[t] :
+        outbox[t][i] \in {"delivered", "dead"} => outbox'[t][i] = outbox[t][i]]_vars
 
-(* Once the world goes quiet, every wake is delivered or dead. *)
+(* Once the world goes quiet, every wake is delivered or dead for every    *)
+(* target (at-least-once delivery under per-target fairness).              *)
 EventuallySettled ==
-    <>[](\A i \in DOMAIN outbox : outbox[i] \in {"delivered", "dead"})
+    <>[](\A t \in Targets : \A i \in DOMAIN outbox[t] : outbox[t][i] \in {"delivered", "dead"})
 
 =============================================================================

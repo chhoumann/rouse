@@ -5,25 +5,30 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"slices"
+	"strconv"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/chhoumann/rouse/internal/transition"
 )
 
-func always(string) bool { return true }
-func never(string) bool  { return false }
-
-func enqueue(t *testing.T, s *Store, stream string, v int, at time.Time) {
+func enqueueFor(t *testing.T, s *Store, stream string, targets []string, v int, at time.Time) {
 	t.Helper()
 	if _, err := s.Apply(ctx, at, Batch{Updates: []Update{{
-		Stream: stream, Subject: stream, Targets: []string{"bot"},
+		Stream: stream, Subject: stream, Targets: targets,
 		Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
 			return transition.Evaluate(prev, transition.Observation{"v": v}, statusPolicy, at)
 		},
 	}}}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func enqueue(t *testing.T, s *Store, stream string, v int, at time.Time) {
+	t.Helper()
+	enqueueFor(t, s, stream, []string{"bot"}, v, at)
 }
 
 func stateV(t *testing.T, r OutboxRow) string {
@@ -35,61 +40,77 @@ func stateV(t *testing.T, r OutboxRow) string {
 	return transition.String(tr.State["v"])
 }
 
-func TestClaimIsFIFOPerStream(t *testing.T) {
+func TestClaimIsFIFOPerStreamAndIsolatedPerTarget(t *testing.T) {
 	s := open(t, tempDB(t))
-	enqueue(t, s, "a", 1, t0)
-	enqueue(t, s, "a", 2, t0)
-	enqueue(t, s, "b", 1, t0)
+	enqueueFor(t, s, "a", []string{"bot", "other"}, 1, t0)
+	enqueueFor(t, s, "a", []string{"bot", "other"}, 2, t0)
+	enqueueFor(t, s, "b", []string{"bot"}, 1, t0)
 
-	c1, _ := s.Claim(ctx, t0, time.Minute, never)
-	c2, _ := s.Claim(ctx, t0, time.Minute, never)
+	c1, _ := s.Claim(ctx, "bot", t0, false)
+	c2, _ := s.Claim(ctx, "bot", t0, false)
 	if c1 == nil || c2 == nil || c1.Rows[0].Stream != "a" || c2.Rows[0].Stream != "b" {
 		t.Fatalf("claims = %+v, %+v; want a's first row, then b (a's second waits)", c1, c2)
 	}
-	if c3, _ := s.Claim(ctx, t0, time.Minute, never); c3 != nil {
+	if c3, _ := s.Claim(ctx, "bot", t0, false); c3 != nil {
 		t.Fatal("claimed a's second row while its first was in flight")
+	}
+	// Another target for the same stream is independent.
+	other1, err := s.Claim(ctx, "other", t0, false)
+	if err != nil || other1 == nil || other1.Rows[0].Target != "other" || stateV(t, other1.Rows[0]) != "1" {
+		t.Fatalf("other target claim = %+v (err %v), want a's v=1 for other", other1, err)
 	}
 	if err := s.Delivered(ctx, c1, t0); err != nil {
 		t.Fatal(err)
 	}
-	c3, _ := s.Claim(ctx, t0, time.Minute, never)
+	c3, _ := s.Claim(ctx, "bot", t0, false)
 	if c3 == nil || stateV(t, c3.Rows[0]) != "2" {
 		t.Fatal("a's second row did not follow its first")
 	}
 }
 
-func TestClaimCoalescesBacklog(t *testing.T) {
+func TestClaimCoalescesBacklogAndPreservesNewArrivals(t *testing.T) {
 	s := open(t, tempDB(t))
 	for v := 1; v <= 3; v++ {
 		enqueue(t, s, "a", v, t0)
 	}
-	c, _ := s.Claim(ctx, t0, time.Minute, always)
-	if c == nil || len(c.Rows) != 3 || stateV(t, c.Rows[2]) != "3" {
-		t.Fatalf("coalesced claim = %+v, want 3 rows ending at v=3", c)
+	c, err := s.Claim(ctx, "bot", t0, true)
+	if err != nil || c == nil || len(c.Rows) != 3 || len(c.IDs) != 3 || stateV(t, c.Rows[2]) != "3" {
+		t.Fatalf("coalesced claim = %+v (err %v), want 3 rows ending at v=3", c, err)
 	}
+	// A new row arriving while c is in flight must stay pending after Delivered.
+	enqueue(t, s, "a", 4, t0)
 	if err := s.Delivered(ctx, c, t0); err != nil {
 		t.Fatal(err)
 	}
 	if rows, _ := s.Outbox(ctx, Delivered, 10); len(rows) != 3 {
 		t.Fatalf("%d rows delivered, want 3", len(rows))
 	}
+	pending, _ := s.Outbox(ctx, Pending, 10)
+	if len(pending) != 1 || stateV(t, pending[0]) != "4" {
+		t.Fatalf("pending rows = %+v, want v=4 untouched", pending)
+	}
 }
 
-func TestLeaseRecoveryAndDeadLetter(t *testing.T) {
+func TestCrashRecoveryAndDeadLetter(t *testing.T) {
 	path := tempDB(t)
 	s := open(t, path)
 	enqueue(t, s, "a", 1, t0)
-	if c, _ := s.Claim(ctx, t0, time.Minute, never); c == nil {
+	if c, _ := s.Claim(ctx, "bot", t0, false); c == nil {
 		t.Fatal("nothing claimed")
 	}
 	s.Close()
+
+	// Reopening leaves orphaned delivering rows blocked until ResetOrphanedDeliveries runs.
 	s = open(t, path)
-	if c, _ := s.Claim(ctx, t0.Add(30*time.Second), time.Minute, never); c != nil {
-		t.Fatal("reclaimed a row before its lease expired")
+	if c, _ := s.Claim(ctx, "bot", t0.Add(time.Hour), false); c != nil {
+		t.Fatal("reclaimed a delivering row before orphan reset")
 	}
-	c, _ := s.Claim(ctx, t0.Add(time.Minute), time.Minute, never)
+	if err := s.ResetOrphanedDeliveries(ctx, t0.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	c, _ := s.Claim(ctx, "bot", t0.Add(time.Second), false)
 	if c == nil || c.Rows[0].Attempts != 2 {
-		t.Fatalf("after lease expiry: %+v, want the row on attempt 2", c)
+		t.Fatalf("after orphan reset: %+v, want the row on attempt 2", c)
 	}
 	if err := s.Failed(ctx, c, t0.Add(2*time.Minute), 2, "boom"); err != nil {
 		t.Fatal(err)
@@ -101,24 +122,8 @@ func TestLeaseRecoveryAndDeadLetter(t *testing.T) {
 	if err := s.Retry(ctx, dead[0].ID, t0); err != nil {
 		t.Fatal(err)
 	}
-	if c, _ := s.Claim(ctx, t0.Add(2*time.Minute), time.Minute, never); c == nil || c.Rows[0].Attempts != 1 {
+	if c, _ := s.Claim(ctx, "bot", t0.Add(2*time.Minute), false); c == nil || c.Rows[0].Attempts != 1 {
 		t.Fatal("retried row was not claimable with a fresh budget")
-	}
-}
-
-func TestStaleLeaseCannotComplete(t *testing.T) {
-	s := open(t, tempDB(t))
-	enqueue(t, s, "a", 1, t0)
-	stale, _ := s.Claim(ctx, t0, time.Minute, never)
-	fresh, _ := s.Claim(ctx, t0.Add(time.Minute), time.Minute, never)
-	if fresh == nil {
-		t.Fatal("expired lease was not reclaimed")
-	}
-	if err := s.Failed(ctx, stale, t0.Add(time.Hour), 1, "stale"); err != nil {
-		t.Fatal(err)
-	}
-	if rows, _ := s.Outbox(ctx, Delivering, 10); len(rows) != 1 {
-		t.Fatal("stale failure overwrote the live lease")
 	}
 }
 
@@ -131,32 +136,42 @@ const (
 )
 
 func TestOutboxSurvivesCrashes(t *testing.T) {
-	const lease = time.Minute
+	targets := []string{"bot", "other"}
 	for seed := range uint64(30) {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
 			rng := rand.New(rand.NewPCG(seed, 7))
 			path := tempDB(t)
 			s := open(t, path)
 			now := t0
-			coalesce := rng.IntN(2) == 0
-			policy := func(string) bool { return coalesce }
+			coalesceByTarget := map[string]bool{
+				"bot":   rng.IntN(2) == 0,
+				"other": rng.IntN(2) == 0,
+			}
 
-			newestEventByStream := map[string]int64{}
-			var events []int64
-			deliveredEventIDs := map[int64]bool{}
+			type key struct{ stream, target string }
+			newestEvent := map[key]int64{}
+			type eventTarget struct {
+				eventID int64
+				target  string
+			}
+			var expected []eventTarget
+			deliveredEventTargets := map[eventTarget]bool{}
 			deliveredRowIDs := map[int64]bool{}
 			value := 0
 
 			enq := func() {
 				stream := []string{"a", "b"}[rng.IntN(2)]
 				value++
-				enqueue(t, s, stream, value, now)
+				enqueueFor(t, s, stream, targets, value, now)
 				evs, _ := s.Events(ctx, stream, 1)
-				newestEventByStream[stream] = evs[0].ID
-				events = append(events, evs[0].ID)
+				for _, tgt := range targets {
+					newestEvent[key{stream, tgt}] = evs[0].ID
+					expected = append(expected, eventTarget{evs[0].ID, tgt})
+				}
 			}
-			deliver := func(o outcome) {
-				c, err := s.Claim(ctx, now, lease, policy)
+			deliver := func(tgt string, o outcome) {
+				coalesce := coalesceByTarget[tgt]
+				c, err := s.Claim(ctx, tgt, now, coalesce)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -169,8 +184,8 @@ func TestOutboxSurvivesCrashes(t *testing.T) {
 					}
 				}
 				last := c.Rows[len(c.Rows)-1]
-				if coalesce && last.EventID != newestEventByStream[last.Stream] {
-					t.Fatalf("coalesced delivery ends at event %d, newest is %d", last.EventID, newestEventByStream[last.Stream])
+				if coalesce && last.EventID != newestEvent[key{last.Stream, tgt}] {
+					t.Fatalf("coalesced delivery for %s ends at event %d, newest is %d", tgt, last.EventID, newestEvent[key{last.Stream, tgt}])
 				}
 				switch o {
 				case outcomeDelivered:
@@ -179,7 +194,7 @@ func TestOutboxSurvivesCrashes(t *testing.T) {
 					}
 					for _, r := range c.Rows {
 						deliveredRowIDs[r.ID] = true
-						deliveredEventIDs[r.EventID] = true
+						deliveredEventTargets[eventTarget{r.EventID, tgt}] = true
 					}
 				case outcomeFailed:
 					if err := s.Failed(ctx, c, now.Add(time.Duration(rng.IntN(3))*time.Second), 1000, "down"); err != nil {
@@ -188,17 +203,21 @@ func TestOutboxSurvivesCrashes(t *testing.T) {
 				case outcomeCrash:
 					s.Close()
 					s = open(t, path)
+					if err := s.ResetOrphanedDeliveries(ctx, now); err != nil {
+						t.Fatal(err)
+					}
 				}
 			}
 
 			for range 150 {
+				tgt := targets[rng.IntN(len(targets))]
 				switch rng.IntN(5) {
 				case 0, 1:
 					enq()
 				case 2:
-					deliver(outcome(rng.IntN(3)))
+					deliver(tgt, outcome(rng.IntN(3)))
 				case 3:
-					deliver(outcomeDelivered)
+					deliver(tgt, outcomeDelivered)
 				default:
 					now = now.Add(time.Duration(rng.IntN(90)) * time.Second)
 				}
@@ -208,15 +227,17 @@ func TestOutboxSurvivesCrashes(t *testing.T) {
 				return slices.ContainsFunc(rows, func(r OutboxRow) bool { return r.Status != Delivered })
 			}
 			for i := 0; undelivered(); i++ {
-				if i == len(events)+1 {
+				if i == len(expected)+1 {
 					t.Fatal("queue did not drain")
 				}
-				now = now.Add(lease)
-				deliver(outcomeDelivered)
+				now = now.Add(time.Minute)
+				for _, tgt := range targets {
+					deliver(tgt, outcomeDelivered)
+				}
 			}
-			for _, id := range events {
-				if !deliveredEventIDs[id] {
-					t.Fatalf("event %d was never delivered", id)
+			for _, et := range expected {
+				if !deliveredEventTargets[et] {
+					t.Fatalf("event %d for target %s was never delivered", et.eventID, et.target)
 				}
 			}
 		})
@@ -230,7 +251,7 @@ func TestOutboxRowCarriesEventData(t *testing.T) {
 	if _, err := s.Apply(ctx, t0, Batch{Updates: []Update{u}}); err != nil {
 		t.Fatal(err)
 	}
-	c, _ := s.Claim(ctx, t0, time.Minute, never)
+	c, _ := s.Claim(ctx, "bot", t0, false)
 	r := c.Rows[0]
 	var tr map[string]any
 	if err := json.Unmarshal(r.Transition, &tr); err != nil || tr["kind"] != "initial" {
@@ -246,24 +267,27 @@ func TestOutboxRowCarriesEventData(t *testing.T) {
 func TestNextAttemptAtWaitsForTheBlockedHead(t *testing.T) {
 	s := open(t, tempDB(t))
 	enqueue(t, s, "a", 1, t0)
-	c, _ := s.Claim(ctx, t0, time.Minute, never)
+	c, _ := s.Claim(ctx, "bot", t0, false)
 	retry := t0.Add(5 * time.Minute)
 	if err := s.Failed(ctx, c, retry, 10, "down"); err != nil {
 		t.Fatal(err)
 	}
 	enqueue(t, s, "a", 2, t0.Add(time.Second))
+	// A due row for another target must not affect bot's NextAttemptAt.
+	enqueueFor(t, s, "b", []string{"other"}, 1, t0)
+
 	now := t0.Add(2 * time.Second)
-	if c, _ := s.Claim(ctx, now, time.Minute, never); c != nil {
+	if c, _ := s.Claim(ctx, "bot", now, false); c != nil {
 		t.Fatal("claimed a row behind a retrying head")
 	}
-	at, ok, err := s.NextAttemptAt(ctx)
+	at, ok, err := s.NextAttemptAt(ctx, "bot")
 	if err != nil || !ok || !at.Equal(retry) {
 		t.Fatalf("next attempt = %v (ok %v, err %v), want the head's retry at %v", at, ok, err, retry)
 	}
 }
 
 // SQLite caps bound variables (32766 in the pinned driver), so a coalesced
-// claim must not bind one per row.
+// claim and its completion must not hit that limit.
 func TestCoalescedClaimHasNoRowLimit(t *testing.T) {
 	s := open(t, tempDB(t))
 	const n = 33000
@@ -277,8 +301,8 @@ func TestCoalescedClaimHasNoRowLimit(t *testing.T) {
 		SELECT id, 'a', 'bot', 'pending', 0, 0 FROM events`); err != nil {
 		t.Fatal(err)
 	}
-	c, err := s.Claim(ctx, t0, time.Minute, always)
-	if err != nil || c == nil || len(c.Rows) != n {
+	c, err := s.Claim(ctx, "bot", t0, true)
+	if err != nil || c == nil || len(c.Rows) != n || len(c.IDs) != n {
 		t.Fatalf("coalesced claim of %d rows: err %v", n, err)
 	}
 	if err := s.Delivered(ctx, c, t0); err != nil {
@@ -295,17 +319,20 @@ func TestDeliveredFailedReleaseRejectEmptyClaim(t *testing.T) {
 	s := open(t, tempDB(t))
 	enqueue(t, s, "a", 1, t0)
 	enqueue(t, s, "b", 1, t0)
-	// Dead-letter row on stream b so we have both a pending row (stream a)
-	// and a dead row (stream b) with empty lease_token.
-	c, err := s.Claim(ctx, t0, time.Minute, never)
+	c, err := s.Claim(ctx, "bot", t0, false)
 	if err != nil || c == nil {
 		t.Fatalf("claim: %+v %v", c, err)
 	}
 	if err := s.Failed(ctx, c, t0.Add(time.Minute), 1, "boom"); err != nil {
 		t.Fatal(err)
 	}
+	// Also keep one row actively delivering to ensure empty claims cannot mutate it.
+	inFlight, err := s.Claim(ctx, "bot", t0, false)
+	if err != nil || inFlight == nil {
+		t.Fatalf("claim b: %+v %v", inFlight, err)
+	}
 
-	for _, bad := range []*Claim{nil, {}} {
+	for _, bad := range []*Claim{nil, {}, {Rows: inFlight.Rows}} {
 		if err := s.Delivered(ctx, bad, t0); err == nil {
 			t.Errorf("Delivered(%#v) succeeded, want error", bad)
 		}
@@ -317,9 +344,9 @@ func TestDeliveredFailedReleaseRejectEmptyClaim(t *testing.T) {
 		}
 	}
 
-	pending, err := s.Outbox(ctx, Pending, 10)
-	if err != nil || len(pending) != 1 || pending[0].LastError != "" {
-		t.Fatalf("pending rows mutated by empty claim: %+v (err %v)", pending, err)
+	delivering, err := s.Outbox(ctx, Delivering, 10)
+	if err != nil || len(delivering) != 1 || delivering[0].LastError != "" {
+		t.Fatalf("delivering rows mutated by empty claim: %+v (err %v)", delivering, err)
 	}
 	dead, err := s.Outbox(ctx, Dead, 10)
 	if err != nil || len(dead) != 1 || dead[0].LastError != "boom" {
@@ -327,7 +354,7 @@ func TestDeliveredFailedReleaseRejectEmptyClaim(t *testing.T) {
 	}
 }
 
-func TestRetryBehindLiveLeaseDoesNotStealLease(t *testing.T) {
+func TestRetryWhileNewerRowDeliveringDoesNotSpinOrSteal(t *testing.T) {
 	for _, coalesce := range []bool{false, true} {
 		t.Run(fmt.Sprintf("coalesce=%v", coalesce), func(t *testing.T) {
 			s := open(t, tempDB(t))
@@ -335,7 +362,7 @@ func TestRetryBehindLiveLeaseDoesNotStealLease(t *testing.T) {
 			enqueue(t, s, "a", 2, t0)
 
 			// Dead-letter row 1.
-			c1, err := s.Claim(ctx, t0, time.Minute, never)
+			c1, err := s.Claim(ctx, "bot", t0, false)
 			if err != nil || c1 == nil || stateV(t, c1.Rows[0]) != "1" {
 				t.Fatalf("claim row 1: %+v %v", c1, err)
 			}
@@ -344,36 +371,196 @@ func TestRetryBehindLiveLeaseDoesNotStealLease(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			// Claim row 2 with a live lease until t0 + 10m.
-			leaseEnd := t0.Add(10 * time.Minute)
-			c2, err := s.Claim(ctx, t0, 10*time.Minute, never)
+			// Claim row 2 so it is currently delivering.
+			c2, err := s.Claim(ctx, "bot", t0, false)
 			if err != nil || c2 == nil || stateV(t, c2.Rows[0]) != "2" {
 				t.Fatalf("claim row 2: %+v %v", c2, err)
 			}
 
-			// Retry row 1 while row 2's lease is still live.
+			// Retry row 1 while row 2 is still delivering.
 			now := t0.Add(time.Minute)
 			if err := s.Retry(ctx, row1ID, now); err != nil {
 				t.Fatal(err)
 			}
 
-			policy := func(string) bool { return coalesce }
-			if stolen, err := s.Claim(ctx, now, time.Minute, policy); err != nil || stolen != nil {
-				t.Fatalf("Claim stole or bypassed live lease: %+v (err %v)", stolen, err)
+			if stolen, err := s.Claim(ctx, "bot", now, coalesce); err != nil || stolen != nil {
+				t.Fatalf("Claim bypassed in-flight delivery: %+v (err %v)", stolen, err)
 			}
-			at, ok, err := s.NextAttemptAt(ctx)
-			if err != nil || !ok || !at.Equal(leaseEnd) {
-				t.Fatalf("NextAttemptAt = %v (ok %v, err %v), want row 2's lease expiry %v", at, ok, err, leaseEnd)
+			// NextAttemptAt must exclude the blocked stream so the worker does not spin.
+			if at, ok, err := s.NextAttemptAt(ctx, "bot"); err != nil || ok {
+				t.Fatalf("NextAttemptAt = %v (ok %v, err %v), want ok=false while stream has delivering row", at, ok, err)
 			}
 
-			// Row 2's original delivery still completes cleanly.
+			// Row 2's original delivery completes cleanly.
 			if err := s.Delivered(ctx, c2, now); err != nil {
 				t.Fatal(err)
 			}
 			// Now row 1 is immediately claimable.
-			c1Retry, err := s.Claim(ctx, now, time.Minute, policy)
+			c1Retry, err := s.Claim(ctx, "bot", now, coalesce)
 			if err != nil || c1Retry == nil || len(c1Retry.Rows) != 1 || c1Retry.Rows[0].ID != row1ID {
 				t.Fatalf("claim row 1 after row 2 delivered: %+v (err %v)", c1Retry, err)
+			}
+		})
+	}
+}
+
+func TestFailUnknownTargets(t *testing.T) {
+	s := open(t, tempDB(t))
+	enqueueFor(t, s, "a", []string{"known", "gone1", "gone2"}, 1, t0)
+	// Deliver one row for gone1 before removing it, to verify delivered rows are untouched.
+	c, err := s.Claim(ctx, "gone1", t0, false)
+	if err != nil || c == nil {
+		t.Fatalf("claim gone1: %+v %v", c, err)
+	}
+	if err := s.Delivered(ctx, c, t0); err != nil {
+		t.Fatal(err)
+	}
+	enqueueFor(t, s, "a", []string{"gone1"}, 2, t0)
+
+	n, err := s.FailUnknownTargets(ctx, []string{"known"}, t0)
+	if err != nil || n != 2 {
+		t.Fatalf("FailUnknownTargets = %d, %v; want 2, nil", n, err)
+	}
+	pending, _ := s.Outbox(ctx, Pending, 10)
+	if len(pending) != 1 || pending[0].Target != "known" {
+		t.Fatalf("pending = %+v, want only known", pending)
+	}
+	dead, _ := s.Outbox(ctx, Dead, 10)
+	if len(dead) != 2 {
+		t.Fatalf("dead = %+v, want 2 rows", dead)
+	}
+	for _, r := range dead {
+		wantErr := fmt.Sprintf("no target named %q in config", r.Target)
+		if r.LastError != wantErr {
+			t.Fatalf("dead row for %s has last_error %q, want %q", r.Target, r.LastError, wantErr)
+		}
+	}
+	delivered, _ := s.Outbox(ctx, Delivered, 10)
+	if len(delivered) != 1 || delivered[0].Target != "gone1" {
+		t.Fatalf("delivered rows modified: %+v", delivered)
+	}
+
+	// Empty knownTargets dead-letters remaining pending rows.
+	n, err = s.FailUnknownTargets(ctx, nil, t0)
+	if err != nil || n != 1 {
+		t.Fatalf("FailUnknownTargets(nil) = %d, %v; want 1, nil", n, err)
+	}
+}
+
+func TestConcurrentClaimsPreserveFIFOAndMutualExclusion(t *testing.T) {
+	for _, coalesce := range []bool{false, true} {
+		t.Run(fmt.Sprintf("coalesce=%v", coalesce), func(t *testing.T) {
+			s := open(t, tempDB(t))
+			targets := []string{"t1", "t2", "t3"}
+			streams := []string{"s1", "s2", "s3"}
+			const perStream = 15
+
+			for _, stream := range streams {
+				for v := 1; v <= perStream; v++ {
+					enqueueFor(t, s, stream, targets, v, t0)
+				}
+			}
+			totalRows := len(targets) * len(streams) * perStream
+
+			type key struct{ stream, target string }
+			var mu sync.Mutex
+			inFlight := map[key]bool{}
+			lastDelivered := map[key]int{}
+			deliveredRows := map[int64]bool{}
+			var errCh = make(chan error, 32)
+
+			var wg sync.WaitGroup
+			// Run 3 competing claimers per target (9 concurrent goroutines total).
+			for _, tgt := range targets {
+				for range 3 {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						for {
+							c, err := s.Claim(ctx, tgt, t0, coalesce)
+							if err != nil {
+								errCh <- fmt.Errorf("claim %s: %w", tgt, err)
+								return
+							}
+							if c == nil {
+								// Check if all rows for this target are done.
+								mu.Lock()
+								done := true
+								for _, st := range streams {
+									if lastDelivered[key{st, tgt}] < perStream {
+										done = false
+										break
+									}
+								}
+								mu.Unlock()
+								if done {
+									return
+								}
+								time.Sleep(time.Millisecond)
+								continue
+							}
+							k := key{c.Rows[0].Stream, tgt}
+							mu.Lock()
+							if inFlight[k] {
+								mu.Unlock()
+								errCh <- fmt.Errorf("concurrent in-flight claim for %+v", k)
+								return
+							}
+							inFlight[k] = true
+							mu.Unlock()
+
+							// Brief yield to maximize overlap across goroutines.
+							time.Sleep(time.Millisecond)
+
+							mu.Lock()
+							prev := lastDelivered[k]
+							for _, r := range c.Rows {
+								if deliveredRows[r.ID] {
+									mu.Unlock()
+									errCh <- fmt.Errorf("duplicate delivery of row %d", r.ID)
+									return
+								}
+								v, err := strconv.Atoi(stateV(t, r))
+								if err != nil {
+									mu.Unlock()
+									errCh <- err
+									return
+								}
+								if v <= prev {
+									mu.Unlock()
+									errCh <- fmt.Errorf("FIFO violation on %+v: got v=%d after %d", k, v, prev)
+									return
+								}
+								prev = v
+								deliveredRows[r.ID] = true
+							}
+							lastDelivered[k] = prev
+							delete(inFlight, k)
+							mu.Unlock()
+
+							if err := s.Delivered(ctx, c, t0); err != nil {
+								errCh <- fmt.Errorf("delivered %s: %w", tgt, err)
+								return
+							}
+						}
+					}()
+				}
+			}
+			wg.Wait()
+			close(errCh)
+			var errs []string
+			for err := range errCh {
+				errs = append(errs, err.Error())
+			}
+			if len(errs) > 0 {
+				t.Fatalf("concurrency errors:\n%s", strings.Join(errs, "\n"))
+			}
+			if len(deliveredRows) != totalRows {
+				t.Fatalf("delivered %d unique rows, want %d", len(deliveredRows), totalRows)
+			}
+			rows, err := s.Outbox(ctx, Delivered, totalRows+10)
+			if err != nil || len(rows) != totalRows {
+				t.Fatalf("store delivered count = %d (err %v), want %d", len(rows), err, totalRows)
 			}
 		})
 	}

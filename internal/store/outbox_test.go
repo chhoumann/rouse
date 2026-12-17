@@ -611,3 +611,194 @@ func TestConcurrentClaimsPreserveFIFOAndMutualExclusion(t *testing.T) {
 		})
 	}
 }
+
+func explainPlan(t *testing.T, s *Store, query string, args ...any) []string {
+	t.Helper()
+	rows, err := s.db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+query, args...)
+	if err != nil {
+		t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
+	}
+	defer rows.Close()
+	var plan []string
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plan = append(plan, detail)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return plan
+}
+
+func TestClaimAndNextAttemptAtUsePartialIndexes(t *testing.T) {
+	s := open(t, tempDB(t))
+	const deliveredN = 5000
+	const deadN = 500
+	const pendingN = 5
+	const total = deliveredN + deadN + pendingN + 1 // +1 delivering
+
+	if _, err := s.db.Exec(`
+		WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM seq WHERE i < ?)
+		INSERT INTO events (id, stream, subject, kind, summary, transition, created_at)
+		SELECT i, 's' || (i % 10), 'sub', 'substantive', 'v' || i, '{"kind":"substantive","state":{}}', i FROM seq`, total); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`
+		INSERT INTO outbox (event_id, stream, target, status, next_attempt_at, created_at, delivered_at)
+		SELECT id, stream, 'bot',
+			CASE
+				WHEN id <= ? THEN 'delivered'
+				WHEN id <= ? THEN 'dead'
+				WHEN id = ? THEN 'delivering'
+				ELSE 'pending'
+			END,
+			id, id,
+			CASE WHEN id <= ? THEN id ELSE 0 END
+		FROM events`, deliveredN, deliveredN+deadN, total, deliveredN); err != nil {
+		t.Fatal(err)
+	}
+
+	checkPlans := func(phase string) {
+		t.Helper()
+		for _, tc := range []struct {
+			name       string
+			query      string
+			args       []any
+			forbidSort bool
+		}{
+			{
+				name:       "Claim",
+				query:      claimQuery,
+				args:       pendingHeadsArgs("bot", int64(total+100)),
+				forbidSort: true,
+			},
+			{
+				name:  "NextAttemptAt",
+				query: nextAttemptQuery,
+				args:  pendingHeadsArgs("bot"),
+			},
+		} {
+			plan := explainPlan(t, s, tc.query, tc.args...)
+			joined := strings.Join(plan, "\n")
+			if !strings.Contains(joined, "outbox_active_due") {
+				t.Fatalf("%s %s plan does not use outbox_active_due:\n%s", phase, tc.name, joined)
+			}
+			if !strings.Contains(joined, "outbox_active_group") {
+				t.Fatalf("%s %s plan does not use outbox_active_group:\n%s", phase, tc.name, joined)
+			}
+			for _, line := range plan {
+				if strings.HasPrefix(line, "SCAN ") && !strings.Contains(line, "INDEX ") {
+					t.Fatalf("%s %s plan does full table scan (%q):\n%s", phase, tc.name, line, joined)
+				}
+				if tc.forbidSort && strings.Contains(line, "TEMP B-TREE") {
+					t.Fatalf("%s %s plan uses temp B-tree (%q):\n%s", phase, tc.name, line, joined)
+				}
+			}
+		}
+	}
+
+	checkPlans("before ANALYZE")
+	if _, err := s.db.Exec(`ANALYZE`); err != nil {
+		t.Fatal(err)
+	}
+	checkPlans("after ANALYZE")
+
+	// Sanity-check that Claim and NextAttemptAt still return the earliest claimable pending row.
+	at, ok, err := s.NextAttemptAt(ctx, "bot")
+	if err != nil || !ok || ms(at) != deliveredN+deadN+1 {
+		t.Fatalf("NextAttemptAt = %v (ms=%d, ok=%v, err=%v), want ms=%d", at, ms(at), ok, err, deliveredN+deadN+1)
+	}
+	c, err := s.Claim(ctx, "bot", fromMS(total+100), false)
+	if err != nil || c == nil || len(c.Rows) != 1 || c.Rows[0].ID != deliveredN+deadN+1 {
+		t.Fatalf("Claim = %+v (err %v), want row %d", c, err, deliveredN+deadN+1)
+	}
+
+	// Verify Outbox(status) and Counts use outbox_status instead of scanning all rows.
+	statusPlan := strings.Join(explainPlan(t, s, `SELECT `+outboxColumns+` FROM outbox o JOIN events e ON e.id = o.event_id WHERE o.status = ? ORDER BY o.id DESC LIMIT ?`, Dead, 50), "\n")
+	if !strings.Contains(statusPlan, "outbox_status") {
+		t.Fatalf("Outbox(status) plan does not use outbox_status:\n%s", statusPlan)
+	}
+	countsPlan := strings.Join(explainPlan(t, s, `SELECT status, COUNT(*) FROM outbox GROUP BY status`), "\n")
+	if !strings.Contains(countsPlan, "outbox_status") {
+		t.Fatalf("Counts(outbox) plan does not use outbox_status:\n%s", countsPlan)
+	}
+}
+
+// Reproduces the stale sqlite_stat1 poison scenario: ANALYZE / PRAGMA optimize
+// runs while outbox has only 1 active row (recording "1 1 1 1 1" for
+// outbox_active_group), then thousands of delivered rows accumulate without
+// re-analyzing. Pinned INDEXED BY plans must keep Claim and NextAttemptAt on
+// outbox_active_due and outbox_active_group with zero full table scans.
+func TestClaimAndNextAttemptAtResistStaleAnalyzeStats(t *testing.T) {
+	s := open(t, tempDB(t))
+
+	// Seed a single active pending row of one (stream, target) and poison sqlite_stat1.
+	enqueue(t, s, "s0", 1, t0)
+	if _, err := s.Claim(ctx, "bot", t0.Add(-time.Second), false); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Optimize(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`ANALYZE`); err != nil {
+		t.Fatal(err)
+	}
+	var stat string
+	if err := s.db.QueryRow(`SELECT stat FROM sqlite_stat1 WHERE tbl = 'outbox' AND idx = 'outbox_active_group'`).Scan(&stat); err != nil {
+		t.Fatalf("expected sqlite_stat1 entry for outbox_active_group: %v", err)
+	}
+	if stat != "1 1 1 1 1" {
+		t.Fatalf("outbox_active_group stat = %q, want %q", stat, "1 1 1 1 1")
+	}
+
+	// Accumulate thousands of historical delivered rows without re-running ANALYZE.
+	const deliveredN = 10000
+	if _, err := s.db.Exec(`
+		WITH RECURSIVE seq(i) AS (SELECT 2 UNION ALL SELECT i + 1 FROM seq WHERE i <= ?)
+		INSERT INTO events (id, stream, subject, kind, summary, transition, created_at)
+		SELECT i, 's' || (i % 10), 'sub', 'substantive', 'v' || i, '{"kind":"substantive","state":{}}', i FROM seq`, deliveredN+1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`
+		INSERT INTO outbox (event_id, stream, target, status, next_attempt_at, created_at, delivered_at)
+		SELECT id, stream, 'bot', 'delivered', id, id, id FROM events WHERE id > 1`); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name       string
+		query      string
+		args       []any
+		forbidSort bool
+	}{
+		{name: "Claim", query: claimQuery, args: pendingHeadsArgs("bot", ms(t0)+1000), forbidSort: true},
+		{name: "NextAttemptAt", query: nextAttemptQuery, args: pendingHeadsArgs("bot")},
+	} {
+		plan := explainPlan(t, s, tc.query, tc.args...)
+		joined := strings.Join(plan, "\n")
+		if !strings.Contains(joined, "outbox_active_due") || !strings.Contains(joined, "outbox_active_group") {
+			t.Fatalf("%s plan under stale stats dropped partial indexes:\n%s", tc.name, joined)
+		}
+		for _, line := range plan {
+			if strings.HasPrefix(line, "SCAN ") && !strings.Contains(line, "INDEX ") {
+				t.Fatalf("%s plan under stale stats fell back to full table scan (%q):\n%s", tc.name, line, joined)
+			}
+			if tc.forbidSort && strings.Contains(line, "TEMP B-TREE") {
+				t.Fatalf("%s plan under stale stats used temp B-tree (%q):\n%s", tc.name, line, joined)
+			}
+		}
+	}
+
+	at, ok, err := s.NextAttemptAt(ctx, "bot")
+	if err != nil || !ok || !at.Equal(t0) {
+		t.Fatalf("NextAttemptAt = %v (ok=%v, err=%v), want %v", at, ok, err, t0)
+	}
+	c, err := s.Claim(ctx, "bot", t0, false)
+	if err != nil || c == nil || len(c.Rows) != 1 || c.Stream != "s0" {
+		t.Fatalf("Claim = %+v (err %v), want s0", c, err)
+	}
+}

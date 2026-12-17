@@ -5,7 +5,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -343,6 +347,10 @@ func TestOpenMigratesV1ToCurrentPreservingRows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := raw.Exec(`PRAGMA foreign_keys = ON`); err != nil {
+		raw.Close()
+		t.Fatal(err)
+	}
 	// Seed a real v1 database using migrations[0] and user_version = 1.
 	if _, err := raw.Exec(migrations[0]); err != nil {
 		raw.Close()
@@ -382,12 +390,15 @@ func TestOpenMigratesV1ToCurrentPreservingRows(t *testing.T) {
 
 	s := open(t, path)
 
-	var version int
+	var version, fk int
 	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
 	if version != len(migrations) {
 		t.Fatalf("user_version = %d, want %d", version, len(migrations))
+	}
+	if err := s.db.QueryRow(`PRAGMA foreign_keys`).Scan(&fk); err != nil || fk != 1 {
+		t.Fatalf("foreign_keys = %d (err %v), want 1", fk, err)
 	}
 
 	// Verify lease_until and lease_token columns are gone.
@@ -409,25 +420,27 @@ func TestOpenMigratesV1ToCurrentPreservingRows(t *testing.T) {
 	}
 	for _, dropped := range []string{"lease_until", "lease_token"} {
 		if cols[dropped] {
-			t.Fatalf("column %s still exists after migration 2", dropped)
+			t.Fatalf("column %s still exists after migration", dropped)
 		}
 	}
 
-	// Verify outbox_lease index is gone and new indexes exist.
-	var leaseIdx int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'outbox_lease'`).Scan(&leaseIdx); err != nil {
-		t.Fatal(err)
+	// Verify obsolete indexes are gone and v5 indexes exist.
+	for _, dropped := range []string{"outbox_lease", "outbox_due", "outbox_group"} {
+		var n int
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?`, dropped).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != 0 {
+			t.Fatalf("obsolete index %s still exists after migration", dropped)
+		}
 	}
-	if leaseIdx != 0 {
-		t.Fatal("outbox_lease index still exists after migration 2")
-	}
-	for _, idx := range []string{"outbox_due", "outbox_group"} {
+	for _, idx := range []string{"outbox_active_due", "outbox_active_group", "outbox_event", "outbox_status"} {
 		var n int
 		if err := s.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?`, idx).Scan(&n); err != nil {
 			t.Fatal(err)
 		}
 		if n != 1 {
-			t.Fatalf("index %s missing after migration 2", idx)
+			t.Fatalf("index %s missing after migration", idx)
 		}
 	}
 
@@ -788,5 +801,441 @@ func TestRecordPollFailurePermanentTransientAndRecovery(t *testing.T) {
 	evs, _ = s.Events(ctx, "http.json:http://x", 10)
 	if len(evs) != 1 || evs[0].Kind != string(transition.Error) {
 		t.Fatalf("transient events = %+v, want 1 error event", evs)
+	}
+}
+
+func TestOpenMigratesV4ToV5PreservingRows(t *testing.T) {
+	path := tempDB(t)
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`PRAGMA foreign_keys = ON`); err != nil {
+		raw.Close()
+		t.Fatal(err)
+	}
+	for i := range 4 {
+		if _, err := raw.Exec(migrations[i]); err != nil {
+			raw.Close()
+			t.Fatal(err)
+		}
+	}
+	if _, err := raw.Exec(`PRAGMA user_version = 4`); err != nil {
+		raw.Close()
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`
+		INSERT INTO watches (id, subject, reset_key, spec, origin, status, interval_ms, next_poll_at, created_at, consecutive_failures, error_woken)
+		VALUES ('w1', 'github.pr:a/b#1', 'a/b#1', '{"id":"w1"}', 'api', 'active', 60000, 100, 100, 2, 1)`); err != nil {
+		raw.Close()
+		t.Fatal(err)
+	}
+	for i, st := range []string{Pending, Delivering, Delivered, Dead} {
+		id := i + 1
+		stream := "s-" + st
+		if _, err := raw.Exec(`INSERT INTO events (id, stream, subject, kind, summary, transition, created_at) VALUES (?, ?, 'sub', 'substantive', ?, '{"kind":"substantive","state":{}}', 100)`,
+			id, stream, "ev-"+st); err != nil {
+			raw.Close()
+			t.Fatal(err)
+		}
+		lastErr, deliveredAt := "", int64(0)
+		if st == Dead {
+			lastErr = "boom"
+		}
+		if st == Delivered {
+			deliveredAt = 200
+		}
+		if _, err := raw.Exec(`INSERT INTO outbox (id, event_id, stream, target, args, status, attempts, next_attempt_at, last_error, created_at, delivered_at)
+			VALUES (?, ?, ?, 'bot', '{"k":"v"}', ?, 1, 150, ?, 100, ?)`,
+			id, id, stream, st, lastErr, deliveredAt); err != nil {
+			raw.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s := open(t, path)
+
+	var version, fk int
+	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != 5 {
+		t.Fatalf("user_version = %d, want 5", version)
+	}
+	if err := s.db.QueryRow(`PRAGMA foreign_keys`).Scan(&fk); err != nil || fk != 1 {
+		t.Fatalf("foreign_keys = %d (err %v), want 1", fk, err)
+	}
+	for _, dropped := range []string{"outbox_due", "outbox_group"} {
+		var n int
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?`, dropped).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != 0 {
+			t.Fatalf("index %s still exists after migration 5", dropped)
+		}
+	}
+	for _, idx := range []string{"outbox_active_due", "outbox_active_group", "outbox_event", "outbox_status"} {
+		var n int
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?`, idx).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != 1 {
+			t.Fatalf("index %s missing after migration 5", idx)
+		}
+	}
+	if w, err := s.Watch(ctx, "w1"); err != nil || w.ResetKey != "a/b#1" || w.ConsecutiveFailures != 2 || !w.ErrorWoken {
+		t.Fatalf("migrated watch = %+v (err %v)", w, err)
+	}
+	// Verify Claim finds the migrated pending row through the new partial indexes.
+	c, err := s.Claim(ctx, "bot", fromMS(200), false)
+	if err != nil || c == nil || len(c.Rows) != 1 || c.Stream != "s-pending" {
+		t.Fatalf("claim after v4->v5 migration = %+v (err %v), want s-pending", c, err)
+	}
+}
+
+func TestOpenHandlesSpecialPathCharacters(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "dir with spaces")
+	path := filepath.Join(dir, "rouse?v=1#test%20db.db")
+
+	s := open(t, path)
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("expected db file at literal path %q: %v", path, err)
+	}
+
+	var fk int
+	if err := s.db.QueryRow(`PRAGMA foreign_keys`).Scan(&fk); err != nil || fk != 1 {
+		t.Fatalf("foreign_keys = %d (err %v), want 1", fk, err)
+	}
+	var jm string
+	if err := s.db.QueryRow(`PRAGMA journal_mode`).Scan(&jm); err != nil || jm != "wal" {
+		t.Fatalf("journal_mode = %q (err %v), want wal", jm, err)
+	}
+
+	if _, err := s.Apply(ctx, t0, Batch{Updates: []Update{observe("a", transition.Observation{"v": 1}, "bot")}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s = open(t, path)
+	events, err := s.Events(ctx, "", 10)
+	if err != nil || len(events) != 1 {
+		t.Fatalf("after reopen of special path: %d events, err %v", len(events), err)
+	}
+}
+
+func TestOpenMemoryDatabase(t *testing.T) {
+	s := open(t, ":memory:")
+	const workers = 8
+	const perWorker = 10
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers*perWorker)
+	for g := range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range perWorker {
+				stream := fmt.Sprintf("mem-%d-%d", g, i)
+				if _, err := s.Apply(ctx, t0, Batch{Updates: []Update{observe(stream, transition.Observation{"v": i}, "bot")}}); err != nil {
+					errCh <- err
+					return
+				}
+				if _, err := s.Counts(ctx); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent :memory: error: %v", err)
+	}
+	events, err := s.Events(ctx, "", workers*perWorker+10)
+	if err != nil || len(events) != workers*perWorker {
+		t.Fatalf(":memory: events = %d (err %v), want %d", len(events), err, workers*perWorker)
+	}
+}
+
+func TestPruneHistory(t *testing.T) {
+	s := open(t, tempDB(t))
+	cutoff := t0.Add(30 * 24 * time.Hour)
+	oldTime := cutoff.Add(-time.Hour)
+	newTime := cutoff.Add(time.Hour)
+
+	// 1. Aged delivered row -> should be pruned along with its event.
+	enqueue(t, s, "old-delivered", 1, oldTime)
+	c, err := s.Claim(ctx, "bot", oldTime, false)
+	if err != nil || c == nil {
+		t.Fatalf("claim old-delivered: %+v %v", c, err)
+	}
+	if err := s.Delivered(ctx, c, oldTime.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Created before cutoff, delivered AFTER cutoff -> kept along with its event.
+	enqueue(t, s, "recently-delivered", 1, oldTime)
+	c, err = s.Claim(ctx, "bot", newTime, false)
+	if err != nil || c == nil {
+		t.Fatalf("claim recently-delivered: %+v %v", c, err)
+	}
+	if err := s.Delivered(ctx, c, newTime); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Aged dead row (both created_at and death next_attempt_at before cutoff) -> pruned along with its event.
+	enqueue(t, s, "old-dead", 1, oldTime)
+	c, err = s.Claim(ctx, "bot", oldTime, false)
+	if err != nil || c == nil {
+		t.Fatalf("claim old-dead: %+v %v", c, err)
+	}
+	if err := s.Failed(ctx, c, oldTime.Add(time.Minute), 1, "boom"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Created before cutoff, died AFTER cutoff (retried across cutoff) -> kept along with its event.
+	enqueue(t, s, "recently-dead", 1, oldTime)
+	c, err = s.Claim(ctx, "bot", newTime, false)
+	if err != nil || c == nil {
+		t.Fatalf("claim recently-dead: %+v %v", c, err)
+	}
+	if err := s.Failed(ctx, c, newTime, 1, "boom"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 5. Dead row at exact cutoff -> kept along with its event.
+	enqueue(t, s, "at-cutoff-dead", 1, oldTime)
+	c, err = s.Claim(ctx, "bot", cutoff, false)
+	if err != nil || c == nil {
+		t.Fatalf("claim at-cutoff-dead: %+v %v", c, err)
+	}
+	if err := s.Failed(ctx, c, cutoff, 1, "boom"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 6. Aged pending row -> NEVER pruned, event kept.
+	enqueue(t, s, "old-pending", 1, oldTime)
+
+	// 7. Aged delivering row -> NEVER pruned, event kept.
+	enqueue(t, s, "old-delivering", 1, oldTime)
+	if c, err := s.Claim(ctx, "bot", oldTime, false); err != nil || c == nil || c.Stream != "old-pending" {
+		t.Fatalf("expected old-pending first: %+v %v", c, err)
+	} else {
+		cDel, err := s.Claim(ctx, "bot", oldTime, false)
+		if err != nil || cDel == nil || cDel.Stream != "old-delivering" {
+			t.Fatalf("expected old-delivering second: %+v %v", cDel, err)
+		}
+		if err := s.Release(ctx, c, oldTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 8. Aged multi-target event: target "done" delivered old, target "keep" still pending.
+	// The "done" outbox row is pruned, "keep" stays pending, and the shared event stays intact.
+	enqueueFor(t, s, "shared-event", []string{"done", "keep"}, 1, oldTime)
+	cDone, err := s.Claim(ctx, "done", oldTime, false)
+	if err != nil || cDone == nil {
+		t.Fatalf("claim done: %+v %v", cDone, err)
+	}
+	if err := s.Delivered(ctx, cDone, oldTime.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+
+	// 9. Aged event with zero outbox rows -> pruned. Recent event with zero outbox rows -> kept.
+	if _, err := s.Apply(ctx, oldTime, Batch{Updates: []Update{observe("no-targets-old", transition.Observation{"v": 1})}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Apply(ctx, newTime, Batch{Updates: []Update{observe("no-targets-new", transition.Observation{"v": 1})}}); err != nil {
+		t.Fatal(err)
+	}
+
+	outboxDel, eventsDel, err := s.PruneHistory(ctx, cutoff)
+	if err != nil {
+		t.Fatalf("PruneHistory: %v", err)
+	}
+	// Pruned outbox rows: old-delivered, old-dead, shared-event(done) = 3.
+	// Pruned events: old-delivered, old-dead, no-targets-old = 3.
+	if outboxDel != 3 || eventsDel != 3 {
+		t.Fatalf("PruneHistory deleted (%d outbox, %d events), want (3, 3)", outboxDel, eventsDel)
+	}
+
+	remainingOutbox, err := s.Outbox(ctx, "", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotOutbox := map[string]string{}
+	for _, r := range remainingOutbox {
+		gotOutbox[r.Stream+":"+r.Target] = r.Status
+	}
+	wantOutbox := map[string]string{
+		"recently-delivered:bot": Delivered,
+		"recently-dead:bot":      Dead,
+		"at-cutoff-dead:bot":     Dead,
+		"old-pending:bot":        Pending,
+		"old-delivering:bot":     Delivering,
+		"shared-event:keep":      Pending,
+	}
+	if len(gotOutbox) != len(wantOutbox) {
+		t.Fatalf("remaining outbox = %v, want %v", gotOutbox, wantOutbox)
+	}
+	for k, want := range wantOutbox {
+		if gotOutbox[k] != want {
+			t.Fatalf("outbox[%s] = %q, want %q", k, gotOutbox[k], want)
+		}
+	}
+
+	remainingEvents, err := s.Events(ctx, "", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotEvents := map[string]bool{}
+	for _, e := range remainingEvents {
+		gotEvents[e.Stream] = true
+	}
+	for _, want := range []string{"recently-delivered", "recently-dead", "at-cutoff-dead", "old-pending", "old-delivering", "shared-event", "no-targets-new"} {
+		if !gotEvents[want] {
+			t.Fatalf("missing expected remaining event %q; got %v", want, gotEvents)
+		}
+	}
+	if len(gotEvents) != 7 {
+		t.Fatalf("remaining events = %v, want 7", gotEvents)
+	}
+
+	// Second prune at the same cutoff is a no-op.
+	if o2, e2, err := s.PruneHistory(ctx, cutoff); err != nil || o2 != 0 || e2 != 0 {
+		t.Fatalf("second PruneHistory = (%d, %d, %v), want (0, 0, nil)", o2, e2, err)
+	}
+
+	if err := s.Optimize(ctx); err != nil {
+		t.Fatalf("Optimize: %v", err)
+	}
+}
+
+func TestPruneHistoryBatchesLargeBacklog(t *testing.T) {
+	s := open(t, tempDB(t))
+	const total = 2300
+	const active = 3
+	oldMS := ms(t0)
+	cutoff := t0.Add(time.Hour)
+
+	if _, err := s.db.Exec(`
+		WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM seq WHERE i < ?)
+		INSERT INTO events (id, stream, subject, kind, summary, transition, created_at)
+		SELECT i, 's', 's', 'substantive', 'v' || i, '{"kind":"substantive","state":{}}', ? FROM seq`, total+active, oldMS); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`
+		INSERT INTO outbox (event_id, stream, target, status, next_attempt_at, created_at, delivered_at)
+		SELECT id, 's', 'bot',
+			CASE WHEN id <= ? THEN 'delivered' ELSE 'pending' END,
+			?, ?,
+			CASE WHEN id <= ? THEN ? ELSE 0 END
+		FROM events`, total, oldMS, oldMS, total, oldMS); err != nil {
+		t.Fatal(err)
+	}
+
+	outboxDel, eventsDel, err := s.PruneHistory(ctx, cutoff)
+	if err != nil {
+		t.Fatalf("PruneHistory: %v", err)
+	}
+	if outboxDel != total || eventsDel != total {
+		t.Fatalf("PruneHistory = (%d, %d), want (%d, %d)", outboxDel, eventsDel, total, total)
+	}
+	counts, err := s.Counts(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counts.Outbox[Pending] != active || counts.Outbox[Delivered] != 0 || counts.Events != active {
+		t.Fatalf("counts after prune = %+v, want %d pending and %d events", counts, active, active)
+	}
+}
+
+func TestPruneHistoryDoesNotStarveConcurrentWriters(t *testing.T) {
+	s := open(t, tempDB(t))
+	const aged = 25000
+	oldMS := ms(t0)
+	cutoff := t0.Add(time.Hour)
+	freshTime := t0.Add(2 * time.Hour)
+
+	if _, err := s.db.Exec(`
+		WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM seq WHERE i < ?)
+		INSERT INTO events (id, stream, subject, kind, summary, transition, created_at)
+		SELECT i, 'aged', 'aged', 'substantive', 'v' || i, '{"kind":"substantive","state":{}}', ? FROM seq`, aged, oldMS); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`
+		INSERT INTO outbox (event_id, stream, target, status, next_attempt_at, created_at, delivered_at)
+		SELECT id, 'aged', 'bot', 'delivered', ?, ?, ? FROM events`, oldMS, oldMS, oldMS); err != nil {
+		t.Fatal(err)
+	}
+
+	pruneDone := make(chan struct{})
+	var pruneOutbox, pruneEvents int64
+	var pruneErr error
+	go func() {
+		defer close(pruneDone)
+		pruneOutbox, pruneEvents, pruneErr = s.PruneHistory(ctx, cutoff)
+	}()
+
+	const writers = 3
+	var applied atomic.Int64
+	errCh := make(chan error, writers)
+	var wg sync.WaitGroup
+	for w := range writers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-pruneDone:
+					if i >= 5 {
+						return
+					}
+				default:
+				}
+				stream := fmt.Sprintf("live-%d", w)
+				val := i + 1
+				_, err := s.Apply(ctx, freshTime, Batch{Updates: []Update{{
+					Stream: stream, Subject: stream, Targets: []string{"bot"},
+					Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
+						return transition.Evaluate(prev, transition.Observation{"v": val}, statusPolicy, freshTime)
+					},
+				}}})
+				if err != nil {
+					errCh <- fmt.Errorf("writer %d iter %d: %w", w, i, err)
+					return
+				}
+				applied.Add(1)
+			}
+		}()
+	}
+
+	<-pruneDone
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent Apply failed during PruneHistory: %v", err)
+	}
+	if pruneErr != nil {
+		t.Fatalf("PruneHistory: %v", pruneErr)
+	}
+	if pruneOutbox != aged || pruneEvents != aged {
+		t.Fatalf("PruneHistory = (%d, %d), want (%d, %d)", pruneOutbox, pruneEvents, aged, aged)
+	}
+	wantLive := int(applied.Load())
+	if wantLive < writers*5 {
+		t.Fatalf("concurrent writers made too little progress: %d applies", wantLive)
+	}
+	counts, err := s.Counts(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counts.Outbox[Delivered] != 0 || counts.Outbox[Pending] != wantLive || counts.Events != wantLive {
+		t.Fatalf("counts = %+v, want 0 delivered, %d pending, %d events", counts, wantLive, wantLive)
 	}
 }

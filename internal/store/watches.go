@@ -58,7 +58,7 @@ func scanWatch(row interface{ Scan(...any) error }) (Watch, error) {
 // InsertWatch adds an active watch. It reports false, and changes nothing,
 // when the ID is taken.
 func (s *Store) InsertWatch(ctx context.Context, w Watch) (bool, error) {
-	res, err := s.db.ExecContext(ctx, `
+	res, err := s.execWrite(ctx, `
 		INSERT INTO watches (id, subject, reset_key, spec, origin, status, interval_ms, next_poll_at, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`,
 		w.ID, w.Subject, w.ResetKey, string(w.Spec), w.Origin, Active, w.Interval.Milliseconds(), ms(w.NextPollAt), ms(w.CreatedAt))
@@ -241,7 +241,7 @@ func (s *Store) NextPollAt(ctx context.Context) (at time.Time, ok bool, err erro
 // RecordPoll stores a failed poll, which started at started. Like a
 // successful one, it leaves the next poll where it is, but not before after.
 func (s *Store) RecordPoll(ctx context.Context, id string, started, after time.Time, errMsg string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE watches SET last_poll_at = ?, next_poll_at = MAX(next_poll_at, ?), last_error = ? WHERE id = ?`,
+	_, err := s.execWrite(ctx, `UPDATE watches SET last_poll_at = ?, next_poll_at = MAX(next_poll_at, ?), last_error = ? WHERE id = ?`,
 		ms(started), ms(after), truncate(errMsg), id)
 	return err
 }

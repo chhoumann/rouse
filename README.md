@@ -121,6 +121,7 @@ db: ~/.rouse/rouse.db
 api_token_env: ROUSE_TOKEN
 github_api_url: https://api.github.com
 dedupe_ttl: 24h               # how long webhook delivery IDs are remembered
+retention: 30d                # how long delivered/dead outbox rows and old events are kept (off or 0s disables)
 
 defaults:                     # layered under every watch of a kind
   github.pr:
@@ -172,6 +173,8 @@ watches:                      # declarative watches, kept in sync with the file
 A policy has these keys: `noisy`, `quiet`, `ignore`, `emit_initial` (default `false` for watches and `true` for routes), `max_noisy_wakes` (default 3), `cooldown`, `emit_when`, `suppress_when`, and `auto_complete`. A condition is `{equals: x}`, `{in: [x, y]}`, or `{regex: re}`. Predicate paths read the new fields, and `prev.<field>` reads the previous ones. `ignore` drops the items of a list field, or the entries of a map field, that match. A map entry has the paths `key` and `value`, and `value.<path>` reads into an object value. A layer's `noisy` takes its fields out of the inherited `quiet`, and the other way round, so `--noisy checks` makes a pull request's checks noisy, and `--quiet ""` makes every check change wake. Auth types are `hmac-sha256`, `bearer`, `header`, and `none`. `none` is allowed only when `listen` is a loopback address. Header credentials are checked before the body is read.
 
 A delivery with an ID seen within `dedupe_ttl` changes nothing. A delivery without one is always evaluated, and a repeat of the stored state wakes no one, so an alert that fires, resolves and fires again wakes each time. An `hmac-sha256` signature covers the body and not the `delivery_header`, so a captured delivery replayed under a fresh header ID is evaluated again. When the signed payload carries an ID, use `delivery_field` instead.
+
+Delivered and dead outbox rows, along with unreferenced events, are pruned hourly once older than `retention` (default `30d`; accepts Go durations like `720h` or `<N>d`, and `off`, `0s`, or `0` to keep history indefinitely). Pending and delivering outbox rows and their events are never pruned.
 
 ## Wake envelope
 

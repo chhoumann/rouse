@@ -8,8 +8,10 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -20,6 +22,29 @@ var ErrNotFound = errors.New("not found")
 // Store is a handle on the rouse database. It is safe for concurrent use.
 type Store struct {
 	db *sql.DB
+	// writeSem serializes in-process writers in Go's FIFO channel wait queue so
+	// concurrent writes (Apply, Claim, PruneHistory) do not starve each other
+	// under SQLite's non-fair busy_timeout backoff. WAL readers do not acquire it.
+	writeSem chan struct{}
+}
+
+const sqliteDSNQuery = "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_txlock=immediate"
+
+func sqliteDSN(path string) string {
+	if path == ":memory:" {
+		return ":memory:?" + sqliteDSNQuery
+	}
+	slashed := filepath.ToSlash(path)
+	if filepath.VolumeName(path) != "" && !strings.HasPrefix(slashed, "/") {
+		slashed = "/" + slashed
+	}
+	u := &url.URL{
+		Scheme:   "file",
+		OmitHost: true,
+		Path:     slashed,
+		RawQuery: sqliteDSNQuery,
+	}
+	return u.String()
 }
 
 // Open opens or creates the database at path and migrates it.
@@ -28,15 +53,21 @@ type Store struct {
 // takes the write lock at BEGIN, so concurrent writers queue on busy_timeout
 // instead of failing to upgrade.
 func Open(path string) (*Store, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, err
+	if path != ":memory:" {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return nil, err
+		}
 	}
-	dsn := path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_txlock=immediate"
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open("sqlite", sqliteDSN(path))
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{db: db}
+	if path == ":memory:" {
+		// Each connection to ":memory:" opens a separate private database; cap
+		// the pool to one connection so concurrent callers share the migrated DB.
+		db.SetMaxOpenConns(1)
+	}
+	s := &Store{db: db, writeSem: make(chan struct{}, 1)}
 	if err := s.migrate(context.Background()); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate %s: %w", path, err)
@@ -130,6 +161,13 @@ UPDATE watches SET reset_key = COALESCE(json_extract(spec, '$.ref'), '') WHERE r
 `, `
 ALTER TABLE watches ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE watches ADD COLUMN error_woken INTEGER NOT NULL DEFAULT 0;
+`, `
+DROP INDEX IF EXISTS outbox_due;
+DROP INDEX IF EXISTS outbox_group;
+CREATE INDEX outbox_active_due ON outbox(target, next_attempt_at, id) WHERE status = 'pending';
+CREATE INDEX outbox_active_group ON outbox(stream, target, status, id) WHERE status IN ('pending', 'delivering');
+CREATE INDEX outbox_event ON outbox(event_id);
+CREATE INDEX outbox_status ON outbox(status, id);
 `}
 
 func (s *Store) migrate(ctx context.Context) error {
@@ -154,7 +192,30 @@ func (s *Store) migrate(ctx context.Context) error {
 	})
 }
 
+func (s *Store) lockWrite(ctx context.Context) (func(), error) {
+	select {
+	case s.writeSem <- struct{}{}:
+		return func() { <-s.writeSem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (s *Store) execWrite(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	unlock, err := s.lockWrite(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	return s.db.ExecContext(ctx, query, args...)
+}
+
 func (s *Store) tx(ctx context.Context, fn func(*sql.Tx) error) error {
+	unlock, err := s.lockWrite(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err

@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -462,9 +463,280 @@ watches:
 	if got["/config"] != "hunter2" {
 		t.Fatalf("a config watch did not expand its header: X-Token %q", got["/config"])
 	}
-	if stored := h.get("from-config"); stored.Spec.Headers["X-Token"] != "${SECRET_TOKEN}" {
-		t.Fatalf("config watch stored expanded header in SQLite: %q", stored.Spec.Headers["X-Token"])
+	stored, err := h.d.store.Watch(context.Background(), "from-config")
+	if err != nil {
+		t.Fatal(err)
 	}
+	var storedSpec api.WatchSpec
+	if err := json.Unmarshal(stored.Spec, &storedSpec); err != nil {
+		t.Fatal(err)
+	}
+	if storedSpec.Headers["X-Token"] != "${SECRET_TOKEN}" {
+		t.Fatalf("config watch stored expanded header in SQLite: %q", storedSpec.Headers["X-Token"])
+	}
+	if got := h.get("from-config").Spec.Headers["X-Token"]; got != "[redacted]" {
+		t.Fatalf("GET /api/v1/watches/from-config exposed header: %q, want [redacted]", got)
+	}
+}
+
+func TestAPIWatchMasksHTTPJSONCredentials(t *testing.T) {
+	t.Setenv("ROUSE_TOKEN", "api-tok")
+	type seenReq struct {
+		auth, apiKey, query string
+		user, pass          string
+		hasBasic            bool
+	}
+	var mu sync.Mutex
+	seen := map[string]seenReq{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u, p, ok := r.BasicAuth()
+		mu.Lock()
+		seen[r.URL.Path] = seenReq{
+			auth:     r.Header.Get("Authorization"),
+			apiKey:   r.Header.Get("X-Api-Key"),
+			query:    r.URL.RawQuery,
+			user:     u,
+			pass:     p,
+			hasBasic: ok,
+		}
+		mu.Unlock()
+		w.Write([]byte(`{"s":"ok"}`))
+	}))
+	defer srv.Close()
+
+	withCreds := func(path string) string {
+		u, err := url.Parse(srv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u.User = url.UserPassword("user", "pass")
+		u.Path = path
+		u.RawQuery = "sig=topsecret&mode=fast"
+		return u.String()
+	}
+
+	h := start(t, "targets:\n  a: {type: exec, command: [\"true\"]}\n")
+	rawAPI := func(method, path string, body any) (int, []byte) {
+		t.Helper()
+		var r io.Reader
+		if body != nil {
+			b, err := json.Marshal(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r = bytes.NewReader(b)
+		}
+		req, err := http.NewRequest(method, h.base+path, r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer api-tok")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		data, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.StatusCode, data
+	}
+
+	// Watch with URL userinfo, query string, Authorization, and X-Api-Key headers.
+	code, postBody := rawAPI("POST", "/api/v1/watches", api.WatchSpec{
+		Kind:     "http.json",
+		Ref:      withCreds("/path"),
+		Fields:   map[string]string{"s": "s"},
+		Target:   "a",
+		Interval: "20ms",
+		Headers:  map[string]string{"Authorization": "Bearer hunter2", "X-Api-Key": "secret123"},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("POST /api/v1/watches: status %d body %s", code, postBody)
+	}
+	var created api.Watch
+	if err := json.Unmarshal(postBody, &created); err != nil {
+		t.Fatal(err)
+	}
+
+	// Second watch without Authorization header so net/http sends URL userinfo as Basic Auth.
+	code, basicPostBody := rawAPI("POST", "/api/v1/watches", api.WatchSpec{
+		Kind:     "http.json",
+		Ref:      withCreds("/basic"),
+		Fields:   map[string]string{"s": "s"},
+		Target:   "a",
+		Interval: "20ms",
+		Headers:  map[string]string{"X-Api-Key": "secret123"},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("POST /api/v1/watches (basic): status %d body %s", code, basicPostBody)
+	}
+
+	code, listBody := rawAPI("GET", "/api/v1/watches", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/v1/watches: status %d body %s", code, listBody)
+	}
+	code, getBody := rawAPI("GET", "/api/v1/watches/"+created.ID, nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/v1/watches/{id}: status %d body %s", code, getBody)
+	}
+
+	leaks := []string{"user:pass", "user@", "pass", "topsecret", "mode=fast", "hunter2", "secret123"}
+	for name, payload := range map[string][]byte{
+		"POST /api/v1/watches":       postBody,
+		"POST /api/v1/watches basic": basicPostBody,
+		"GET /api/v1/watches":        listBody,
+		"GET /api/v1/watches/{id}":   getBody,
+	} {
+		for _, secret := range leaks {
+			if bytes.Contains(payload, []byte(secret)) {
+				t.Errorf("%s leaked %q in response: %s", name, secret, payload)
+			}
+		}
+	}
+
+	checkWatch := func(label string, w api.Watch) {
+		t.Helper()
+		wantRef := srv.URL + "/path?redacted"
+		if w.Spec.Ref != wantRef {
+			t.Errorf("%s: spec.ref = %q, want %q", label, w.Spec.Ref, wantRef)
+		}
+		if w.Subject != "http.json:"+wantRef {
+			t.Errorf("%s: subject = %q, want %q", label, w.Subject, "http.json:"+wantRef)
+		}
+		if len(w.Spec.Headers) != 2 || w.Spec.Headers["Authorization"] != "[redacted]" || w.Spec.Headers["X-Api-Key"] != "[redacted]" {
+			t.Errorf("%s: spec.headers = %v, want Authorization and X-Api-Key masked to [redacted]", label, w.Spec.Headers)
+		}
+	}
+	checkWatch("POST /api/v1/watches", created)
+
+	var gotOne api.Watch
+	if err := json.Unmarshal(getBody, &gotOne); err != nil {
+		t.Fatal(err)
+	}
+	checkWatch("GET /api/v1/watches/{id}", gotOne)
+
+	var listed []api.Watch
+	if err := json.Unmarshal(listBody, &listed); err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for _, w := range listed {
+		if w.ID == created.ID {
+			checkWatch("GET /api/v1/watches", w)
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("GET /api/v1/watches did not include %s", created.ID)
+	}
+
+	eventually(t, "both watches polled upstream", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(seen) == 2
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	if got := seen["/path"]; got.auth != "Bearer hunter2" || got.apiKey != "secret123" || got.query != "sig=topsecret&mode=fast" {
+		t.Fatalf("upstream /path received %+v, want real Bearer auth, X-Api-Key, and query", got)
+	}
+	if got := seen["/basic"]; !got.hasBasic || got.user != "user" || got.pass != "pass" || got.apiKey != "secret123" || got.query != "sig=topsecret&mode=fast" {
+		t.Fatalf("upstream /basic received %+v, want real Basic auth user:pass, X-Api-Key, and query", got)
+	}
+}
+
+func TestConfigWatchMasksHTTPJSONHeadersAndSurvivesRestart(t *testing.T) {
+	t.Setenv("WATCH_SECRET", "s3cr3t-val")
+	var mu sync.Mutex
+	status := "ready"
+	var lastAuth, lastQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		lastAuth = r.Header.Get("Authorization")
+		lastQuery = r.URL.RawQuery
+		s := status
+		mu.Unlock()
+		fmt.Fprintf(w, `{"status":%q}`, s)
+	}))
+	defer srv.Close()
+
+	cfg := fmt.Sprintf(`
+targets:
+  a: {type: exec, command: ["true"]}
+watches:
+  - id: cfg-http
+    kind: http.json
+    ref: %s/status?token=qsecret
+    fields: {status: status}
+    target: a
+    interval: 20ms
+    headers: {Authorization: "Bearer ${WATCH_SECRET}"}
+`, srv.URL)
+
+	checkListMasked := func(h *harness) api.Watch {
+		t.Helper()
+		var ws []api.Watch
+		if err := h.client.Do(context.Background(), "GET", "/api/v1/watches", nil, nil, &ws); err != nil {
+			t.Fatal(err)
+		}
+		if len(ws) != 1 || ws[0].ID != "cfg-http" {
+			t.Fatalf("GET /api/v1/watches = %+v, want single cfg-http watch", ws)
+		}
+		w := ws[0]
+		if wantRef := srv.URL + "/status?redacted"; w.Spec.Ref != wantRef {
+			t.Fatalf("spec.ref = %q, want %q", w.Spec.Ref, wantRef)
+		}
+		if len(w.Spec.Headers) != 1 || w.Spec.Headers["Authorization"] != "[redacted]" {
+			t.Fatalf("spec.headers = %v, want Authorization=[redacted]", w.Spec.Headers)
+		}
+		raw, err := json.Marshal(ws)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, secret := range []string{"s3cr3t-val", "WATCH_SECRET", "qsecret"} {
+			if bytes.Contains(raw, []byte(secret)) {
+				t.Fatalf("GET /api/v1/watches leaked %q: %s", secret, raw)
+			}
+		}
+		return w
+	}
+
+	dir := t.TempDir()
+	h := startIn(t, dir, cfg, quiet())
+	h.polled("cfg-http")
+	before := checkListMasked(h)
+	mu.Lock()
+	if lastAuth != "Bearer s3cr3t-val" || lastQuery != "token=qsecret" {
+		mu.Unlock()
+		t.Fatalf("before restart: upstream got auth=%q query=%q", lastAuth, lastQuery)
+	}
+	lastAuth, lastQuery = "", ""
+	mu.Unlock()
+	h.stop()
+
+	// Restart with identical config: Reconcile must keep the watch and its snapshot.
+	h = startIn(t, dir, cfg, quiet())
+	after := checkListMasked(h)
+	if after.LastPollAt.IsZero() || after.LastPollAt.Before(before.LastPollAt) {
+		t.Fatalf("restart spuriously reset watch: before LastPollAt=%v, after=%v", before.LastPollAt, after.LastPollAt)
+	}
+
+	mu.Lock()
+	status = "updated"
+	mu.Unlock()
+	h.polled("cfg-http")
+
+	mu.Lock()
+	if lastAuth != "Bearer s3cr3t-val" || lastQuery != "token=qsecret" {
+		mu.Unlock()
+		t.Fatalf("after restart: upstream got auth=%q query=%q", lastAuth, lastQuery)
+	}
+	mu.Unlock()
+
+	wantEvents(t, h.events(after.Subject), "substantive: "+after.Subject+": status ready -> updated")
 }
 
 func TestWatchMissingATargetArgIsRejected(t *testing.T) {

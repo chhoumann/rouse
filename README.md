@@ -87,7 +87,7 @@ GitHub states that are still in flight (`queued`, `in_progress`) read as `pendin
 
 To skip your own activity, ignore your login: `--ignore 'comments.author=my-bot' --ignore 'reviews.author=my-bot'`. `issues` and `prs` name no actor, so a label you add or a commit you push still wakes you. `--ignore 'prs.value.author=my-bot'` drops your own pull requests, and `--ignore 'prs.value.author=dependabot[bot]'` drops Dependabot's.
 
-An `http.json` subject drops the URL's query and user info, since those can carry credentials. Poll errors hide them too, even when the server quotes the URL back.
+An `http.json` subject drops the URL's query and user info, since those can carry credentials. Watch API responses redact the URL and mask header values the same way, and poll errors hide them too, even when the server quotes the URL back.
 
 ## CLI
 

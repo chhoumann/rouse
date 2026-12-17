@@ -4,11 +4,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"math"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 )
 
 // Canonical encodes v as canonical JSON: object keys sorted, no HTML
@@ -154,7 +155,10 @@ func String(v any) string {
 	case bool:
 		return strconv.FormatBool(x)
 	case float64:
-		return strconv.FormatFloat(x, 'f', -1, 64)
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			return strconv.FormatFloat(x, 'g', -1, 64)
+		}
+		return normalNumber(strconv.FormatFloat(x, 'g', -1, 64))
 	default:
 		b, err := Canonical(x)
 		if err != nil {
@@ -165,7 +169,7 @@ func String(v any) string {
 }
 
 // Match holds when every condition holds. Keys are dot paths into the value
-// being matched.
+// being matched. Compile it with Compile before evaluating.
 type Match map[string]Cond
 
 // Cond tests one value. Every set test must pass, and at least one must be set.
@@ -175,61 +179,81 @@ type Cond struct {
 	Regex  string   `json:"regex,omitempty"`
 }
 
-func (m Match) Validate() error {
-	for path, c := range m {
+// Matcher is a validated Match with all regular expressions compiled eagerly.
+// Construct one with Match.Compile.
+type Matcher struct {
+	conds []compiledPathCond
+}
+
+type compiledPathCond struct {
+	path string
+	cond compiledCond
+}
+
+type compiledCond struct {
+	hasEquals bool
+	equals    string
+	hasIn     bool
+	in        []string
+	regex     *regexp.Regexp
+}
+
+// Compile validates m and compiles all regular expressions eagerly.
+func (m Match) Compile() (Matcher, error) {
+	if len(m) == 0 {
+		return Matcher{}, nil
+	}
+	paths := slices.Sorted(maps.Keys(m))
+	conds := make([]compiledPathCond, 0, len(paths))
+	for _, path := range paths {
+		c := m[path]
 		if c.Equals == nil && c.In == nil && c.Regex == "" {
-			return fmt.Errorf("%q: condition needs equals, in, or regex", path)
+			return Matcher{}, fmt.Errorf("%q: condition needs equals, in, or regex", path)
+		}
+		var cc compiledCond
+		if c.Equals != nil {
+			cc.hasEquals = true
+			cc.equals = *c.Equals
+		}
+		if c.In != nil {
+			cc.hasIn = true
+			cc.in = slices.Clone(c.In)
 		}
 		if c.Regex != "" {
-			if _, err := compile(c.Regex); err != nil {
-				return fmt.Errorf("%q: %w", path, err)
+			re, err := regexp.Compile(c.Regex)
+			if err != nil {
+				return Matcher{}, fmt.Errorf("%q: %w", path, err)
 			}
+			cc.regex = re
 		}
+		conds = append(conds, compiledPathCond{path: path, cond: cc})
 	}
-	return nil
+	return Matcher{conds: conds}, nil
 }
 
-func (m Match) Holds(v any) bool {
-	for path, c := range m {
-		got, _ := Lookup(v, path)
-		if !c.holds(String(got)) {
+// Empty reports whether m has no conditions.
+func (m Matcher) Empty() bool { return len(m.conds) == 0 }
+
+// Holds reports whether every condition in m holds for v.
+func (m Matcher) Holds(v any) bool {
+	for _, pc := range m.conds {
+		got, _ := Lookup(v, pc.path)
+		if !pc.cond.holds(String(got)) {
 			return false
 		}
 	}
 	return true
 }
 
-func (c Cond) holds(s string) bool {
-	if c.Equals != nil && s != *c.Equals {
+func (c compiledCond) holds(s string) bool {
+	if c.hasEquals && s != c.equals {
 		return false
 	}
-	if c.In != nil && !slices.Contains(c.In, s) {
+	if c.hasIn && !slices.Contains(c.in, s) {
 		return false
 	}
-	if c.Regex != "" {
-		re, err := compile(c.Regex)
-		if err != nil || !re.MatchString(s) {
-			return false
-		}
+	if c.regex != nil && !c.regex.MatchString(s) {
+		return false
 	}
 	return true
-}
-
-var regexps = struct {
-	sync.Mutex
-	m map[string]*regexp.Regexp
-}{m: map[string]*regexp.Regexp{}}
-
-func compile(pattern string) (*regexp.Regexp, error) {
-	regexps.Lock()
-	defer regexps.Unlock()
-	if re, ok := regexps.m[pattern]; ok {
-		return re, nil
-	}
-	re, err := regexp.Compile(pattern)
-	if err != nil {
-		return nil, err
-	}
-	regexps.m[pattern] = re
-	return re, nil
 }

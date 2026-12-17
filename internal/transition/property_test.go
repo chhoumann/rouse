@@ -11,14 +11,15 @@ import (
 func TestEngineProperties(t *testing.T) {
 	for seed := range uint64(200) {
 		rng := rand.New(rand.NewPCG(seed, 99))
-		p := Policy{
+		maxNoisy := rng.IntN(4)
+		p := mustCompile(t, PolicyConfig{
 			Noisy:         []string{"comments", "n", "checks"},
-			MaxNoisyWakes: rng.IntN(4),
+			MaxNoisyWakes: maxNoisy,
 			Ignore: []Filter{
 				{Field: "comments", Match: Match{"body": {Regex: "^ack"}}},
 				{Field: "checks", Match: Match{"key": {Regex: "^skip:"}}},
 			},
-		}
+		})
 		var snap Snapshot
 		var model struct {
 			state      map[string]any
@@ -49,17 +50,17 @@ func TestEngineProperties(t *testing.T) {
 				}
 				model.noisyWakes = 0
 			default:
-				wantWake := model.noisyWakes < p.MaxNoisyWakes
+				wantWake := model.noisyWakes < maxNoisy
 				if (tr != nil) != wantWake {
 					t.Fatalf("seed %d step %d: noisy change woke=%v, want %v (wakes so far %d, cap %d)",
-						seed, i, tr != nil, wantWake, model.noisyWakes, p.MaxNoisyWakes)
+						seed, i, tr != nil, wantWake, model.noisyWakes, maxNoisy)
 				}
 				if wantWake {
 					model.noisyWakes++
 				}
 			}
-			if model.noisyWakes > p.MaxNoisyWakes || next.NoisyWakes > p.MaxNoisyWakes {
-				t.Fatalf("seed %d step %d: noisy wakes %d exceed cap %d", seed, i, next.NoisyWakes, p.MaxNoisyWakes)
+			if model.noisyWakes > maxNoisy || next.NoisyWakes > maxNoisy {
+				t.Fatalf("seed %d step %d: noisy wakes %d exceed cap %d", seed, i, next.NoisyWakes, maxNoisy)
 			}
 			if next.Fingerprint != fingerprint(t, kept) {
 				t.Fatalf("seed %d step %d: ignored items changed the fingerprint", seed, i)

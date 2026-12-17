@@ -166,8 +166,8 @@ func (b *syncBuffer) String() string {
 // events lists a subject's events oldest first.
 func (h *harness) events(subject string) []api.Event {
 	h.t.Helper()
-	var out []api.Event
-	if err := h.client.Do(context.Background(), "GET", "/api/v1/events", map[string][]string{"subject": {subject}, "limit": {"1000"}}, nil, &out); err != nil {
+	out, err := h.client.Events(context.Background(), subject, 1000)
+	if err != nil {
 		h.t.Fatal(err)
 	}
 	slices.Reverse(out)
@@ -176,8 +176,8 @@ func (h *harness) events(subject string) []api.Event {
 
 func (h *harness) watch(spec api.WatchSpec) api.Watch {
 	h.t.Helper()
-	var w api.Watch
-	if err := h.client.Do(context.Background(), "POST", "/api/v1/watches", nil, spec, &w); err != nil {
+	w, err := h.client.AddWatch(context.Background(), spec)
+	if err != nil {
 		h.t.Fatal(err)
 	}
 	return w
@@ -185,8 +185,8 @@ func (h *harness) watch(spec api.WatchSpec) api.Watch {
 
 func (h *harness) get(id string) api.Watch {
 	h.t.Helper()
-	var w api.Watch
-	if err := h.client.Do(context.Background(), "GET", "/api/v1/watches/"+id, nil, nil, &w); err != nil {
+	w, err := h.client.Watch(context.Background(), id)
+	if err != nil {
 		h.t.Fatal(err)
 	}
 	return w
@@ -678,8 +678,8 @@ watches:
 
 	checkListMasked := func(h *harness) api.Watch {
 		t.Helper()
-		var ws []api.Watch
-		if err := h.client.Do(context.Background(), "GET", "/api/v1/watches", nil, nil, &ws); err != nil {
+		ws, err := h.client.Watches(context.Background())
+		if err != nil {
 			t.Fatal(err)
 		}
 		if len(ws) != 1 || ws[0].ID != "cfg-http" {
@@ -742,13 +742,13 @@ watches:
 func TestWatchMissingATargetArgIsRejected(t *testing.T) {
 	h := start(t, "targets:\n  orca: {type: exec, command: [\"true\", --to, \"{{.Args.to}}\"]}\n")
 	spec := api.WatchSpec{Kind: "http.json", Ref: "http://127.0.0.1:1/x", Fields: map[string]string{"s": "s"}, Target: "orca"}
-	err := h.client.Do(context.Background(), "POST", "/api/v1/watches", nil, spec, nil)
+	_, err := h.client.AddWatch(context.Background(), spec)
 	var apiErr *api.APIError
 	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusBadRequest || !strings.Contains(apiErr.Message, `"to"`) {
 		t.Fatalf("watch without --arg to: err = %v, want 400 naming to", err)
 	}
 	spec.Args = map[string]string{"to": "bot:x"}
-	if err := h.client.Do(context.Background(), "POST", "/api/v1/watches", nil, spec, nil); err != nil {
+	if _, err := h.client.AddWatch(context.Background(), spec); err != nil {
 		t.Fatalf("watch with its arg: %v", err)
 	}
 }
@@ -792,7 +792,7 @@ func TestDeletedWatchDropsItsPoller(t *testing.T) {
 	h := start(t, "targets:\n  a: {type: exec, command: [\"true\"]}\n")
 	w := h.watch(api.WatchSpec{Kind: "http.json", Ref: srv.URL, Fields: map[string]string{"s": "s"}, Target: "a", Interval: "20ms"})
 	h.polled(w.ID)
-	if err := h.client.Do(context.Background(), "DELETE", "/api/v1/watches/"+w.ID, nil, nil, nil); err != nil {
+	if err := h.client.DeleteWatch(context.Background(), w.ID); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(100 * time.Millisecond)
@@ -858,8 +858,10 @@ routes:
 	if wakes[0].Summary != "high-cpu:web-1: first observation" || wakes[1].Summary != "high-cpu:web-1: status firing -> resolved, value 97 -> 0" {
 		t.Fatalf("wakes = %q, %q", wakes[0].Summary, wakes[1].Summary)
 	}
-	var routes []api.Route
-	h.client.Do(context.Background(), "GET", "/api/v1/routes", nil, nil, &routes)
+	routes, err := h.client.Routes(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(routes) != 1 || routes[0].Deliveries != 3 || routes[0].Duplicates != 1 {
 		t.Fatalf("routes = %+v", routes)
 	}
@@ -954,8 +956,7 @@ routes:
 		}
 	}
 	eventually(t, "a failed attempt with the backlog queued", func() bool {
-		var rows []api.OutboxRow
-		h.client.Do(context.Background(), "GET", "/api/v1/outbox", map[string][]string{"status": {"pending"}}, nil, &rows)
+		rows, _ := h.client.Outbox(context.Background(), "pending", 0)
 		return len(rows) == 3 && rows[2].Attempts >= 1 && rows[2].LastError != ""
 	})
 
@@ -969,8 +970,10 @@ routes:
 	if w := wakes[0]; w.Count != 3 || w.State["version"] != "v3" || len(w.Coalesced) != 2 {
 		t.Fatalf("wake = %+v", w)
 	}
-	var rows []api.OutboxRow
-	h.client.Do(context.Background(), "GET", "/api/v1/outbox", map[string][]string{"status": {"delivered"}}, nil, &rows)
+	rows, err := h.client.Outbox(context.Background(), "delivered", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(rows) != 3 {
 		t.Fatalf("%d rows delivered, want 3", len(rows))
 	}
@@ -1225,8 +1228,8 @@ func TestNoisyChecksOverrideTheQuietDefault(t *testing.T) {
 	t.Setenv("GITHUB_TOKEN", "test-token")
 	h := start(t, fmt.Sprintf("github_api_url: %s\ntargets:\n  a: {type: exec, command: [\"true\"]}\n", gh.URL))
 	spec := api.WatchSpec{Kind: "github.pr", Ref: "acme/app#13", Target: "a", Interval: "20ms", Policy: api.PolicySpec{Noisy: []string{"checks"}}}
-	var w api.Watch
-	if err := h.client.Do(context.Background(), "POST", "/api/v1/watches", nil, spec, &w); err != nil {
+	w, err := h.client.AddWatch(context.Background(), spec)
+	if err != nil {
 		t.Fatalf("noisy checks on a pull request: %v", err)
 	}
 	h.polled(w.ID)
@@ -1237,7 +1240,7 @@ func TestNoisyChecksOverrideTheQuietDefault(t *testing.T) {
 	wantEvents(t, h.events("github.pr:acme/app#13"), "noisy: github.pr:acme/app#13: checks changed (~lint) (noisy wake 1)")
 
 	spec.Policy.Quiet = []string{"checks"}
-	err := h.client.Do(context.Background(), "POST", "/api/v1/watches", nil, spec, nil)
+	_, err = h.client.AddWatch(context.Background(), spec)
 	var apiErr *api.APIError
 	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusBadRequest || !strings.Contains(apiErr.Message, "both noisy and quiet") {
 		t.Fatalf("checks both noisy and quiet in one policy: err = %v, want 400", err)
@@ -2028,8 +2031,7 @@ routes:
 		t.Fatalf("post: %d %v", code, out)
 	}
 	eventually(t, "pending outbox row", func() bool {
-		var rows []api.OutboxRow
-		h.client.Do(context.Background(), "GET", "/api/v1/outbox", map[string][]string{"status": {"pending"}}, nil, &rows)
+		rows, _ := h.client.Outbox(context.Background(), "pending", 0)
 		return len(rows) == 1 && rows[0].Attempts >= 1
 	})
 	h.stop()
@@ -2112,8 +2114,7 @@ func TestControlPlaneValidationAndBounds(t *testing.T) {
 	h := start(t, "targets:\n  a: {type: exec, command: [\"true\"]}\n")
 
 	// Typo in outbox status query param returns 400 listing valid values.
-	var rows []api.OutboxRow
-	err := h.client.Do(context.Background(), "GET", "/api/v1/outbox", map[string][]string{"status": {"pendng"}}, nil, &rows)
+	_, err := h.client.Outbox(context.Background(), "pendng", 0)
 	var apiErr *api.APIError
 	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusBadRequest {
 		t.Fatalf("bad outbox status: err = %v, want 400", err)
@@ -2139,10 +2140,19 @@ func TestControlPlaneValidationAndBounds(t *testing.T) {
 	}
 
 	// API http.json watch with reserved field "prev" returns 400.
-	err = h.client.Do(context.Background(), "POST", "/api/v1/watches", nil,
-		api.WatchSpec{Kind: "http.json", Ref: "http://127.0.0.1:1/x", Target: "a", Fields: map[string]string{"prev": "x"}}, nil)
+	_, err = h.client.AddWatch(context.Background(),
+		api.WatchSpec{Kind: "http.json", Ref: "http://127.0.0.1:1/x", Target: "a", Fields: map[string]string{"prev": "x"}})
 	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusBadRequest || !strings.Contains(apiErr.Message, "prev") {
 		t.Fatalf("reserved field prev via API: err = %v, want 400 naming prev", err)
+	}
+
+	// API watch with invalid regex in policy fails fast at add time.
+	_, err = h.client.AddWatch(context.Background(), api.WatchSpec{
+		Kind: "http.json", Ref: "http://127.0.0.1:1/x", Target: "a", Fields: map[string]string{"s": "s"},
+		Policy: api.PolicySpec{EmitWhen: transition.Match{"s": {Regex: "[unclosed"}}},
+	})
+	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusBadRequest {
+		t.Fatalf("invalid regex via API: err = %v, want 400", err)
 	}
 
 	// limitParam caps excessively large limits at maxLimit.
@@ -2150,4 +2160,38 @@ func TestControlPlaneValidationAndBounds(t *testing.T) {
 	if got, err := limitParam(r, 20); err != nil || got != maxLimit {
 		t.Fatalf("limitParam(999999) = %d, %v; want %d, nil", got, err, maxLimit)
 	}
+}
+
+// Active API watches persisted in SQLite have their policies compiled once at
+// startup and keep working across daemon restarts.
+func TestRestartPrecompilesPersistedAPIWatchPolicies(t *testing.T) {
+	var state atomic.Value
+	state.Store("a")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"s":%q}`, state.Load().(string))
+	}))
+	defer srv.Close()
+
+	cfg := "targets:\n  a: {type: exec, command: [\"true\"]}\n"
+	dir := t.TempDir()
+	h := startIn(t, dir, cfg, quiet())
+	w := h.watch(api.WatchSpec{
+		Kind: "http.json", Ref: srv.URL, Fields: map[string]string{"s": "s"}, Target: "a", Interval: "20ms",
+		Policy: api.PolicySpec{EmitWhen: transition.Match{"s": {Regex: "^b$"}}},
+	})
+	h.polled(w.ID)
+	h.stop()
+
+	h = startIn(t, dir, cfg, quiet())
+	h.d.mu.Lock()
+	p := h.d.pollers[w.ID]
+	precompiled := p != nil && p.ready
+	h.d.mu.Unlock()
+	if !precompiled {
+		t.Fatal("persisted API watch policy was not precompiled on startup")
+	}
+
+	state.Store("b")
+	eventually(t, "restarted API watch to emit", func() bool { return len(h.events(w.Subject)) == 1 })
+	wantEvents(t, h.events(w.Subject), "substantive: "+w.Subject+": s a -> b")
 }

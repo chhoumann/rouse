@@ -21,7 +21,7 @@ import (
 func (d *Daemon) handler(tcp bool) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		writeJSON(w, http.StatusOK, api.HealthStatus{OK: true})
 	})
 	mux.HandleFunc("POST /hooks/{route}", d.hook)
 
@@ -94,7 +94,7 @@ func (d *Daemon) hook(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := d.store.Apply(r.Context(), now, batch)
 	if errors.Is(err, store.ErrDuplicate) {
-		writeJSON(w, http.StatusOK, map[string]any{"duplicate": true})
+		writeJSON(w, http.StatusOK, api.HookDuplicate{Duplicate: true})
 		return
 	}
 	if err != nil {
@@ -107,7 +107,7 @@ func (d *Daemon) hook(w http.ResponseWriter, r *http.Request) {
 	if res.Nudged > 0 {
 		signal(d.pollWake)
 	}
-	writeJSON(w, http.StatusAccepted, map[string]int{"items": len(del.Items), "transitions": res.Transitions, "nudged": res.Nudged})
+	writeJSON(w, http.StatusAccepted, api.HookResult{Items: len(del.Items), Transitions: res.Transitions, Nudged: res.Nudged})
 }
 
 const (
@@ -137,7 +137,7 @@ func (d *Daemon) apiAddWatch(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	watch, err := d.insertWatch(r.Context(), spec, prepared)
+	watch, err := d.insertWatch(r.Context(), prepared)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return

@@ -29,7 +29,15 @@ func open(t *testing.T, path string) *Store {
 
 func tempDB(t *testing.T) string { return filepath.Join(t.TempDir(), "rouse.db") }
 
-var statusPolicy = transition.Policy{EmitInitial: true}
+func mustCompilePolicy(cfg transition.PolicyConfig) transition.Policy {
+	p, err := transition.Compile(cfg)
+	if err != nil {
+		panic(err)
+	}
+	return p
+}
+
+var statusPolicy = mustCompilePolicy(transition.PolicyConfig{EmitInitial: true})
 
 func observe(stream string, obs transition.Observation, targets ...string) Update {
 	return Update{
@@ -122,10 +130,10 @@ func TestWatchLifecycle(t *testing.T) {
 		t.Fatalf("next poll at %v %v", at, ok)
 	}
 
+	completePolicy := mustCompilePolicy(transition.PolicyConfig{EmitInitial: true, AutoComplete: transition.Match{"state": {In: []string{"merged"}}}})
 	complete := Update{Stream: WatchStream("w1"), Subject: w.Subject, WatchID: "w1", Targets: []string{"bot"},
 		Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
-			return transition.Evaluate(prev, transition.Observation{"state": "merged"},
-				transition.Policy{EmitInitial: true, AutoComplete: transition.Match{"state": {In: []string{"merged"}}}}, t0)
+			return transition.Evaluate(prev, transition.Observation{"state": "merged"}, completePolicy, t0)
 		}}
 	got, err := s.Apply(ctx, t0, Batch{Updates: []Update{complete}, Poll: "w1"})
 	if err != nil {
@@ -198,10 +206,10 @@ func TestReconcileRetargetStartsOver(t *testing.T) {
 	if err := s.Reconcile(ctx, nil, []Watch{configWatch("rel", "github.pr:a/b#1")}, t0); err != nil {
 		t.Fatal(err)
 	}
+	mergedPolicy := mustCompilePolicy(transition.PolicyConfig{AutoComplete: transition.Match{"state": {In: []string{"merged"}}}})
 	merged := Update{Stream: WatchStream("rel"), Subject: "github.pr:a/b#1", WatchID: "rel",
 		Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
-			return transition.Evaluate(prev, transition.Observation{"state": "merged"},
-				transition.Policy{AutoComplete: transition.Match{"state": {In: []string{"merged"}}}}, t0)
+			return transition.Evaluate(prev, transition.Observation{"state": "merged"}, mergedPolicy, t0)
 		}}
 	if _, err := s.Apply(ctx, t0, Batch{Updates: []Update{merged}, Poll: "rel"}); err != nil {
 		t.Fatal(err)

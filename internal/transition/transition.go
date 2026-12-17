@@ -6,6 +6,7 @@ package transition
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -44,31 +45,48 @@ type Transition struct {
 	At          time.Time      `json:"at"`
 }
 
-type Policy struct {
+// PolicyConfig describes a transition policy before compilation. Pass it to
+// Compile to validate it and compile all regular expressions eagerly.
+type PolicyConfig struct {
 	// Noisy names fields whose changes are noisy. Fields in neither Noisy nor
 	// Quiet are substantive.
-	Noisy []string `json:"noisy"`
+	Noisy []string
 	// Quiet names fields whose changes never wake on their own. They are
 	// stored, and ride along when another field wakes.
-	Quiet []string `json:"quiet"`
+	Quiet []string
 	// Ignore drops list items and map entries before fingerprinting, so they
 	// never count as change.
-	Ignore []Filter `json:"ignore"`
+	Ignore []Filter
 	// EmitInitial wakes on the first observation instead of silently taking a baseline.
-	EmitInitial bool `json:"emit_initial"`
+	EmitInitial bool
 	// MaxNoisyWakes caps noisy-only wakes between substantive changes.
-	MaxNoisyWakes int `json:"max_noisy_wakes"`
+	MaxNoisyWakes int
 	// Cooldown is the minimum gap between noisy wakes.
-	Cooldown time.Duration `json:"cooldown"`
+	Cooldown time.Duration
 	// EmitWhen, when set, must hold for a change to wake.
-	EmitWhen Match `json:"emit_when,omitempty"`
+	EmitWhen Match
 	// SuppressWhen, when set and holding, stops a change from waking.
-	SuppressWhen Match `json:"suppress_when,omitempty"`
+	SuppressWhen Match
 	// AutoComplete, when set and holding, marks the subject completed. The
 	// observation that completes the subject always wakes, unless EmitWhen or
 	// SuppressWhen gate it: a first one even without EmitInitial, and a later
 	// one as substantive even when only noisy or quiet fields changed.
-	AutoComplete Match `json:"auto_complete,omitempty"`
+	AutoComplete Match
+}
+
+// Policy is a validated, compiled transition policy. Construct one with
+// Compile; Evaluate rejects an uncompiled zero-value Policy.
+type Policy struct {
+	compiled      bool
+	noisy         []string
+	quiet         []string
+	ignore        []compiledFilter
+	emitInitial   bool
+	maxNoisyWakes int
+	cooldown      time.Duration
+	emitWhen      Matcher
+	suppressWhen  Matcher
+	autoComplete  Matcher
 }
 
 // Filter drops the items of list field Field, or the entries of map field
@@ -78,45 +96,73 @@ type Filter struct {
 	Match Match  `json:"match"`
 }
 
-func (p Policy) Validate() error {
-	if p.MaxNoisyWakes < 0 {
-		return fmt.Errorf("max_noisy_wakes must be >= 0, got %d", p.MaxNoisyWakes)
-	}
-	if p.Cooldown < 0 {
-		return fmt.Errorf("cooldown must be >= 0, got %s", p.Cooldown)
-	}
-	for _, name := range p.Quiet {
-		if slices.Contains(p.Noisy, name) {
-			return fmt.Errorf("%q cannot be both noisy and quiet", name)
-		}
-	}
-	for i, f := range p.Ignore {
-		if f.Field == "" || len(f.Match) == 0 {
-			return fmt.Errorf("ignore[%d]: field and match are required", i)
-		}
-		if err := f.Match.Validate(); err != nil {
-			return fmt.Errorf("ignore[%d]: %w", i, err)
-		}
-	}
-	for _, pred := range []struct {
-		name string
-		m    Match
-	}{{"emit_when", p.EmitWhen}, {"suppress_when", p.SuppressWhen}, {"auto_complete", p.AutoComplete}} {
-		if err := pred.m.Validate(); err != nil {
-			return fmt.Errorf("%s: %w", pred.name, err)
-		}
-	}
-	return nil
+type compiledFilter struct {
+	field string
+	match Matcher
 }
 
-// Evaluate folds the observation next into prev under policy p. It returns the
-// snapshot to store and the transition to deliver, or nil. Evaluating the same
-// observation twice returns prev unchanged and no transition. It fails only
-// when an observation holds a value that is not JSON.
+// Compile validates cfg and compiles all regular expressions eagerly.
+func Compile(cfg PolicyConfig) (Policy, error) {
+	if cfg.MaxNoisyWakes < 0 {
+		return Policy{}, fmt.Errorf("max_noisy_wakes must be >= 0, got %d", cfg.MaxNoisyWakes)
+	}
+	if cfg.Cooldown < 0 {
+		return Policy{}, fmt.Errorf("cooldown must be >= 0, got %s", cfg.Cooldown)
+	}
+	for _, name := range cfg.Quiet {
+		if slices.Contains(cfg.Noisy, name) {
+			return Policy{}, fmt.Errorf("%q cannot be both noisy and quiet", name)
+		}
+	}
+	ignore := make([]compiledFilter, 0, len(cfg.Ignore))
+	for i, f := range cfg.Ignore {
+		if f.Field == "" || len(f.Match) == 0 {
+			return Policy{}, fmt.Errorf("ignore[%d]: field and match are required", i)
+		}
+		m, err := f.Match.Compile()
+		if err != nil {
+			return Policy{}, fmt.Errorf("ignore[%d]: %w", i, err)
+		}
+		ignore = append(ignore, compiledFilter{field: f.Field, match: m})
+	}
+	emitWhen, err := cfg.EmitWhen.Compile()
+	if err != nil {
+		return Policy{}, fmt.Errorf("emit_when: %w", err)
+	}
+	suppressWhen, err := cfg.SuppressWhen.Compile()
+	if err != nil {
+		return Policy{}, fmt.Errorf("suppress_when: %w", err)
+	}
+	autoComplete, err := cfg.AutoComplete.Compile()
+	if err != nil {
+		return Policy{}, fmt.Errorf("auto_complete: %w", err)
+	}
+	return Policy{
+		compiled:      true,
+		noisy:         slices.Clone(cfg.Noisy),
+		quiet:         slices.Clone(cfg.Quiet),
+		ignore:        ignore,
+		emitInitial:   cfg.EmitInitial,
+		maxNoisyWakes: cfg.MaxNoisyWakes,
+		cooldown:      cfg.Cooldown,
+		emitWhen:      emitWhen,
+		suppressWhen:  suppressWhen,
+		autoComplete:  autoComplete,
+	}, nil
+}
+
+// Evaluate folds the observation next into prev under compiled policy p. It
+// returns the snapshot to store and the transition to deliver, or nil.
+// Evaluating the same observation twice returns prev unchanged and no
+// transition. It fails only when p was not produced by Compile or when an
+// observation holds a value that is not JSON.
 //
 // Predicates (EmitWhen, SuppressWhen, AutoComplete) see the new fields, plus
 // the previous fields under "prev".
 func Evaluate(prev Snapshot, next Observation, p Policy, now time.Time) (Snapshot, *Transition, error) {
+	if !p.compiled {
+		return prev, nil, errors.New("policy must be compiled with Compile")
+	}
 	if prev.Completed {
 		return prev, nil, nil
 	}
@@ -131,13 +177,13 @@ func Evaluate(prev Snapshot, next Observation, p Policy, now time.Time) (Snapsho
 
 	snap := Snapshot{Fields: fields, Fingerprint: fp, NoisyWakes: prev.NoisyWakes, LastNoisyWake: prev.LastNoisyWake}
 	env := predicateEnv(fields, prev.Fields)
-	snap.Completed = len(p.AutoComplete) > 0 && p.AutoComplete.Holds(env)
+	snap.Completed = !p.autoComplete.Empty() && p.autoComplete.Holds(env)
 
 	var kind Kind
 	var changed []string
 	var wake bool
 	if prev.Fingerprint == "" {
-		kind, wake = Initial, p.EmitInitial || snap.Completed
+		kind, wake = Initial, p.emitInitial || snap.Completed
 	} else {
 		if changed, err = changedFields(prev.Fields, fields); err != nil {
 			return prev, nil, err
@@ -146,10 +192,10 @@ func Evaluate(prev Snapshot, next Observation, p Policy, now time.Time) (Snapsho
 		case snap.Completed || slices.ContainsFunc(changed, p.substantive):
 			kind, wake = Substantive, true
 			snap.NoisyWakes = 0
-		case slices.ContainsFunc(changed, p.noisy):
+		case slices.ContainsFunc(changed, p.noisyField):
 			kind = Noisy
-			cooled := p.Cooldown == 0 || prev.LastNoisyWake.IsZero() || now.Sub(prev.LastNoisyWake) >= p.Cooldown
-			wake = snap.NoisyWakes < p.MaxNoisyWakes && cooled
+			cooled := p.cooldown == 0 || prev.LastNoisyWake.IsZero() || now.Sub(prev.LastNoisyWake) >= p.cooldown
+			wake = snap.NoisyWakes < p.maxNoisyWakes && cooled
 		}
 	}
 	if !wake || !p.allows(env) {
@@ -180,41 +226,41 @@ func Evaluate(prev Snapshot, next Observation, p Policy, now time.Time) (Snapsho
 	return snap, t, nil
 }
 
-func (p Policy) noisy(name string) bool { return slices.Contains(p.Noisy, name) }
+func (p Policy) noisyField(name string) bool { return slices.Contains(p.noisy, name) }
 
 func (p Policy) substantive(name string) bool {
-	return !p.noisy(name) && !slices.Contains(p.Quiet, name)
+	return !p.noisyField(name) && !slices.Contains(p.quiet, name)
 }
 
 func (p Policy) allows(env map[string]any) bool {
-	if len(p.EmitWhen) > 0 && !p.EmitWhen.Holds(env) {
+	if !p.emitWhen.Empty() && !p.emitWhen.Holds(env) {
 		return false
 	}
-	return len(p.SuppressWhen) == 0 || !p.SuppressWhen.Holds(env)
+	return p.suppressWhen.Empty() || !p.suppressWhen.Holds(env)
 }
 
 // Filter returns a copy of next without the items and entries p ignores.
 // Filtering twice drops nothing more.
 func (p Policy) Filter(next Observation) Observation {
 	out := maps.Clone(next)
-	for _, f := range p.Ignore {
-		switch v := out[f.Field].(type) {
+	for _, f := range p.ignore {
+		switch v := out[f.field].(type) {
 		case []any:
 			kept := make([]any, 0, len(v))
 			for _, item := range v {
-				if !f.Match.Holds(item) {
+				if !f.match.Holds(item) {
 					kept = append(kept, item)
 				}
 			}
-			out[f.Field] = kept
+			out[f.field] = kept
 		case map[string]any:
 			kept := make(map[string]any, len(v))
 			for k, e := range v {
-				if !f.Match.Holds(map[string]any{"key": k, "value": e}) {
+				if !f.match.Holds(map[string]any{"key": k, "value": e}) {
 					kept[k] = e
 				}
 			}
-			out[f.Field] = kept
+			out[f.field] = kept
 		}
 	}
 	return out

@@ -21,7 +21,6 @@ func TestPerTargetOutboxIsolatesHangingTarget(t *testing.T) {
 	slowStarted, releaseSlow := make(chan struct{}), make(chan struct{})
 	var startOnce, releaseOnce sync.Once
 	unblockSlow := func() { releaseOnce.Do(func() { close(releaseSlow) }) }
-	defer unblockSlow()
 
 	var slowMu sync.Mutex
 	var slowWakes []target.Envelope
@@ -35,6 +34,7 @@ func TestPerTargetOutboxIsolatesHangingTarget(t *testing.T) {
 		slowMu.Unlock()
 	}))
 	defer slowSrv.Close()
+	defer unblockSlow()
 
 	fast := newWakeRecorder(t)
 	h := start(t, fmt.Sprintf(`

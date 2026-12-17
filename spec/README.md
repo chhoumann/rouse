@@ -25,22 +25,23 @@ curl -sSLo tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1
 java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers auto -cleanup -config RouseCore.cfg RouseCore.tla
 ```
 
-Last run (TLC2 2026.12.06 nightly, OpenJDK 21, Apple M-series, `RouseCore.cfg` as committed):
+Last run (TLC 2026.12.16, OpenJDK 21, 16 workers, `RouseCore.cfg` as committed):
 
 ```
 Model checking completed. No error has been found.
-387955718 states generated, 40795046 distinct states found, 0 states left on queue.
-The depth of the complete state graph search is 25.
-Finished in 25min 47s
+11175842 states generated, 1386514 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 22.
+Finished in 14min 29s
 ```
 
-Each property was also checked against a mutant that breaks it, with `Deliveries = {d1}` for speed, and TLC reported the violation:
+Each property was also checked against a mutant that breaks it, and TLC reported the violation:
 
 | Mutant | Violation |
 |---|---|
 | drop the `m.id \notin seen` guard | `DedupWithinTTL` |
 | remove the noisy cap (with `TypeOK` off, which catches it first) | `NoisyWakesBounded` |
 | skip one outbox insert | `NoLostTransition` |
+| drop the `~\E i \in DOMAIN seq : seq[i] = "delivering"` guard in `Claim` | `FIFOPerTarget` (after 167,788 states) |
 | a terminal first observation stays silent | `CompletionWakes` |
 | a noisy change past the budget completes silently (with `NoWakeOnUnchangedState` off, which catches it first) | `CompletionWakes` |
 | evaluate after completion | `CompletedIsFinal` |

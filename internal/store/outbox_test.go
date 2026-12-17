@@ -74,7 +74,7 @@ func TestClaimCoalescesBacklogAndPreservesNewArrivals(t *testing.T) {
 		enqueue(t, s, "a", v, t0)
 	}
 	c, err := s.Claim(ctx, "bot", t0, true)
-	if err != nil || c == nil || len(c.Rows) != 3 || len(c.IDs) != 3 || stateV(t, c.Rows[2]) != "3" {
+	if err != nil || c == nil || c.Stream != "a" || c.Target != "bot" || len(c.Rows) != 3 || stateV(t, c.Rows[2]) != "3" {
 		t.Fatalf("coalesced claim = %+v (err %v), want 3 rows ending at v=3", c, err)
 	}
 	// A new row arriving while c is in flight must stay pending after Delivered.
@@ -88,6 +88,52 @@ func TestClaimCoalescesBacklogAndPreservesNewArrivals(t *testing.T) {
 	pending, _ := s.Outbox(ctx, Pending, 10)
 	if len(pending) != 1 || stateV(t, pending[0]) != "4" {
 		t.Fatalf("pending rows = %+v, want v=4 untouched", pending)
+	}
+}
+
+func TestClaimUpdatesDoNotTouchNewlyArrivedPendingRows(t *testing.T) {
+	later := t0.Add(time.Minute)
+	retryAt := t0.Add(5 * time.Minute)
+	for _, op := range []string{"delivered", "failed", "release"} {
+		t.Run(op, func(t *testing.T) {
+			s := open(t, tempDB(t))
+			enqueue(t, s, "a", 1, t0)
+			c, err := s.Claim(ctx, "bot", t0, false)
+			if err != nil || c == nil {
+				t.Fatalf("claim: %+v %v", c, err)
+			}
+			// Enqueue a second row on the same (stream, target) while row 1 is delivering.
+			enqueue(t, s, "a", 2, later)
+
+			switch op {
+			case "delivered":
+				err = s.Delivered(ctx, c, later)
+			case "failed":
+				err = s.Failed(ctx, c, retryAt, 1, "boom")
+			case "release":
+				err = s.Release(ctx, c, retryAt)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			pending, err := s.Outbox(ctx, Pending, 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var row2 *OutboxRow
+			for i := range pending {
+				if stateV(t, pending[i]) == "2" {
+					row2 = &pending[i]
+				}
+			}
+			if row2 == nil {
+				t.Fatalf("newly arrived row 2 not pending after %s: %+v", op, pending)
+			}
+			if row2.Attempts != 0 || row2.LastError != "" || !row2.NextAttemptAt.Equal(later) {
+				t.Fatalf("newly arrived row 2 mutated by %s: %+v", op, *row2)
+			}
+		})
 	}
 }
 
@@ -286,11 +332,11 @@ func TestNextAttemptAtWaitsForTheBlockedHead(t *testing.T) {
 	}
 }
 
-// SQLite caps bound variables (32766 in the pinned driver), so a coalesced
-// claim and its completion must not hit that limit.
+// Coalescing and completing a large backlog uses O(1) SQL parameters rather
+// than binding one variable per row.
 func TestCoalescedClaimHasNoRowLimit(t *testing.T) {
 	s := open(t, tempDB(t))
-	const n = 33000
+	const n = 1500
 	if _, err := s.db.Exec(`
 		WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM seq WHERE i < ?)
 		INSERT INTO events (id, stream, subject, kind, summary, transition, created_at)
@@ -302,7 +348,7 @@ func TestCoalescedClaimHasNoRowLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	c, err := s.Claim(ctx, "bot", t0, true)
-	if err != nil || c == nil || len(c.Rows) != n || len(c.IDs) != n {
+	if err != nil || c == nil || len(c.Rows) != n {
 		t.Fatalf("coalesced claim of %d rows: err %v", n, err)
 	}
 	if err := s.Delivered(ctx, c, t0); err != nil {
@@ -332,7 +378,7 @@ func TestDeliveredFailedReleaseRejectEmptyClaim(t *testing.T) {
 		t.Fatalf("claim b: %+v %v", inFlight, err)
 	}
 
-	for _, bad := range []*Claim{nil, {}, {Rows: inFlight.Rows}} {
+	for _, bad := range []*Claim{nil, {}, {Stream: "b"}, {Target: "bot"}, {Rows: inFlight.Rows}} {
 		if err := s.Delivered(ctx, bad, t0); err == nil {
 			t.Errorf("Delivered(%#v) succeeded, want error", bad)
 		}

@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"strings"
 	"time"
 )
@@ -94,8 +93,9 @@ func pendingHeadsArgs(target string, extra ...any) []any {
 // Claim is an in-flight group of outbox rows for one (stream, target), oldest
 // first. The last row carries the latest state.
 type Claim struct {
-	IDs  []int64
-	Rows []OutboxRow
+	Stream string
+	Target string
+	Rows   []OutboxRow
 }
 
 // Claim claims the head pending row for target that has been due longest. When
@@ -131,78 +131,47 @@ func (s *Store) Claim(ctx context.Context, target string, now time.Time, coalesc
 		if err != nil {
 			return err
 		}
-		ids := make([]int64, len(rows))
-		for i, r := range rows {
-			ids[i] = r.ID
-		}
-		claim = &Claim{IDs: ids, Rows: rows}
+		claim = &Claim{Stream: stream, Target: target, Rows: rows}
 		return nil
 	})
 	return claim, err
 }
 
-// SQLite caps bound variables at 32766; chunk IDs well below that so a large
-// coalesced claim updates atomically without hitting the limit.
-const claimUpdateChunk = 1000
-
-type execer interface {
-	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
-}
-
-func (s *Store) updateClaim(ctx context.Context, c *Claim, setClause string, args ...any) error {
-	if c == nil || len(c.IDs) == 0 {
-		return errors.New("empty claim")
-	}
-	if len(c.IDs) <= claimUpdateChunk {
-		return execClaimChunk(ctx, s.db, setClause, args, c.IDs)
-	}
-	return s.tx(ctx, func(tx *sql.Tx) error {
-		for start := 0; start < len(c.IDs); start += claimUpdateChunk {
-			end := min(start+claimUpdateChunk, len(c.IDs))
-			if err := execClaimChunk(ctx, tx, setClause, args, c.IDs[start:end]); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-}
-
-func execClaimChunk(ctx context.Context, e execer, setClause string, setArgs []any, ids []int64) error {
-	var b strings.Builder
-	b.WriteString(`UPDATE outbox SET `)
-	b.WriteString(setClause)
-	b.WriteString(` WHERE status = ? AND id IN (`)
-	qArgs := make([]any, 0, len(setArgs)+1+len(ids))
-	qArgs = append(qArgs, setArgs...)
-	qArgs = append(qArgs, Delivering)
-	for i, id := range ids {
-		if i > 0 {
-			b.WriteByte(',')
-		}
-		b.WriteByte('?')
-		qArgs = append(qArgs, id)
-	}
-	b.WriteByte(')')
-	_, err := e.ExecContext(ctx, b.String(), qArgs...)
-	return err
-}
-
 // Delivered marks every row of the claim delivered.
 func (s *Store) Delivered(ctx context.Context, c *Claim, now time.Time) error {
-	return s.updateClaim(ctx, c, `status = ?, delivered_at = ?, last_error = ''`, Delivered, ms(now))
+	if c == nil || c.Stream == "" || c.Target == "" {
+		return errors.New("empty claim")
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE outbox SET status = ?, delivered_at = ?, last_error = '' WHERE stream = ? AND target = ? AND status = ?`,
+		Delivered, ms(now), c.Stream, c.Target, Delivering)
+	return err
 }
 
 // Failed returns the claim's rows to the queue at retryAt, or marks a row
 // dead once it has used maxAttempts.
 func (s *Store) Failed(ctx context.Context, c *Claim, retryAt time.Time, maxAttempts int, errMsg string) error {
-	return s.updateClaim(ctx, c, `status = CASE WHEN attempts >= ? THEN ? ELSE ? END, next_attempt_at = ?, last_error = ?`,
-		maxAttempts, Dead, Pending, ms(retryAt), truncate(errMsg))
+	if c == nil || c.Stream == "" || c.Target == "" {
+		return errors.New("empty claim")
+	}
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE outbox SET status = CASE WHEN attempts >= ? THEN ? ELSE ? END,
+			next_attempt_at = ?, last_error = ?
+		WHERE stream = ? AND target = ? AND status = ?`,
+		maxAttempts, Dead, Pending, ms(retryAt), truncate(errMsg), c.Stream, c.Target, Delivering)
+	return err
 }
 
 // Release returns an in-flight claim to pending at now without counting the
 // interrupted attempt or overwriting last_error.
 func (s *Store) Release(ctx context.Context, c *Claim, now time.Time) error {
-	return s.updateClaim(ctx, c, `status = ?, attempts = MAX(attempts - 1, 0), next_attempt_at = ?`, Pending, ms(now))
+	if c == nil || c.Stream == "" || c.Target == "" {
+		return errors.New("empty claim")
+	}
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE outbox SET status = ?, attempts = MAX(attempts - 1, 0), next_attempt_at = ?
+		WHERE stream = ? AND target = ? AND status = ?`,
+		Pending, ms(now), c.Stream, c.Target, Delivering)
+	return err
 }
 
 // ResetOrphanedDeliveries returns every delivering row left behind by a prior
@@ -216,47 +185,21 @@ func (s *Store) ResetOrphanedDeliveries(ctx context.Context, now time.Time) erro
 // FailUnknownTargets marks pending rows for any target not in knownTargets as
 // dead so rows for targets removed from config are not stranded pending.
 func (s *Store) FailUnknownTargets(ctx context.Context, knownTargets []string, now time.Time) (int64, error) {
-	known := make(map[string]bool, len(knownTargets))
-	for _, t := range knownTargets {
-		known[t] = true
+	query := `UPDATE outbox SET status = ?, attempts = attempts + 1, next_attempt_at = ?,
+		last_error = printf('no target named "%s" in config', target)
+		WHERE status = ?`
+	args := []any{Dead, ms(now), Pending}
+	if len(knownTargets) > 0 {
+		query += ` AND target NOT IN (?` + strings.Repeat(`,?`, len(knownTargets)-1) + `)`
+		for _, t := range knownTargets {
+			args = append(args, t)
+		}
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT target FROM outbox WHERE status = ?`, Pending)
+	res, err := s.db.ExecContext(ctx, query, args...)
 	if err != nil {
 		return 0, err
 	}
-	var unknown []string
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			rows.Close()
-			return 0, err
-		}
-		if !known[name] {
-			unknown = append(unknown, name)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return 0, err
-	}
-	rows.Close()
-	if len(unknown) == 0 {
-		return 0, nil
-	}
-	var total int64
-	err = s.tx(ctx, func(tx *sql.Tx) error {
-		for _, name := range unknown {
-			res, err := tx.ExecContext(ctx, `UPDATE outbox SET status = ?, attempts = attempts + 1, next_attempt_at = ?, last_error = ? WHERE status = ? AND target = ?`,
-				Dead, ms(now), truncate(fmt.Sprintf("no target named %q in config", name)), Pending, name)
-			if err != nil {
-				return err
-			}
-			n, _ := res.RowsAffected()
-			total += n
-		}
-		return nil
-	})
-	return total, err
+	return res.RowsAffected()
 }
 
 // NextAttemptAt is when the next head for target becomes claimable. ok is false

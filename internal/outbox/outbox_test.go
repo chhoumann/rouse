@@ -156,26 +156,6 @@ func TestBackoffIsCappedWithJitter(t *testing.T) {
 	}
 }
 
-func TestUnknownTargetGoesDead(t *testing.T) {
-	s, _ := store.Open(filepath.Join(t.TempDir(), "rouse.db"))
-	defer s.Close()
-	now := time.Now()
-	s.Apply(ctx, now, store.Batch{Updates: []store.Update{{
-		Stream: "x", Subject: "x", Targets: []string{"gone"},
-		Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
-			return transition.Evaluate(prev, transition.Observation{"v": 1}, transition.Policy{EmitInitial: true}, now)
-		},
-	}}})
-	w := &Worker{Store: s, Targets: map[string]*target.Target{}, Now: time.Now, BackoffBase: time.Second, BackoffMax: time.Minute, Log: slog.New(slog.DiscardHandler)}
-	if ok, err := w.DeliverOne(ctx, "gone"); !ok || err != nil {
-		t.Fatalf("DeliverOne(gone): ok=%v err=%v", ok, err)
-	}
-	dead, _ := s.Outbox(ctx, store.Dead, 10)
-	if len(dead) != 1 || dead[0].LastError != `no target named "gone" in config` {
-		t.Fatalf("dead = %+v, want 1 row with unknown target error", dead)
-	}
-}
-
 func TestWorkerRunDeadLettersUnknownTargetsWithEmptyTargets(t *testing.T) {
 	s, err := store.Open(filepath.Join(t.TempDir(), "rouse.db"))
 	if err != nil {

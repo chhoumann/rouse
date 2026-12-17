@@ -165,12 +165,11 @@ func (w *Worker) runTarget(ctx context.Context, name string, wake <-chan struct{
 }
 
 // DeliverOne claims and delivers one group of rows for targetName. It reports
-// whether anything was claimed (or dead-lettered when targetName is unconfigured).
+// whether anything was claimed.
 func (w *Worker) DeliverOne(ctx context.Context, targetName string) (bool, error) {
 	t := w.Targets[targetName]
 	if t == nil {
-		n, err := w.Store.FailUnknownTargets(context.WithoutCancel(ctx), w.targetNames(), w.now())
-		return n > 0, err
+		return false, nil
 	}
 	claim, err := w.Store.Claim(ctx, targetName, w.now(), t.Coalesce)
 	if err != nil || claim == nil {

@@ -3,6 +3,8 @@ package source
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/chhoumann/rouse/internal/transition"
@@ -100,14 +103,18 @@ func (g *GitHub) repoURL(r Ref, format string, args ...any) string {
 // limit pauses every watch until GitHub's rate limit lifts. Without a time
 // from GitHub, its docs say to wait at least a minute and back off
 // exponentially. The wait stops doubling at an hour, the primary rate limit
-// window.
+// window. Concurrent hits during an active cooldown share one strike.
 func (g *GitHub) limit(rl *RateLimitError) *RateLimitError {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	now := g.Fetcher.Now()
 	until := rl.Until
 	if until.IsZero() {
+		if now.Before(g.cooldown) {
+			return &RateLimitError{Until: g.cooldown}
+		}
 		g.strikes++
-		until = g.Fetcher.Now().Add(min(time.Minute<<min(g.strikes-1, 6), time.Hour))
+		until = now.Add(min(time.Minute<<min(g.strikes-1, 6), time.Hour))
 	}
 	if until.After(g.cooldown) {
 		g.cooldown = until
@@ -115,32 +122,45 @@ func (g *GitHub) limit(rl *RateLimitError) *RateLimitError {
 	return &RateLimitError{Until: g.cooldown}
 }
 
-// poll runs one conditional fetch session. After the first error every
-// fetch is a no-op and err holds it.
+// poll runs one conditional fetch session. It is safe for concurrent use by
+// goroutines within a single poll; after the first error sibling requests are
+// cancelled and subsequent fetches are no-ops.
 type poll struct {
 	g      *GitHub
 	ctx    context.Context
+	cancel context.CancelFunc
 	cache  *Cache
 	header http.Header
-	fresh  bool
-	err    error
+
+	mu    sync.Mutex
+	fresh bool
+	err   error
 }
 
 func (g *GitHub) start(ctx context.Context, cache *Cache) *poll {
-	p := &poll{g: g, ctx: ctx, cache: cache}
+	pctx, cancel := context.WithCancel(ctx)
+	p := &poll{g: g, ctx: pctx, cancel: cancel, cache: cache}
 	g.mu.Lock()
 	until := g.cooldown
 	g.mu.Unlock()
 	if g.Fetcher.Now().Before(until) {
 		p.err = &RateLimitError{Until: until}
+		cancel()
 		return p
 	}
-	p.header = g.header(ctx)
+	p.header = g.header(pctx)
 	return p
 }
 
+func (p *poll) failed() bool {
+	p.mu.Lock()
+	failed := p.err != nil
+	p.mu.Unlock()
+	return failed
+}
+
 func (p *poll) object(url string, out any) {
-	if p.err != nil {
+	if p.failed() {
 		return
 	}
 	body, fresh, err := p.g.Fetcher.Get(p.ctx, p.cache, url, p.header)
@@ -151,38 +171,45 @@ func (p *poll) object(url string, out any) {
 }
 
 // optional is object for a resource that may be missing: a 404 leaves out
-// as it was, is not an error, and reports false.
+// as it was, is not an error, does not cancel sibling requests, and reports
+// false.
 func (p *poll) optional(url string, out any) bool {
-	if p.err != nil {
+	if p.failed() {
 		return false
 	}
-	p.object(url, out)
-	if p.ignoreNotFound(url) {
+	body, fresh, err := p.g.Fetcher.Get(p.ctx, p.cache, url, p.header)
+	if isNotFound(err) {
+		p.noteNotFound(url)
 		return false
 	}
-	return p.err == nil
+	if err == nil {
+		err = transition.Decode(body, out)
+	}
+	p.note(fresh, err)
+	return err == nil
 }
 
 // optionalList is list for a resource that may be missing: a 404 on page 1 is
 // not an error and returns nil. A 404 on a later page fails the poll and
 // leaves page 1's cache entry intact.
 func (p *poll) optionalList(url, key string) []any {
-	if p.err != nil {
+	if p.failed() {
 		return nil
 	}
 	batch, fresh, err := p.g.Fetcher.getPage(p.ctx, p.cache, url, p.header, perPage, 1, key)
-	p.note(fresh, err)
-	if p.ignoreNotFound(pageURL(url, perPage, 1)) {
+	if isNotFound(err) {
+		p.noteNotFound(pageURL(url, perPage, 1))
 		return nil
 	}
-	if p.err != nil {
+	p.note(fresh, err)
+	if err != nil {
 		return nil
 	}
 	items := batch
-	for page := 2; len(batch) >= perPage; page++ {
+	for page := 2; len(batch) >= perPage && !p.failed(); page++ {
 		batch, fresh, err = p.g.Fetcher.getPage(p.ctx, p.cache, url, p.header, perPage, page, key)
 		p.note(fresh, err)
-		if p.err != nil {
+		if err != nil {
 			return nil
 		}
 		items = append(items, batch...)
@@ -190,23 +217,22 @@ func (p *poll) optionalList(url, key string) []any {
 	return items
 }
 
-func (p *poll) ignoreNotFound(url string) bool {
+func isNotFound(err error) bool {
 	var se *StatusError
-	if !errors.As(p.err, &se) || se.Code != http.StatusNotFound {
-		return false
-	}
+	return errors.As(err, &se) && se.Code == http.StatusNotFound
+}
+
+func (p *poll) noteNotFound(url string) {
 	prev, cached := p.cache.load(url)
 	p.cache.store(url, entry{notFound: true})
-	p.err = nil
 	if !cached || !prev.notFound {
-		p.fresh = true
+		p.note(true, nil)
 	}
-	return true
 }
 
 // list fetches every page of url. key names the array in an object page.
 func (p *poll) list(url, key string) []any {
-	if p.err != nil {
+	if p.failed() {
 		return nil
 	}
 	items, fresh, err := p.g.Fetcher.GetPages(p.ctx, p.cache, url, p.header, perPage, key)
@@ -215,53 +241,107 @@ func (p *poll) list(url, key string) []any {
 }
 
 // since fetches a list sorted newest first by the time at path, a page at a
-// time, until a page reaches past the time of the newest item the last poll
-// read. So a burst longer than a page between two polls hides nothing, even
+// time, until a page reaches past mark (the newest timestamp read by the last
+// poll). So a burst longer than a page between two polls hides nothing, even
 // one within the second GitHub dates that item to, and a quiet list costs one
-// request. A first poll reads one page.
-func (p *poll) since(url, path string) []any {
-	last, polled := p.cache.last(url, perPage, "")
-	mark := ""
-	if len(last) > 0 {
-		mark = str(last[0], path)
-	}
+// request. A first poll (polled == false) reads one page.
+func (p *poll) since(url, path string, polled bool, mark string) ([]any, string) {
 	var items []any
-	for page := 1; p.err == nil; page++ {
+	for page := 1; !p.failed(); page++ {
 		var batch []any
 		p.object(pageURL(url, perPage, page), &batch)
+		if p.failed() {
+			return nil, ""
+		}
 		items = append(items, batch...)
 		if !polled || len(batch) < perPage || str(batch[len(batch)-1], path) < mark {
 			break
 		}
 	}
-	return items
+	nextMark := ""
+	if len(items) > 0 {
+		nextMark = str(items[0], path)
+	}
+	return items, nextMark
+}
+
+// forEach runs fn(0)..fn(n-1) with at most limit concurrent goroutines,
+// stopping dispatch early if the poll fails or ctx is cancelled.
+func (p *poll) forEach(limit, n int, fn func(i int)) {
+	if n <= 0 || p.failed() {
+		return
+	}
+	workers := min(limit, n)
+	var idx atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				if p.failed() || p.ctx.Err() != nil {
+					return
+				}
+				i := int(idx.Add(1) - 1)
+				if i >= n {
+					return
+				}
+				fn(i)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func (p *poll) runBounded(limit int, tasks ...func()) {
+	p.forEach(limit, len(tasks), func(i int) { tasks[i]() })
 }
 
 // note drops the token after a 401, so the next poll resolves a new one.
+// On the first error, it cancels sibling requests and prefers propagating a
+// RateLimitError over a secondary cancellation error.
 func (p *poll) note(fresh bool, err error) {
-	p.fresh = p.fresh || fresh
 	if err == nil {
+		if fresh {
+			p.mu.Lock()
+			p.fresh = true
+			p.mu.Unlock()
+		}
 		return
 	}
 	var rl *RateLimitError
 	var se *StatusError
+	isRL := errors.As(err, &rl)
 	switch {
-	case errors.As(err, &rl):
+	case isRL:
 		err = p.g.limit(rl)
 	case errors.As(err, &se) && se.Code == http.StatusUnauthorized:
 		p.g.Token.Reset()
 	}
-	p.err = err
+	p.mu.Lock()
+	p.fresh = p.fresh || fresh
+	first := p.err == nil
+	if first || (isRL && !errors.As(p.err, new(*RateLimitError))) {
+		p.err = err
+	}
+	p.mu.Unlock()
+	if first {
+		p.cancel()
+	}
 }
 
 func (p *poll) result(obs transition.Observation) (transition.Observation, bool, error) {
-	if p.err != nil {
-		return nil, false, p.err
+	p.cancel()
+	p.mu.Lock()
+	err, fresh := p.err, p.fresh
+	p.mu.Unlock()
+	if err != nil {
+		return nil, false, err
 	}
 	p.g.mu.Lock()
 	p.g.strikes = 0
 	p.g.mu.Unlock()
-	return obs, p.fresh, nil
+	return obs, fresh, nil
 }
 
 // PR observes a pull request:
@@ -274,6 +354,7 @@ func (p *poll) result(obs transition.Observation) (transition.Observation, bool,
 //	comments         issue comments, review comments and review bodies; a COMMENTED review counts only here
 func (g *GitHub) PR(ctx context.Context, cache *Cache, r Ref) (transition.Observation, bool, error) {
 	p := g.start(ctx, cache)
+	defer p.cancel()
 	var pull struct {
 		State          string `json:"state"`
 		Merged         bool   `json:"merged"`
@@ -377,6 +458,7 @@ func num(v any, path string) int64 {
 // Issue observes an issue: state, labels, assignees and comments.
 func (g *GitHub) Issue(ctx context.Context, cache *Cache, r Ref) (transition.Observation, bool, error) {
 	p := g.start(ctx, cache)
+	defer p.cancel()
 	var issue struct {
 		State  string `json:"state"`
 		Labels []struct {
@@ -414,7 +496,36 @@ func (g *GitHub) Issue(ctx context.Context, cache *Cache, r Ref) (transition.Obs
 // front too, so a poll reports only the reviews the last poll did not read:
 // new, edited or dismissed ones, and on a pull request new to the window,
 // ones submitted since the last poll read it.
-const reviewedPRs = 25
+const (
+	reviewedPRs        = 25
+	repoConcurrency    = 5
+	maxRepoCursorBytes = 1900
+	maxOutOfWindowPRs  = 20
+)
+
+// RepoCursor holds the compact, durable poll state for a github.repo watch.
+// Persisted atomically alongside the watch snapshot, it keeps restart behavior
+// exact (no false review wakes, no dropped >100-comment bursts) while leaving
+// source.Cache strictly an ephemeral HTTP validator cache.
+type RepoCursor struct {
+	Polled            bool                     `json:"polled,omitempty"`
+	CommentMark       string                   `json:"comment_mark,omitempty"`
+	ReviewCommentMark string                   `json:"review_comment_mark,omitempty"`
+	WindowFloor       string                   `json:"window_floor,omitempty"`
+	PRUpdatedAt       map[int64]string         `json:"pr_updated_at,omitempty"`
+	WindowReviews     map[int64]PRReviewCursor `json:"window_reviews,omitempty"`
+}
+
+// PRReviewCursor records seen review state for one pull request in the 25-PR
+// review window. Exact mode stores Seen (short hashes of each projected
+// review). When many reviews would push the cursor past the size budget,
+// compact mode stores Digest + MaxAt instead so quiet restarts stay exact
+// while bounding cursor size under 2 KiB.
+type PRReviewCursor struct {
+	Digest string   `json:"d,omitempty"`
+	Seen   []string `json:"s,omitempty"`
+	MaxAt  string   `json:"m,omitempty"`
+}
 
 // Repo observes a repository:
 //
@@ -433,15 +544,63 @@ const reviewedPRs = 25
 // No issue or pull request entry changes when someone comments, so a comment
 // an ignore filter drops moves nothing. Every request is conditional, so a
 // quiet repository costs no rate limit.
-func (g *GitHub) Repo(ctx context.Context, cache *Cache, r Ref) (transition.Observation, bool, error) {
+func (g *GitHub) Repo(ctx context.Context, cache *Cache, cursor RepoCursor, r Ref) (transition.Observation, RepoCursor, bool, error) {
 	p := g.start(ctx, cache)
-	var repo struct {
-		DefaultBranch string `json:"default_branch"`
+	defer p.cancel()
+
+	var (
+		openIssues, pulls             []any
+		issueComments, reviewComments []any
+		nextCommentMark               string
+		nextReviewCommentMark         string
+		onDefault, releases           struct {
+			Runs []any `json:"workflow_runs"`
+		}
+		workflowList []any
+	)
+
+	// Phase 1: fetch independent repository endpoints with bounded concurrency.
+	p.runBounded(repoConcurrency,
+		func() {
+			var repo struct {
+				DefaultBranch string `json:"default_branch"`
+			}
+			p.object(g.repoURL(r, ""), &repo)
+			if p.failed() {
+				return
+			}
+			// Server-side filters keep the page to default branch and release runs,
+			// so a busy pull request queue cannot push them off it. A pull request
+			// from a fork's branch of the same name is not the default branch, and
+			// GitHub's own jobs, such as Dependabot updates and Pages builds, run as
+			// dynamic events named per job. With Actions disabled, both lists answer 404.
+			if p.optional(g.repoURL(r, "/actions/runs?exclude_pull_requests=true&branch=%s&per_page=%d", url.QueryEscape(repo.DefaultBranch), perPage), &onDefault) {
+				p.object(g.repoURL(r, "/actions/runs?exclude_pull_requests=true&event=release&per_page=%d", perPage), &releases)
+			}
+			if !p.failed() && (len(onDefault.Runs) == perPage || len(releases.Runs) == perPage) {
+				workflowList = p.list(g.repoURL(r, "/actions/workflows"), "workflows")
+			}
+		},
+		func() {
+			openIssues = p.list(g.repoURL(r, "/issues?state=open"), "")
+		},
+		func() {
+			pulls = p.list(g.repoURL(r, "/pulls?state=open"), "")
+		},
+		func() {
+			issueComments, nextCommentMark = p.since(g.repoURL(r, "/issues/comments?sort=created&direction=desc"), "created_at", cursor.Polled, cursor.CommentMark)
+		},
+		func() {
+			reviewComments, nextReviewCommentMark = p.since(g.repoURL(r, "/pulls/comments?sort=created&direction=desc"), "created_at", cursor.Polled, cursor.ReviewCommentMark)
+		},
+	)
+	if p.failed() {
+		obs, fresh, err := p.result(nil)
+		return obs, RepoCursor{}, fresh, err
 	}
-	p.object(g.repoURL(r, ""), &repo)
 
 	issues := map[string]any{}
-	for _, it := range p.list(g.repoURL(r, "/issues?state=open"), "") {
+	for _, it := range openIssues {
 		if at(it, "pull_request") != nil {
 			continue // GitHub lists pull requests as issues too
 		}
@@ -449,9 +608,6 @@ func (g *GitHub) Repo(ctx context.Context, cache *Cache, r Ref) (transition.Obse
 			"title": str(it, "title"), "author": str(it, "user.login"), "labels": labelNames(it),
 		}
 	}
-	pullsURL := g.repoURL(r, "/pulls?state=open")
-	lastPulls, _ := p.cache.last(pullsURL, perPage, "")
-	pulls := p.list(pullsURL, "")
 	prs := map[string]any{}
 	for _, pr := range pulls {
 		prs["#"+transition.String(at(pr, "number"))] = map[string]any{
@@ -459,62 +615,138 @@ func (g *GitHub) Repo(ctx context.Context, cache *Cache, r Ref) (transition.Obse
 			"head_sha": str(pr, "head.sha"), "labels": labelNames(pr),
 		}
 	}
-
-	issueComments := p.since(g.repoURL(r, "/issues/comments?sort=created&direction=desc"), "created_at")
-	reviewComments := p.since(g.repoURL(r, "/pulls/comments?sort=created&direction=desc"), "created_at")
 	comments := append(repoComments(issueComments, "comment", "issue_url"), repoComments(reviewComments, "review_comment", "pull_request_url")...)
 
 	active := slices.Clone(pulls)
 	slices.SortFunc(active, func(a, b any) int {
 		return cmp.Or(strings.Compare(str(b, "updated_at"), str(a, "updated_at")), cmp.Compare(num(b, "number"), num(a, "number")))
 	})
-	readAt := map[int64]string{}
-	for _, pr := range lastPulls {
-		readAt[num(pr, "number")] = str(pr, "updated_at")
+	window := active[:min(len(active), reviewedPRs)]
+
+	// Phase 2: fetch per-PR review lists with bounded concurrency into pre-sized
+	// slots so output ordering is deterministic regardless of completion order.
+	prReviews := make([][]any, len(window))
+	p.forEach(repoConcurrency, len(window), func(i int) {
+		n := num(window[i], "number")
+		prReviews[i] = p.list(g.repoURL(r, "/pulls/%d/reviews", n), "")
+	})
+	if p.failed() {
+		obs, fresh, err := p.result(nil)
+		return obs, RepoCursor{}, fresh, err
 	}
+
+	type prSummary struct {
+		digest, maxAt string
+	}
+	summaries := make(map[int64]prSummary, len(window))
+	nextWindow := make(map[int64]PRReviewCursor, len(window))
 	reviews := []any{}
-	for _, pr := range active[:min(len(active), reviewedPRs)] {
+	for i, pr := range window {
 		n := num(pr, "number")
-		url := g.repoURL(r, "/pulls/%d/reviews", n)
-		last, inWindow := p.cache.last(url, perPage, "")
-		read := map[string]bool{}
-		for _, rv := range last {
-			read[transition.String(rv)] = true
+		prevPR, inWindow := cursor.WindowReviews[n]
+
+		type projReview struct {
+			item        map[string]any
+			hash        string
+			state       string
+			submittedAt string
 		}
-		for _, rv := range p.list(url, "") {
+		var projected []projReview
+		var hashes []string
+		maxAt := ""
+		for _, rv := range prReviews[i] {
 			state, body := str(rv, "state"), str(rv, "body")
-			switch {
 			// An empty COMMENTED review only holds review comments, which comments has.
-			case state == "PENDING", state == "COMMENTED" && body == "":
+			if state == "PENDING" || (state == "COMMENTED" && body == "") {
 				continue
+			}
+			author, submittedAt := str(rv, "user.login"), str(rv, "submitted_at")
+			id := at(rv, "id")
+			h := reviewHash(id, author, state, body, submittedAt)
+			hashes = append(hashes, h)
+			if submittedAt > maxAt {
+				maxAt = submittedAt
+			}
+			projected = append(projected, projReview{
+				item: map[string]any{
+					"id": id, "pr": at(pr, "number"), "author": author,
+					"state": state, "body": body, "submitted_at": submittedAt,
+				},
+				hash:        h,
+				state:       state,
+				submittedAt: submittedAt,
+			})
+		}
+		digest := reviewDigest(hashes)
+		summaries[n] = prSummary{digest: digest, maxAt: maxAt}
+
+		sortedHashes := slices.Clone(hashes)
+		slices.Sort(sortedHashes)
+		sortedHashes = slices.Compact(sortedHashes)
+		if len(sortedHashes) > 0 {
+			nextWindow[n] = PRReviewCursor{Seen: sortedHashes}
+		} else {
+			nextWindow[n] = PRReviewCursor{}
+		}
+
+		// Suppress reviews already accounted for by the previous cursor.
+		if inWindow && prevPR.Digest != "" && digest == prevPR.Digest {
+			continue
+		}
+		var seenSet map[string]bool
+		if inWindow && prevPR.Digest == "" && len(prevPR.Seen) > 0 {
+			seenSet = make(map[string]bool, len(prevPR.Seen))
+			for _, h := range prevPR.Seen {
+				seenSet[h] = true
+			}
+		}
+		cutoff := ""
+		if !inWindow {
+			cutoff = cursor.PRUpdatedAt[n]
+			if cutoff == "" && cursor.WindowFloor != "" {
+				cutoff = cursor.WindowFloor
+			}
+		}
+		for _, rv := range projected {
+			switch {
 			// A review the last poll read as it is now is no news.
-			case inWindow && read[transition.String(rv)]:
+			case inWindow && prevPR.Digest == "" && seenSet[rv.hash]:
+				continue
+			case inWindow && prevPR.Digest != "" && rv.submittedAt <= prevPR.MaxAt && rv.state != "DISMISSED":
 				continue
 			// Nor is one a pull request new to the window had at the last poll,
 			// unless it is dismissed: GitHub does not date a dismissal, which
 			// may have come after the last poll read the review.
-			case !inWindow && readAt[n] != "" && str(rv, "submitted_at") <= readAt[n] && state != "DISMISSED":
+			case !inWindow && cutoff != "" && rv.submittedAt <= cutoff && rv.state != "DISMISSED":
 				continue
 			}
-			reviews = append(reviews, map[string]any{
-				"id": at(rv, "id"), "pr": at(pr, "number"), "author": str(rv, "user.login"),
-				"state": state, "body": body, "submitted_at": str(rv, "submitted_at"),
-			})
+			reviews = append(reviews, rv.item)
 		}
 	}
 
-	// Server-side filters keep the page to default branch and release runs,
-	// so a busy pull request queue cannot push them off it. A pull request
-	// from a fork's branch of the same name is not the default branch, and
-	// GitHub's own jobs, such as Dependabot updates and Pages builds, run as
-	// dynamic events named per job.
-	var onDefault, releases struct {
-		Runs []any `json:"workflow_runs"`
+	nextCursor := RepoCursor{
+		Polled:            true,
+		CommentMark:       nextCommentMark,
+		ReviewCommentMark: nextReviewCommentMark,
 	}
-	// With Actions disabled, both lists answer 404.
-	if p.optional(g.repoURL(r, "/actions/runs?exclude_pull_requests=true&branch=%s&per_page=%d", url.QueryEscape(repo.DefaultBranch), perPage), &onDefault) {
-		p.object(g.repoURL(r, "/actions/runs?exclude_pull_requests=true&event=release&per_page=%d", perPage), &releases)
+	if len(nextWindow) > 0 {
+		nextCursor.WindowReviews = nextWindow
 	}
+	if rest := active[len(window):]; len(rest) > 0 {
+		keep := min(len(rest), maxOutOfWindowPRs)
+		nextCursor.PRUpdatedAt = make(map[int64]string, keep)
+		for _, pr := range rest[:keep] {
+			nextCursor.PRUpdatedAt[num(pr, "number")] = str(pr, "updated_at")
+		}
+		if len(rest) > keep {
+			nextCursor.WindowFloor = str(rest[keep], "updated_at")
+		}
+	}
+	compactRepoCursor(&nextCursor, func(n int64) (string, string) {
+		s := summaries[n]
+		return s.digest, s.maxAt
+	}, active[len(window):])
+
 	// A full page may have pushed newer runs of a workflow off it, so a run
 	// older than every run on a full page may not be its workflow's newest.
 	// GitHub numbers runs in the order they start.
@@ -541,21 +773,95 @@ func (g *GitHub) Repo(ctx context.Context, cache *Cache, r Ref) (transition.Obse
 		}
 		addWorkflow(workflows, "workflow:"+str(run, "name"), state)
 	}
-	if len(onDefault.Runs) == perPage || len(releases.Runs) == perPage {
-		for _, w := range p.list(g.repoURL(r, "/actions/workflows"), "workflows") {
-			if name := "workflow:" + str(w, "name"); str(w, "state") == "active" && workflows[name] == nil {
-				workflows[name] = "unknown"
-			}
+	for _, w := range workflowList {
+		if name := "workflow:" + str(w, "name"); str(w, "state") == "active" && workflows[name] == nil {
+			workflows[name] = "unknown"
 		}
 	}
 
-	return p.result(transition.Observation{
+	obs, fresh, err := p.result(transition.Observation{
 		"issues":    issues,
 		"prs":       prs,
 		"comments":  comments,
 		"reviews":   reviews,
 		"workflows": workflows,
 	})
+	if err != nil {
+		return nil, RepoCursor{}, false, err
+	}
+	return obs, nextCursor, fresh, nil
+}
+
+func reviewHash(id any, author, state, body, submittedAt string) string {
+	raw, _ := transition.Canonical(map[string]any{
+		"id": id, "author": author, "state": state, "body": body, "submitted_at": submittedAt,
+	})
+	sum := sha256.Sum256(raw)
+	return base64.RawURLEncoding.EncodeToString(sum[:8])
+}
+
+func reviewDigest(hashes []string) string {
+	if len(hashes) == 0 {
+		return ""
+	}
+	sorted := slices.Clone(hashes)
+	slices.Sort(sorted)
+	h := sha256.New()
+	for _, s := range sorted {
+		h.Write([]byte(s))
+		h.Write([]byte{0})
+	}
+	return base64.RawURLEncoding.EncodeToString(h.Sum(nil)[:8])
+}
+
+// compactRepoCursor keeps the JSON-encoded cursor under maxRepoCursorBytes.
+// It preserves exact per-review hashes for small/typical repos and degrades
+// the busiest PRs first to Digest+MaxAt, then trims oldest PRUpdatedAt entries
+// into WindowFloor if still needed.
+func compactRepoCursor(c *RepoCursor, summary func(int64) (digest, maxAt string), outOfWindow []any) {
+	encodedLen := func() int {
+		b, _ := json.Marshal(c)
+		return len(b)
+	}
+	if encodedLen() <= maxRepoCursorBytes {
+		return
+	}
+	// Sort window PRs by descending Seen count (tie-break PR number) so we
+	// compact the largest review lists first, deterministically.
+	type prCount struct {
+		n     int64
+		count int
+	}
+	var candidates []prCount
+	for n, rc := range c.WindowReviews {
+		if len(rc.Seen) > 2 {
+			candidates = append(candidates, prCount{n: n, count: len(rc.Seen)})
+		}
+	}
+	slices.SortFunc(candidates, func(a, b prCount) int {
+		return cmp.Or(cmp.Compare(b.count, a.count), cmp.Compare(a.n, b.n))
+	})
+	for _, cand := range candidates {
+		digest, maxAt := summary(cand.n)
+		c.WindowReviews[cand.n] = PRReviewCursor{Digest: digest, MaxAt: maxAt}
+		if encodedLen() <= maxRepoCursorBytes {
+			return
+		}
+	}
+	// If still over budget, trim oldest out-of-window PRUpdatedAt entries into
+	// WindowFloor. outOfWindow is sorted newest-first, so walk backwards.
+	for i := min(len(outOfWindow), maxOutOfWindowPRs) - 1; i >= 0 && encodedLen() > maxRepoCursorBytes; i-- {
+		n := num(outOfWindow[i], "number")
+		if ts, ok := c.PRUpdatedAt[n]; ok {
+			if ts > c.WindowFloor {
+				c.WindowFloor = ts
+			}
+			delete(c.PRUpdatedAt, n)
+		}
+	}
+	if len(c.PRUpdatedAt) == 0 {
+		c.PRUpdatedAt = nil
+	}
 }
 
 // addWorkflow sets workflows[name] to state. Two workflows may share a name.
@@ -617,6 +923,7 @@ func labelNames(v any) []any {
 // completed), conclusion and head_sha.
 func (g *GitHub) Run(ctx context.Context, cache *Cache, r Ref) (transition.Observation, bool, error) {
 	p := g.start(ctx, cache)
+	defer p.cancel()
 	var run struct {
 		Status     string `json:"status"`
 		Conclusion string `json:"conclusion"`

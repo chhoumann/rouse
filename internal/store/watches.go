@@ -22,11 +22,12 @@ const (
 	OriginConfig = "config"
 )
 
-// Watch is a polled subject. Spec is the watch's spec as JSON. The store
-// reads only its ref, in Reconcile.
+// Watch is a polled subject. Spec is opaque watch spec JSON; the store never
+// parses it. Changing Subject or ResetKey on a config watch resets it.
 type Watch struct {
 	ID         string
 	Subject    string
+	ResetKey   string
 	Spec       json.RawMessage
 	Origin     string
 	Status     string
@@ -37,13 +38,13 @@ type Watch struct {
 	CreatedAt  time.Time
 }
 
-const watchColumns = `id, subject, spec, origin, status, interval_ms, next_poll_at, last_poll_at, last_error, created_at`
+const watchColumns = `id, subject, reset_key, spec, origin, status, interval_ms, next_poll_at, last_poll_at, last_error, created_at`
 
 func scanWatch(row interface{ Scan(...any) error }) (Watch, error) {
 	var w Watch
 	var spec string
 	var interval, next, last, created int64
-	err := row.Scan(&w.ID, &w.Subject, &spec, &w.Origin, &w.Status, &interval, &next, &last, &w.LastError, &created)
+	err := row.Scan(&w.ID, &w.Subject, &w.ResetKey, &spec, &w.Origin, &w.Status, &interval, &next, &last, &w.LastError, &created)
 	w.Spec = json.RawMessage(spec)
 	w.Interval = time.Duration(interval) * time.Millisecond
 	w.NextPollAt, w.LastPollAt, w.CreatedAt = fromMS(next), fromMS(last), fromMS(created)
@@ -54,9 +55,9 @@ func scanWatch(row interface{ Scan(...any) error }) (Watch, error) {
 // when the ID is taken.
 func (s *Store) InsertWatch(ctx context.Context, w Watch) (bool, error) {
 	res, err := s.db.ExecContext(ctx, `
-		INSERT INTO watches (id, subject, spec, origin, status, interval_ms, next_poll_at, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`,
-		w.ID, w.Subject, string(w.Spec), w.Origin, Active, w.Interval.Milliseconds(), ms(w.NextPollAt), ms(w.CreatedAt))
+		INSERT INTO watches (id, subject, reset_key, spec, origin, status, interval_ms, next_poll_at, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`,
+		w.ID, w.Subject, w.ResetKey, string(w.Spec), w.Origin, Active, w.Interval.Milliseconds(), ms(w.NextPollAt), ms(w.CreatedAt))
 	if err != nil {
 		return false, err
 	}
@@ -67,9 +68,9 @@ func (s *Store) InsertWatch(ctx context.Context, w Watch) (bool, error) {
 // Reconcile makes the database match the config in one transaction. The route
 // table holds exactly routes, keeping the counters of routes that stay. The
 // config watches are exactly watches: a new one is due at now, a kept one
-// keeps its status and snapshot, and one whose subject or ref changed starts
-// over. The subject names the kind, but can hide part of the ref, such as an
-// http.json URL's query.
+// keeps its status and snapshot, and one whose subject or reset key changed
+// starts over. The subject names the kind, but can hide part of the target,
+// such as an http.json URL's query.
 func (s *Store) Reconcile(ctx context.Context, routes []string, watches []Watch, now time.Time) error {
 	return s.tx(ctx, func(tx *sql.Tx) error {
 		keep, err := json.Marshal(append([]string{}, routes...))
@@ -122,40 +123,32 @@ func (s *Store) Reconcile(ctx context.Context, routes []string, watches []Watch,
 }
 
 func reconcileWatch(ctx context.Context, tx *sql.Tx, w Watch, now time.Time) error {
-	var subject, origin, spec string
-	err := tx.QueryRowContext(ctx, `SELECT subject, origin, spec FROM watches WHERE id = ?`, w.ID).Scan(&subject, &origin, &spec)
+	var subject, resetKey, origin string
+	err := tx.QueryRowContext(ctx, `SELECT subject, reset_key, origin FROM watches WHERE id = ?`, w.ID).Scan(&subject, &resetKey, &origin)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		_, err = tx.ExecContext(ctx, `
-			INSERT INTO watches (id, subject, spec, origin, status, interval_ms, next_poll_at, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			w.ID, w.Subject, string(w.Spec), OriginConfig, Active, w.Interval.Milliseconds(), ms(now), ms(now))
+			INSERT INTO watches (id, subject, reset_key, spec, origin, status, interval_ms, next_poll_at, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			w.ID, w.Subject, w.ResetKey, string(w.Spec), OriginConfig, Active, w.Interval.Milliseconds(), ms(now), ms(now))
 		return err
 	case err != nil:
 		return err
 	case origin != OriginConfig:
 		return fmt.Errorf("watch %s: the id belongs to a watch added through the API", w.ID)
-	case subject == w.Subject && specRef(spec) == specRef(string(w.Spec)):
+	case subject == w.Subject && resetKey == w.ResetKey:
 		_, err = tx.ExecContext(ctx, `UPDATE watches SET spec = ?, interval_ms = ? WHERE id = ?`,
 			string(w.Spec), w.Interval.Milliseconds(), w.ID)
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `
-		UPDATE watches SET subject = ?, spec = ?, interval_ms = ?, status = ?, next_poll_at = ?, last_poll_at = 0, last_error = ''
+		UPDATE watches SET subject = ?, reset_key = ?, spec = ?, interval_ms = ?, status = ?, next_poll_at = ?, last_poll_at = 0, last_error = ''
 		WHERE id = ?`,
-		w.Subject, string(w.Spec), w.Interval.Milliseconds(), Active, ms(now), w.ID); err != nil {
+		w.Subject, w.ResetKey, string(w.Spec), w.Interval.Milliseconds(), Active, ms(now), w.ID); err != nil {
 		return err
 	}
 	_, err = tx.ExecContext(ctx, `DELETE FROM snapshots WHERE stream = ?`, WatchStream(w.ID))
 	return err
-}
-
-func specRef(spec string) string {
-	var s struct {
-		Ref string `json:"ref"`
-	}
-	json.Unmarshal([]byte(spec), &s)
-	return s.Ref
 }
 
 func (s *Store) Watch(ctx context.Context, id string) (Watch, error) {

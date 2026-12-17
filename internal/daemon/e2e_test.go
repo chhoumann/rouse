@@ -2188,3 +2188,146 @@ func TestRestartKeepsPersistedAPIWatchPolicy(t *testing.T) {
 	eventually(t, "restarted API watch to emit", func() bool { return len(h.events(w.Subject)) == 1 })
 	wantEvents(t, h.events(w.Subject), "substantive: "+w.Subject+": s a -> b")
 }
+
+// Restarting rouse serve on a quiet github.repo watch must produce zero false
+// review wakes: both for PRs already inside the 25-PR review window (even with
+// old reviews absent from snapshot.reviews) and for PRs that enter the window
+// after restart. A genuinely new review after restart still wakes.
+func TestRepoWatchRestartQuietProducesZeroFalseReviewWakes(t *testing.T) {
+	gh := fakegithub.New()
+	defer gh.Close()
+	gh.SetRepo("acme/app", func(*fakegithub.Repo) {})
+	for n := 2; n <= 31; n++ {
+		gh.SetPR(fmt.Sprintf("acme/app#%d", n), func(p *fakegithub.PR) {
+			p.Title, p.User, p.HeadSHA = fmt.Sprintf("change %d", n), "alice", "s"
+			switch n {
+			case 2:
+				p.Reviews = []fakegithub.Comment{{ID: 1, User: "bob", State: "CHANGES_REQUESTED", Body: "please split"}}
+			case 3:
+				p.Reviews = []fakegithub.Comment{{ID: 2, User: "dave", State: "APPROVED", Body: "ship"}}
+			case 10:
+				p.Reviews = []fakegithub.Comment{{ID: 3, User: "alice", State: "APPROVED", Body: "lgtm"}}
+			}
+		})
+	}
+	t.Setenv("GITHUB_TOKEN", "test-token")
+	cfg := fmt.Sprintf(`
+github_api_url: %s
+targets:
+  a: {type: exec, command: ["true"]}
+watches:
+  - id: repo
+    kind: github.repo
+    ref: "acme/app"
+    target: a
+    interval: 20ms
+    policy:
+      ignore:
+        - {field: comments, match: {author: {equals: "me"}}}
+`, gh.URL)
+
+	dir := t.TempDir()
+	h := startIn(t, dir, cfg, quiet())
+	subject := "github.repo:acme/app"
+	h.polled("repo")
+
+	// Bring #2 into the 25-PR window via an ignored comment before restart.
+	// Its old review #1 is suppressed (not stored in snapshot.reviews), while
+	// the persisted cursor records #2 in window_reviews with review #1's hash.
+	gh.SetPR("acme/app#2", func(p *fakegithub.PR) {
+		p.Comments = append(p.Comments, fakegithub.Comment{ID: 100, User: "me", Body: "rebased"})
+	})
+	h.polled("repo")
+	if ev := h.events(subject); len(ev) != 0 {
+		t.Fatalf("before restart: unexpected wakes: %v", summaries(ev))
+	}
+	h.stop()
+
+	// Restart on the same database directory with a cold in-memory HTTP cache.
+	h = startIn(t, dir, cfg, quiet())
+	h.polled("repo")
+	h.polled("repo")
+	if ev := h.events(subject); len(ev) != 0 {
+		t.Fatalf("quiet restart emitted false review wakes: %v", summaries(ev))
+	}
+
+	// Bring #3 (outside the 25-PR window before restart) into the window after
+	// restart; its persisted pr_updated_at still suppresses old review #2.
+	gh.SetPR("acme/app#3", func(p *fakegithub.PR) {
+		p.Comments = append(p.Comments, fakegithub.Comment{ID: 101, User: "me", Body: "ping"})
+	})
+	h.polled("repo")
+	if ev := h.events(subject); len(ev) != 0 {
+		t.Fatalf("PR entering window after restart woke on old review: %v", summaries(ev))
+	}
+
+	// A genuinely new review after restart still wakes with only the new review
+	// added alongside the baseline review #3.
+	gh.SetPR("acme/app#2", func(p *fakegithub.PR) {
+		p.Reviews = append(p.Reviews, fakegithub.Comment{ID: 500, User: "carol", State: "APPROVED", Body: "looks great"})
+	})
+	h.polled("repo")
+	events := h.events(subject)
+	wantEvents(t, events, "noisy: github.repo:acme/app: reviews changed (noisy wake 1)")
+	var ids []string
+	for _, r := range repoEvent(t, events[0]).State.Reviews {
+		ids = append(ids, r.Author+":"+r.ID.String())
+	}
+	if got := strings.Join(ids, " "); got != "carol:500 alice:3" {
+		t.Fatalf("reviews = %q, want %q", got, "carol:500 alice:3")
+	}
+}
+
+// A >100-comment burst that arrives while rouse serve is down must not drop
+// comments pushed past page 1 when the daemon restarts.
+func TestRepoWatchRestartDoesNotDropCommentBurstsDuringDowntime(t *testing.T) {
+	gh := fakegithub.New()
+	defer gh.Close()
+	gh.SetRepo("acme/app", func(*fakegithub.Repo) {})
+	gh.SetIssue("acme/app#1", func(i *fakegithub.Issue) {
+		i.Title = "flaky test"
+		i.Comments = []fakegithub.Comment{{ID: 1, User: "alice", Body: "initial report"}}
+	})
+	t.Setenv("GITHUB_TOKEN", "test-token")
+	cfg := fmt.Sprintf(`
+github_api_url: %s
+targets:
+  a: {type: exec, command: ["true"]}
+watches:
+  - id: repo
+    kind: github.repo
+    ref: "acme/app"
+    target: a
+    interval: 20ms
+    policy:
+      ignore:
+        - {field: comments, match: {author: {equals: "ci-bot"}}}
+`, gh.URL)
+
+	dir := t.TempDir()
+	h := startIn(t, dir, cfg, quiet())
+	subject := "github.repo:acme/app"
+	h.polled("repo")
+	h.stop()
+
+	// Downtime burst: carol posts a real comment, followed by 120 ignored bot
+	// comments that push carol's comment onto page 2.
+	gh.SetIssue("acme/app#1", func(i *fakegithub.Issue) {
+		i.Comments = append(i.Comments, fakegithub.Comment{ID: 1000, User: "carol", Body: "critical regression"})
+		for id := range int64(120) {
+			i.Comments = append(i.Comments, fakegithub.Comment{ID: 1001 + id, User: "ci-bot", Body: "retrying"})
+		}
+	})
+
+	h = startIn(t, dir, cfg, quiet())
+	h.polled("repo")
+	events := h.events(subject)
+	wantEvents(t, events, "noisy: github.repo:acme/app: comments changed (noisy wake 1)")
+	var ids []string
+	for _, c := range repoEvent(t, events[0]).State.Comments {
+		ids = append(ids, c.Author+":"+c.ID.String())
+	}
+	if got := strings.Join(ids, " "); got != "carol:1000 alice:1" {
+		t.Fatalf("comments = %q, want %q", got, "carol:1000 alice:1")
+	}
+}

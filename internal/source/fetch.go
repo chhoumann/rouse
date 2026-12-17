@@ -10,8 +10,10 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/chhoumann/rouse/internal/redact"
@@ -22,11 +24,13 @@ import (
 // documented webhook payload cap.
 const MaxBody = 25 << 20
 
-// Cache holds one subject's conditional-GET validators and bodies by URL.
-// A poll works on the cache Next returns. The caller keeps that cache only
-// once the poll's result is committed, so a failed poll never moves a
-// validator past a change it did not report.
+// Cache holds one subject's ephemeral HTTP conditional-GET validators and
+// bodies by URL. A poll works on the cache Next returns (safe for concurrent
+// requests within that poll). The caller keeps that cache only once the poll's
+// result is committed, so a failed poll never moves a validator past a change
+// it did not report.
 type Cache struct {
+	mu            sync.Mutex
 	prev, entries map[string]entry
 }
 
@@ -40,16 +44,24 @@ type entry struct {
 func (c *Cache) Next() *Cache {
 	next := &Cache{}
 	if c != nil {
+		c.mu.Lock()
 		next.prev = c.entries
+		c.mu.Unlock()
 	}
 	return next
 }
 
 // Seal drops the entries the poll did not visit, such as the checks of a
 // head commit the PR has moved past.
-func (c *Cache) Seal() { c.prev = nil }
+func (c *Cache) Seal() {
+	c.mu.Lock()
+	c.prev = nil
+	c.mu.Unlock()
+}
 
 func (c *Cache) load(url string) (entry, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if e, ok := c.entries[url]; ok {
 		return e, true
 	}
@@ -57,31 +69,13 @@ func (c *Cache) load(url string) (entry, bool) {
 	return e, ok
 }
 
-// last returns the items the last committed poll read from the pages of
-// url, and whether it read url at all. key is as in GetPages.
-func (c *Cache) last(url string, perPage int, key string) ([]any, bool) {
-	var items []any
-	for page := 1; ; page++ {
-		e, ok := c.prev[pageURL(url, perPage, page)]
-		if !ok || e.notFound {
-			return items, page > 1
-		}
-		var doc any
-		transition.Decode(e.body, &doc) // the poll that stored it decoded it
-		list, _ := transition.Lookup(doc, key)
-		batch, _ := list.([]any)
-		items = append(items, batch...)
-		if len(batch) < perPage {
-			return items, true
-		}
-	}
-}
-
 func (c *Cache) store(url string, e entry) {
+	c.mu.Lock()
 	if c.entries == nil {
 		c.entries = map[string]entry{}
 	}
 	c.entries[url] = e
+	c.mu.Unlock()
 }
 
 // RateLimitError means the upstream asked us to wait until Until. A zero
@@ -136,7 +130,7 @@ func (f *Fetcher) Get(ctx context.Context, cache *Cache, url string, header http
 		return nil, false, fmt.Errorf("GET %s: bad request", shown)
 	}
 	for k, vs := range header {
-		req.Header[k] = vs
+		req.Header[k] = slices.Clone(vs)
 	}
 	prev, cached := cache.load(url)
 	if cached {

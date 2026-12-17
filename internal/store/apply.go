@@ -34,7 +34,11 @@ type Update struct {
 	Fold    bool
 	Targets []string
 	Args    map[string]string
-	Eval    func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error)
+	// Cursor, when non-empty, replaces the stream's persisted cursor atomically
+	// alongside the snapshot update. Empty preserves the prior cursor (or "{}"
+	// for a new snapshot row).
+	Cursor json.RawMessage
+	Eval   func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error)
 }
 
 type Applied struct {
@@ -94,6 +98,23 @@ func (s *Store) Apply(ctx context.Context, now time.Time, b Batch) (Applied, err
 	return out, nil
 }
 
+// Cursor returns the persisted cursor JSON for stream, or "{}" when no
+// snapshot exists yet.
+func (s *Store) Cursor(ctx context.Context, stream string) (json.RawMessage, error) {
+	var raw string
+	err := s.db.QueryRowContext(ctx, `SELECT cursor FROM snapshots WHERE stream = ?`, stream).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return json.RawMessage("{}"), nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if raw == "" {
+		return json.RawMessage("{}"), nil
+	}
+	return json.RawMessage(raw), nil
+}
+
 func watchStatus(ctx context.Context, tx *sql.Tx, id string) (string, error) {
 	var status string
 	err := tx.QueryRowContext(ctx, `SELECT status FROM watches WHERE id = ?`, id).Scan(&status)
@@ -122,13 +143,19 @@ func applyUpdate(ctx context.Context, tx *sql.Tx, now time.Time, u Update, out *
 	}
 
 	var prev transition.Snapshot
-	var raw string
-	err := tx.QueryRowContext(ctx, `SELECT state FROM snapshots WHERE stream = ?`, u.Stream).Scan(&raw)
+	var raw, prevCursor string
+	err := tx.QueryRowContext(ctx, `SELECT state, cursor FROM snapshots WHERE stream = ?`, u.Stream).Scan(&raw, &prevCursor)
+	hasRow := true
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
+		hasRow = false
+		prevCursor = "{}"
 	case err != nil:
 		return err
 	default:
+		if prevCursor == "" {
+			prevCursor = "{}"
+		}
 		if err := transition.Decode([]byte(raw), &prev); err != nil {
 			return err
 		}
@@ -142,11 +169,18 @@ func applyUpdate(ctx context.Context, tx *sql.Tx, now time.Time, u Update, out *
 	if err != nil {
 		return err
 	}
-	if string(state) != raw {
+	nextCursor := prevCursor
+	if len(u.Cursor) > 0 {
+		if !json.Valid(u.Cursor) {
+			return errors.New("invalid cursor JSON")
+		}
+		nextCursor = string(u.Cursor)
+	}
+	if !hasRow || string(state) != raw || nextCursor != prevCursor {
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO snapshots (stream, subject, state, updated_at) VALUES (?, ?, ?, ?)
-			ON CONFLICT(stream) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at`,
-			u.Stream, u.Subject, string(state), ms(now)); err != nil {
+			INSERT INTO snapshots (stream, subject, state, cursor, updated_at) VALUES (?, ?, ?, ?, ?)
+			ON CONFLICT(stream) DO UPDATE SET state = excluded.state, cursor = excluded.cursor, updated_at = excluded.updated_at`,
+			u.Stream, u.Subject, string(state), nextCursor, ms(now)); err != nil {
 			return err
 		}
 	}

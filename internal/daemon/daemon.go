@@ -49,6 +49,7 @@ type Daemon struct {
 	configHeaders map[string]map[string]string
 	fetcher       *source.Fetcher
 	github        *source.GitHub
+	kinds         map[string]Kind
 	token         string
 	dedupeTTL     time.Duration
 	started       time.Time
@@ -68,7 +69,7 @@ type Daemon struct {
 // the watch's active poll goroutine (serialized by polling).
 type poller struct {
 	spec    api.WatchSpec
-	kind    kind
+	kind    Kind
 	policy  transition.Policy
 	ready   bool
 	cache   *source.Cache
@@ -114,6 +115,7 @@ func New(cfg Config, opts Options) (*Daemon, error) {
 	// A request must finish well inside the default 60s poll interval.
 	d.fetcher = source.NewFetcher(30*time.Second, d.now)
 	d.github = &source.GitHub{BaseURL: cfg.GitHubAPIURL, Fetcher: d.fetcher, Token: &source.Token{Now: d.fetcher.Now}}
+	d.kinds = newKinds(d.github, d.fetcher)
 	if cfg.DedupeTTL != "" {
 		ttl, err := time.ParseDuration(cfg.DedupeTTL)
 		if err != nil || ttl <= 0 {
@@ -129,11 +131,11 @@ func New(cfg Config, opts Options) (*Daemon, error) {
 		d.targets[name] = t
 	}
 	for name, ps := range cfg.Defaults {
-		k, ok := kinds[name]
+		k, ok := d.kinds[name]
 		if !ok {
-			return nil, fmt.Errorf("defaults: unknown kind %q (want %s)", name, kindNames())
+			return nil, fmt.Errorf("defaults: unknown kind %q (want %s)", name, d.kindNames())
 		}
-		if _, err := api.Resolve(k.defaultPolicy(), ps); err != nil {
+		if _, err := api.Resolve(k.Defaults(), ps); err != nil {
 			return nil, fmt.Errorf("defaults.%s: %w", name, err)
 		}
 	}
@@ -312,11 +314,11 @@ func (d *Daemon) configWatches() ([]store.Watch, error) {
 }
 
 func (d *Daemon) prepareWatch(spec api.WatchSpec) (store.Watch, error) {
-	k, ok := kinds[spec.Kind]
+	k, ok := d.kinds[spec.Kind]
 	if !ok {
-		return store.Watch{}, fmt.Errorf("unknown kind %q (want %s)", spec.Kind, kindNames())
+		return store.Watch{}, fmt.Errorf("unknown kind %q (want %s)", spec.Kind, d.kindNames())
 	}
-	subject, err := k.subject(spec)
+	subject, err := k.Subject(spec)
 	if err != nil {
 		return store.Watch{}, err
 	}
@@ -342,7 +344,7 @@ func (d *Daemon) prepareWatch(spec api.WatchSpec) (store.Watch, error) {
 			return store.Watch{}, err
 		}
 	}
-	return store.Watch{ID: spec.ID, Subject: subject, Spec: raw, Interval: interval}, nil
+	return store.Watch{ID: spec.ID, Subject: subject, ResetKey: k.ResetKey(spec), Spec: raw, Interval: interval}, nil
 }
 
 // insertWatch stores w, prepared from spec, as an API watch under a fresh
@@ -565,7 +567,7 @@ func (d *Daemon) pollOnce(ctx context.Context, w store.Watch, p *poller) bool {
 			d.recordPoll(ctx, w, started, time.Time{}, err)
 			return false
 		}
-		k, ok := kinds[spec.Kind]
+		k, ok := d.kinds[spec.Kind]
 		if !ok {
 			d.recordPoll(ctx, w, started, time.Time{}, errors.New("unknown kind "+spec.Kind))
 			return false
@@ -581,8 +583,14 @@ func (d *Daemon) pollOnce(ctx context.Context, w store.Watch, p *poller) bool {
 		p.spec, p.kind, p.policy, p.ready = spec, k, policy, true
 	}
 	spec, k, policy := p.spec, p.kind, p.policy
+	stream := store.WatchStream(w.ID)
+	cursor, err := d.store.Cursor(ctx, stream)
+	if err != nil {
+		d.recordPoll(ctx, w, started, time.Time{}, err)
+		return false
+	}
 	cache := p.cache.Next()
-	obs, changed, err := k.poll(ctx, d, cache, spec)
+	obs, nextCursor, changed, err := k.Poll(ctx, cache, cursor, spec)
 	if err != nil {
 		var limited *source.RateLimitError
 		var after time.Time
@@ -595,14 +603,10 @@ func (d *Daemon) pollOnce(ctx context.Context, w store.Watch, p *poller) bool {
 	batch := store.Batch{Poll: w.ID}
 	if changed {
 		batch.Updates = []store.Update{{
-			Stream: store.WatchStream(w.ID), Subject: w.Subject, WatchID: w.ID,
-			Targets: []string{spec.Target}, Args: spec.Args,
+			Stream: stream, Subject: w.Subject, WatchID: w.ID,
+			Targets: []string{spec.Target}, Args: spec.Args, Cursor: nextCursor,
 			Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
-				next := obs
-				if k.derive != nil {
-					next = k.derive(prev.Fields, obs, policy)
-				}
-				return transition.Evaluate(prev, next, policy, started)
+				return evaluateWatch(k, prev, obs, policy, started)
 			},
 		}}
 	}

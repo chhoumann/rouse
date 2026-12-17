@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -75,31 +76,49 @@ func without(list, drop []string) []string {
 	return slices.DeleteFunc(slices.Clone(list), func(name string) bool { return slices.Contains(drop, name) })
 }
 
-// Policy resolves the spec into a validated engine policy. Unset fields take
-// their zero value, so resolve a spec layered over complete defaults.
-func (p PolicySpec) Policy() (transition.Policy, error) {
-	out := transition.Policy{
-		Noisy:        p.Noisy,
-		Quiet:        p.Quiet,
-		Ignore:       p.Ignore,
-		EmitWhen:     p.EmitWhen,
-		SuppressWhen: p.SuppressWhen,
-		AutoComplete: p.AutoComplete,
+// DefaultMaxNoisyWakes is the default cap on noisy-only wakes between
+// substantive changes. Three noisy wakes show the start of a comment burst
+// without pinning an agent to a storm.
+const DefaultMaxNoisyWakes = 3
+
+// RouteDefaults returns the built-in policy overrides for webhook routes.
+// A route wakes on a subject's first delivery, since a delivery is news.
+func RouteDefaults() PolicySpec {
+	emitInitial := true
+	return PolicySpec{EmitInitial: &emitInitial}
+}
+
+// Resolve layers policy specs from lowest to highest precedence over rouse's
+// built-in defaults (max_noisy_wakes=3, emit_initial=false) and compiles the
+// result into a transition.Policy.
+func Resolve(layers ...PolicySpec) (transition.Policy, error) {
+	emitInitial := false
+	maxNoisy := DefaultMaxNoisyWakes
+	spec := PolicySpec{
+		EmitInitial:   &emitInitial,
+		MaxNoisyWakes: &maxNoisy,
 	}
-	if p.EmitInitial != nil {
-		out.EmitInitial = *p.EmitInitial
+	for _, layer := range layers {
+		spec = layer.Over(spec)
 	}
-	if p.MaxNoisyWakes != nil {
-		out.MaxNoisyWakes = *p.MaxNoisyWakes
+	cfg := transition.PolicyConfig{
+		Noisy:         spec.Noisy,
+		Quiet:         spec.Quiet,
+		Ignore:        spec.Ignore,
+		EmitInitial:   *spec.EmitInitial,
+		MaxNoisyWakes: *spec.MaxNoisyWakes,
+		EmitWhen:      spec.EmitWhen,
+		SuppressWhen:  spec.SuppressWhen,
+		AutoComplete:  spec.AutoComplete,
 	}
-	if p.Cooldown != "" {
-		d, err := time.ParseDuration(p.Cooldown)
+	if spec.Cooldown != "" {
+		d, err := time.ParseDuration(spec.Cooldown)
 		if err != nil {
-			return out, fmt.Errorf("cooldown: %w", err)
+			return transition.Policy{}, fmt.Errorf("cooldown: %w", err)
 		}
-		out.Cooldown = d
+		cfg.Cooldown = d
 	}
-	return out, out.Validate()
+	return transition.Compile(cfg)
 }
 
 // DefaultInterval is the poll interval when a watch omits interval.
@@ -194,6 +213,24 @@ type Error struct {
 	Error string `json:"error"`
 }
 
+// HealthStatus is the response body for GET /healthz.
+type HealthStatus struct {
+	OK bool `json:"ok"`
+}
+
+// HookDuplicate is the 200 OK response body when a webhook delivery ID was
+// already processed.
+type HookDuplicate struct {
+	Duplicate bool `json:"duplicate"`
+}
+
+// HookResult is the 202 Accepted response body for POST /hooks/{route}.
+type HookResult struct {
+	Items       int `json:"items"`
+	Transitions int `json:"transitions"`
+	Nudged      int `json:"nudged"`
+}
+
 type Client struct {
 	base     string
 	token    string
@@ -222,8 +259,72 @@ type APIError struct {
 
 func (e *APIError) Error() string { return e.Message }
 
-// Do sends in (if non-nil) as JSON and decodes the response into out (if non-nil).
-func (c *Client) Do(ctx context.Context, method, path string, query url.Values, in, out any) error {
+func (c *Client) AddWatch(ctx context.Context, spec WatchSpec) (Watch, error) {
+	var out Watch
+	err := c.do(ctx, http.MethodPost, "/api/v1/watches", nil, spec, &out)
+	return out, err
+}
+
+func (c *Client) Watches(ctx context.Context) ([]Watch, error) {
+	var out []Watch
+	err := c.do(ctx, http.MethodGet, "/api/v1/watches", nil, nil, &out)
+	return out, err
+}
+
+func (c *Client) Watch(ctx context.Context, id string) (Watch, error) {
+	var out Watch
+	err := c.do(ctx, http.MethodGet, "/api/v1/watches/"+url.PathEscape(id), nil, nil, &out)
+	return out, err
+}
+
+func (c *Client) DeleteWatch(ctx context.Context, id string) error {
+	return c.do(ctx, http.MethodDelete, "/api/v1/watches/"+url.PathEscape(id), nil, nil, nil)
+}
+
+func (c *Client) Events(ctx context.Context, subject string, limit int) ([]Event, error) {
+	q := url.Values{}
+	if subject != "" {
+		q.Set("subject", subject)
+	}
+	if limit != 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	var out []Event
+	err := c.do(ctx, http.MethodGet, "/api/v1/events", q, nil, &out)
+	return out, err
+}
+
+func (c *Client) Routes(ctx context.Context) ([]Route, error) {
+	var out []Route
+	err := c.do(ctx, http.MethodGet, "/api/v1/routes", nil, nil, &out)
+	return out, err
+}
+
+func (c *Client) Outbox(ctx context.Context, status string, limit int) ([]OutboxRow, error) {
+	q := url.Values{}
+	if status != "" {
+		q.Set("status", status)
+	}
+	if limit != 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	var out []OutboxRow
+	err := c.do(ctx, http.MethodGet, "/api/v1/outbox", q, nil, &out)
+	return out, err
+}
+
+func (c *Client) RetryOutbox(ctx context.Context, id int64) error {
+	return c.do(ctx, http.MethodPost, fmt.Sprintf("/api/v1/outbox/%d/retry", id), nil, nil, nil)
+}
+
+func (c *Client) Status(ctx context.Context) (Status, error) {
+	var out Status
+	err := c.do(ctx, http.MethodGet, "/api/v1/status", nil, nil, &out)
+	return out, err
+}
+
+// do sends in (if non-nil) as JSON and decodes the response into out (if non-nil).
+func (c *Client) do(ctx context.Context, method, path string, query url.Values, in, out any) error {
 	var body io.Reader
 	if in != nil {
 		b, err := json.Marshal(in)
@@ -240,7 +341,9 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Content-Type", "application/json")
+	if in != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}

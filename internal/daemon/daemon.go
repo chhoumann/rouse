@@ -64,8 +64,13 @@ type Daemon struct {
 }
 
 // poller is a watch's in-memory poll state. It goes when the watch completes
-// or is deleted.
+// or is deleted. spec, kind, policy, ready, and cache belong exclusively to
+// the watch's active poll goroutine (serialized by polling).
 type poller struct {
+	spec    api.WatchSpec
+	kind    kind
+	policy  transition.Policy
+	ready   bool
 	cache   *source.Cache
 	polling bool
 	rerun   bool
@@ -128,7 +133,7 @@ func New(cfg Config, opts Options) (*Daemon, error) {
 		if !ok {
 			return nil, fmt.Errorf("defaults: unknown kind %q (want %s)", name, kindNames())
 		}
-		if _, err := ps.Over(builtinDefaults(false, k)).Policy(); err != nil {
+		if _, err := api.Resolve(k.defaultPolicy(), ps); err != nil {
 			return nil, fmt.Errorf("defaults.%s: %w", name, err)
 		}
 	}
@@ -253,7 +258,7 @@ func (d *Daemon) addRoute(rc RouteConfig) error {
 	if r.Open() && !loopback(d.cfg.Listen) {
 		return fmt.Errorf("auth none needs a loopback listen address, got %q", d.cfg.Listen)
 	}
-	policy, err := rc.Policy.Over(builtinDefaults(true, kind{})).Policy()
+	policy, err := api.Resolve(api.RouteDefaults(), rc.Policy)
 	if err != nil {
 		return fmt.Errorf("policy: %w", err)
 	}
@@ -554,20 +559,28 @@ func (d *Daemon) poll(ctx context.Context, w store.Watch, p *poller) {
 // and not rate limited.
 func (d *Daemon) pollOnce(ctx context.Context, w store.Watch, p *poller) bool {
 	started := d.now()
-	var spec api.WatchSpec
-	if err := json.Unmarshal(w.Spec, &spec); err != nil {
-		d.recordPoll(ctx, w, started, time.Time{}, err)
-		return false
+	if !p.ready {
+		var spec api.WatchSpec
+		if err := json.Unmarshal(w.Spec, &spec); err != nil {
+			d.recordPoll(ctx, w, started, time.Time{}, err)
+			return false
+		}
+		k, ok := kinds[spec.Kind]
+		if !ok {
+			d.recordPoll(ctx, w, started, time.Time{}, errors.New("unknown kind "+spec.Kind))
+			return false
+		}
+		policy, err := d.watchPolicy(spec)
+		if err != nil {
+			d.recordPoll(ctx, w, started, time.Time{}, err)
+			return false
+		}
+		if w.Origin == store.OriginConfig {
+			spec.Headers = d.configHeaders[w.ID]
+		}
+		p.spec, p.kind, p.policy, p.ready = spec, k, policy, true
 	}
-	k := kinds[spec.Kind]
-	policy, err := d.watchPolicy(spec)
-	if err != nil {
-		d.recordPoll(ctx, w, started, time.Time{}, err)
-		return false
-	}
-	if w.Origin == store.OriginConfig {
-		spec.Headers = d.configHeaders[w.ID]
-	}
+	spec, k, policy := p.spec, p.kind, p.policy
 	cache := p.cache.Next()
 	obs, changed, err := k.poll(ctx, d, cache, spec)
 	if err != nil {

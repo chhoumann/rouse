@@ -2,6 +2,7 @@ package transition
 
 import (
 	"encoding/json"
+	"math"
 	"reflect"
 	"testing"
 	"time"
@@ -17,7 +18,7 @@ func comment(id int, author, body string) map[string]any {
 
 func itoa(i int) string { b, _ := json.Marshal(i); return string(b) }
 
-var prPolicy = Policy{
+var prPolicyCfg = PolicyConfig{
 	Noisy:         []string{"comments"},
 	MaxNoisyWakes: 2,
 	Ignore: []Filter{{Field: "comments", Match: Match{
@@ -26,6 +27,23 @@ var prPolicy = Policy{
 	}}},
 	AutoComplete: Match{"state": {In: []string{"merged", "closed"}}},
 }
+
+func mustCompile(t testing.TB, cfg PolicyConfig) Policy {
+	t.Helper()
+	p, err := Compile(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+var prPolicy = func() Policy {
+	p, err := Compile(prPolicyCfg)
+	if err != nil {
+		panic(err)
+	}
+	return p
+}()
 
 func pr(state, head string, comments ...any) Observation {
 	if comments == nil {
@@ -52,9 +70,9 @@ func TestBaselineIsSilentUnlessEmitInitial(t *testing.T) {
 		t.Fatal("first poll stored no baseline")
 	}
 
-	p := prPolicy
-	p.EmitInitial = true
-	_, tr = step(t, Snapshot{}, pr("open", "a"), p, t0)
+	cfg := prPolicyCfg
+	cfg.EmitInitial = true
+	_, tr = step(t, Snapshot{}, pr("open", "a"), mustCompile(t, cfg), t0)
 	if tr == nil || tr.Kind != Initial {
 		t.Fatalf("emit_initial: got %+v, want an initial transition", tr)
 	}
@@ -151,7 +169,7 @@ func TestIgnoreDropsMapEntries(t *testing.T) {
 			map[string]any{"api": map[string]any{"status": "up"}},
 		},
 	} {
-		p := Policy{Ignore: []Filter{tc.filter}}
+		p := mustCompile(t, PolicyConfig{Ignore: []Filter{tc.filter}})
 		got := p.Filter(obs)
 		if !reflect.DeepEqual(got[tc.filter.Field], tc.want) {
 			t.Errorf("%s: %s = %v, want %v", name, tc.filter.Field, got[tc.filter.Field], tc.want)
@@ -171,7 +189,7 @@ func TestIgnoreDropsMapEntries(t *testing.T) {
 }
 
 func TestCooldownSpacesNoisyWakes(t *testing.T) {
-	p := Policy{Noisy: []string{"n"}, MaxNoisyWakes: 10, Cooldown: time.Minute}
+	p := mustCompile(t, PolicyConfig{Noisy: []string{"n"}, MaxNoisyWakes: 10, Cooldown: time.Minute})
 	snap, _ := step(t, Snapshot{}, Observation{"n": 0}, p, t0)
 	snap, tr := step(t, snap, Observation{"n": 1}, p, t0)
 	if tr == nil {
@@ -187,7 +205,7 @@ func TestCooldownSpacesNoisyWakes(t *testing.T) {
 }
 
 func TestAlertLifecycle(t *testing.T) {
-	p := Policy{
+	p := mustCompile(t, PolicyConfig{
 		Noisy:       []string{"reminder"},
 		EmitInitial: true,
 		EmitWhen:    Match{"status": {In: []string{"firing", "resolved"}}},
@@ -195,7 +213,7 @@ func TestAlertLifecycle(t *testing.T) {
 			"status":      {Equals: ptr("resolved")},
 			"prev.status": {In: []string{"ok", ""}},
 		},
-	}
+	})
 	var snap Snapshot
 	var got []string
 	for _, obs := range []Observation{
@@ -231,19 +249,30 @@ func TestAutoCompleteEmitsTerminalTransitionThenStops(t *testing.T) {
 	}
 }
 
-func TestValidateRejectsBadPolicies(t *testing.T) {
-	for name, p := range map[string]Policy{
-		"negative cap":   {MaxNoisyWakes: -1},
-		"bad regex":      {EmitWhen: Match{"s": {Regex: "("}}},
-		"empty cond":     {AutoComplete: Match{"s": {}}},
-		"filter missing": {Ignore: []Filter{{Field: "comments"}}},
+func TestCompileRejectsBadPolicies(t *testing.T) {
+	for name, cfg := range map[string]PolicyConfig{
+		"negative cap":            {MaxNoisyWakes: -1},
+		"negative cooldown":       {Cooldown: -time.Second},
+		"both noisy and quiet":    {Noisy: []string{"x"}, Quiet: []string{"x"}},
+		"bad emit_when regex":     {EmitWhen: Match{"s": {Regex: "("}}},
+		"bad suppress_when regex": {SuppressWhen: Match{"s": {Regex: "[unclosed"}}},
+		"bad auto_complete regex": {AutoComplete: Match{"s": {Regex: "*bad"}}},
+		"bad ignore regex":        {Ignore: []Filter{{Field: "comments", Match: Match{"body": {Regex: "("}}}}},
+		"empty cond":              {AutoComplete: Match{"s": {}}},
+		"filter missing":          {Ignore: []Filter{{Field: "comments"}}},
 	} {
-		if p.Validate() == nil {
-			t.Errorf("%s: Validate accepted it", name)
+		if _, err := Compile(cfg); err == nil {
+			t.Errorf("%s: Compile accepted it", name)
 		}
 	}
-	if err := prPolicy.Validate(); err != nil {
+	if _, err := Compile(prPolicyCfg); err != nil {
 		t.Fatalf("valid policy rejected: %v", err)
+	}
+}
+
+func TestEvaluateRejectsUncompiledPolicy(t *testing.T) {
+	if _, _, err := Evaluate(Snapshot{}, Observation{"s": "open"}, Policy{}, t0); err == nil {
+		t.Fatal("Evaluate accepted an uncompiled zero-value Policy")
 	}
 }
 
@@ -297,15 +326,15 @@ func TestBaselineThatIsAlreadyTerminalWakes(t *testing.T) {
 	if got := Summary("acme/app#7", *tr); got != "acme/app#7: first observation (completed)" {
 		t.Fatalf("summary = %q", got)
 	}
-	gated := prPolicy
-	gated.EmitWhen = Match{"state": {Equals: ptr("open")}}
-	if _, tr = step(t, Snapshot{}, pr("merged", "a"), gated, t0); tr != nil {
+	gatedCfg := prPolicyCfg
+	gatedCfg.EmitWhen = Match{"state": {Equals: ptr("open")}}
+	if _, tr = step(t, Snapshot{}, pr("merged", "a"), mustCompile(t, gatedCfg), t0); tr != nil {
 		t.Fatal("emit_when did not gate the terminal baseline wake")
 	}
 }
 
 func TestQuietFieldsNeverWakeAlone(t *testing.T) {
-	p := Policy{Noisy: []string{"comments"}, Quiet: []string{"checks"}, MaxNoisyWakes: 1}
+	p := mustCompile(t, PolicyConfig{Noisy: []string{"comments"}, Quiet: []string{"checks"}, MaxNoisyWakes: 1})
 	obs := func(rollup string, checks map[string]any, comments ...any) Observation {
 		if comments == nil {
 			comments = []any{}
@@ -328,7 +357,7 @@ func TestQuietFieldsNeverWakeAlone(t *testing.T) {
 	if tr == nil || tr.Kind != Substantive || !reflect.DeepEqual(tr.Changed, []string{"checks", "checks_state"}) {
 		t.Fatalf("rollup change: got %+v, want a substantive wake carrying the checks", tr)
 	}
-	if (Policy{Noisy: []string{"x"}, Quiet: []string{"x"}}).Validate() == nil {
+	if _, err := Compile(PolicyConfig{Noisy: []string{"x"}, Quiet: []string{"x"}}); err == nil {
 		t.Fatal("a field both noisy and quiet was accepted")
 	}
 }
@@ -337,7 +366,8 @@ func TestQuietFieldsNeverWakeAlone(t *testing.T) {
 // fields, or noisy ones past their budget.
 func TestCompletionAlwaysWakes(t *testing.T) {
 	for _, field := range []string{"q", "n"} {
-		p := Policy{Noisy: []string{"n"}, Quiet: []string{"q"}, AutoComplete: Match{field: {Equals: ptr("1")}}}
+		cfg := PolicyConfig{Noisy: []string{"n"}, Quiet: []string{"q"}, AutoComplete: Match{field: {Equals: ptr("1")}}}
+		p := mustCompile(t, cfg)
 		base, _ := step(t, Snapshot{}, Observation{"s": "a", "n": 0, "q": 0}, p, t0)
 		done := Observation{"s": "a", "n": 0, "q": 0}
 		done[field] = 1
@@ -345,8 +375,8 @@ func TestCompletionAlwaysWakes(t *testing.T) {
 		if !snap.Completed || tr == nil || tr.Kind != Substantive || !tr.Completed {
 			t.Errorf("a change to %s alone that completes: completed=%v transition=%+v, want a substantive completed wake", field, snap.Completed, tr)
 		}
-		p.SuppressWhen = Match{field: {Equals: ptr("1")}}
-		if snap, tr := step(t, base, done, p, t0); !snap.Completed || tr != nil {
+		cfg.SuppressWhen = Match{field: {Equals: ptr("1")}}
+		if snap, tr := step(t, base, done, mustCompile(t, cfg), t0); !snap.Completed || tr != nil {
 			t.Errorf("suppress_when did not gate the completion wake on %s: completed=%v transition=%+v", field, snap.Completed, tr)
 		}
 	}
@@ -380,8 +410,32 @@ func TestNumbersCompareByValue(t *testing.T) {
 	if got := String(decode("1.50")); got != "1.5" {
 		t.Fatalf("String(1.50) = %q", got)
 	}
+	for _, tc := range []struct {
+		f    float64
+		want string
+	}{
+		{1.0, "1"},
+		{math.Copysign(0, -1), "0"},
+		{1.5, "1.5"},
+		{1e-5, "0.00001"},
+		{1e-7, "1e-7"},
+		{1e20, "100000000000000000000"},
+		{1e21, "1e+21"},
+		{math.NaN(), "NaN"},
+		{math.Inf(1), "+Inf"},
+		{math.Inf(-1), "-Inf"},
+	} {
+		if got := String(tc.f); got != tc.want {
+			t.Errorf("String(%v) = %q, want %q", tc.f, got, tc.want)
+		}
+		if !math.IsNaN(tc.f) && !math.IsInf(tc.f, 0) {
+			if gotNum := String(decode(tc.want)); gotNum != tc.want {
+				t.Errorf("String(json.Number(%q)) = %q, want %q", tc.want, gotNum, tc.want)
+			}
+		}
+	}
 
-	p := Policy{EmitInitial: true}
+	p := mustCompile(t, PolicyConfig{EmitInitial: true})
 	snap, _ := step(t, Snapshot{}, Observation{"v": decode("1")}, p, t0)
 	if _, tr := step(t, snap, Observation{"v": decode("1.0")}, p, t0); tr != nil {
 		t.Fatalf("1 -> 1.0 woke: %+v", tr)
@@ -389,7 +443,7 @@ func TestNumbersCompareByValue(t *testing.T) {
 }
 
 func TestEvaluateRejectsNonJSONValues(t *testing.T) {
-	if _, _, err := Evaluate(Snapshot{}, Observation{"c": make(chan int)}, Policy{}, t0); err == nil {
+	if _, _, err := Evaluate(Snapshot{}, Observation{"c": make(chan int)}, mustCompile(t, PolicyConfig{}), t0); err == nil {
 		t.Fatal("a channel in an observation was accepted")
 	}
 }
@@ -400,10 +454,10 @@ func TestObservationNumbersCompareByValue(t *testing.T) {
 		t.Fatal("Observation 1 and 1.0 fingerprint differently")
 	}
 
-	p := Policy{
+	p := mustCompile(t, PolicyConfig{
 		Ignore:       []Filter{{Field: "checks", Match: Match{"value": {Equals: ptr("skipped")}}}},
 		AutoComplete: Match{"prev.v": {Equals: ptr("1")}},
-	}
+	})
 	if fingerprint(t, p.Filter(one)) != fingerprint(t, p.Filter(oneDot)) {
 		t.Fatal("filtered Observation 1 and 1.0 fingerprint differently")
 	}
@@ -465,7 +519,8 @@ func TestNilListsMatchTheirStoredForm(t *testing.T) {
 	obs := func(s string) Observation {
 		return Observation{"s": s, "list": []any(nil), "map": map[string]any(nil)}
 	}
-	snap, _ := step(t, Snapshot{}, obs("a"), Policy{}, t0)
+	empty := mustCompile(t, PolicyConfig{})
+	snap, _ := step(t, Snapshot{}, obs("a"), empty, t0)
 	raw, err := Canonical(snap)
 	if err != nil {
 		t.Fatal(err)
@@ -474,7 +529,7 @@ func TestNilListsMatchTheirStoredForm(t *testing.T) {
 	if err := Decode(raw, &stored); err != nil {
 		t.Fatal(err)
 	}
-	if _, tr := step(t, stored, obs("b"), Policy{}, t0); tr == nil || !reflect.DeepEqual(tr.Changed, []string{"s"}) {
+	if _, tr := step(t, stored, obs("b"), empty, t0); tr == nil || !reflect.DeepEqual(tr.Changed, []string{"s"}) {
 		t.Fatalf("after a round trip through the store: %+v, want only s changed", tr)
 	}
 }

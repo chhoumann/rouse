@@ -17,7 +17,16 @@ import (
 	"github.com/chhoumann/rouse/internal/transition"
 )
 
-var ctx = context.Background()
+var (
+	ctx               = context.Background()
+	emitInitialPolicy = func() transition.Policy {
+		p, err := transition.Compile(transition.PolicyConfig{EmitInitial: true})
+		if err != nil {
+			panic(err)
+		}
+		return p
+	}()
+)
 
 type recorder struct {
 	mu   sync.Mutex
@@ -79,7 +88,7 @@ func (r *rig) enqueue(status string) {
 	_, err := r.s.Apply(ctx, r.now, store.Batch{Updates: []store.Update{{
 		Stream: store.RouteStream("alerts", "cpu"), Subject: "cpu", Route: "alerts", Targets: []string{"bot"},
 		Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
-			return transition.Evaluate(prev, transition.Observation{"status": status}, transition.Policy{EmitInitial: true}, r.now)
+			return transition.Evaluate(prev, transition.Observation{"status": status}, emitInitialPolicy, r.now)
 		},
 	}}})
 	if err != nil {
@@ -166,7 +175,7 @@ func TestWorkerRunDeadLettersUnknownTargetsWithEmptyTargets(t *testing.T) {
 	if _, err := s.Apply(ctx, now, store.Batch{Updates: []store.Update{{
 		Stream: "x", Subject: "x", Targets: []string{"gone"},
 		Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
-			return transition.Evaluate(prev, transition.Observation{"v": 1}, transition.Policy{EmitInitial: true}, now)
+			return transition.Evaluate(prev, transition.Observation{"v": 1}, emitInitialPolicy, now)
 		},
 	}}}); err != nil {
 		t.Fatal(err)
@@ -255,7 +264,7 @@ func TestPerTargetWorkersIsolateHeadOfLineBlocking(t *testing.T) {
 	if _, err := s.Apply(ctx, now, store.Batch{Updates: []store.Update{{
 		Stream: "s1", Subject: "s1", Targets: []string{"a", "b"},
 		Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
-			return transition.Evaluate(prev, transition.Observation{"v": 1}, transition.Policy{EmitInitial: true}, now)
+			return transition.Evaluate(prev, transition.Observation{"v": 1}, emitInitialPolicy, now)
 		},
 	}}}); err != nil {
 		t.Fatal(err)
@@ -340,7 +349,7 @@ func TestDeliverOneReleasesClaimOnCancel(t *testing.T) {
 	if _, err := s.Apply(ctx, now, store.Batch{Updates: []store.Update{{
 		Stream: "x", Subject: "x", Targets: []string{"slow"},
 		Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
-			return transition.Evaluate(prev, transition.Observation{"v": 1}, transition.Policy{EmitInitial: true}, now)
+			return transition.Evaluate(prev, transition.Observation{"v": 1}, emitInitialPolicy, now)
 		},
 	}}}); err != nil {
 		t.Fatal(err)
@@ -396,7 +405,7 @@ func TestZeroValueWorkerIsSafe(t *testing.T) {
 	if _, err := s.Apply(ctx, now, store.Batch{Updates: []store.Update{{
 		Stream: "x", Subject: "x", Targets: []string{"bot"},
 		Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
-			return transition.Evaluate(prev, transition.Observation{"v": 1}, transition.Policy{EmitInitial: true}, now)
+			return transition.Evaluate(prev, transition.Observation{"v": 1}, emitInitialPolicy, now)
 		},
 	}}}); err != nil {
 		t.Fatal(err)

@@ -199,12 +199,8 @@ func field(item any, path string) string {
 	return transition.String(v)
 }
 
-// A route wakes on a subject's first delivery, since a delivery is news.
-// Three noisy wakes show the start of a comment burst without pinning an
-// agent to a storm.
-func builtinDefaults(emitInitial bool, k kind) api.PolicySpec {
-	three := 3
-	return api.PolicySpec{Noisy: k.noisy, Quiet: k.quiet, EmitInitial: &emitInitial, MaxNoisyWakes: &three}
+func (k kind) defaultPolicy() api.PolicySpec {
+	return api.PolicySpec{Noisy: k.noisy, Quiet: k.quiet}
 }
 
 func (d *Daemon) watchPolicy(spec api.WatchSpec) (transition.Policy, error) {
@@ -212,12 +208,13 @@ func (d *Daemon) watchPolicy(spec api.WatchSpec) (transition.Policy, error) {
 	if !ok {
 		return transition.Policy{}, errors.New("unknown kind " + spec.Kind)
 	}
-	p := spec.Policy.Over(d.cfg.Defaults[spec.Kind].Over(builtinDefaults(false, k)))
-	if spec.OnceDone && p.AutoComplete == nil {
-		if k.onceDoneComplete == nil {
+	base := k.defaultPolicy()
+	if spec.OnceDone {
+		if k.onceDoneComplete != nil {
+			base.AutoComplete = k.onceDoneComplete
+		} else if d.cfg.Defaults[spec.Kind].AutoComplete == nil && spec.Policy.AutoComplete == nil {
 			return transition.Policy{}, errors.New("once_done needs policy.auto_complete for " + spec.Kind)
 		}
-		p.AutoComplete = k.onceDoneComplete
 	}
-	return p.Policy()
+	return api.Resolve(base, d.cfg.Defaults[spec.Kind], spec.Policy)
 }

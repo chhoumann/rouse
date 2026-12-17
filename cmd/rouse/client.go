@@ -3,10 +3,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -150,8 +150,8 @@ func watch(ctx context.Context, c *api.Client, args []string, out io.Writer) err
 	}
 	spec.Policy.Cooldown = *cooldown
 
-	var w api.Watch
-	if err := c.Do(ctx, "POST", "/api/v1/watches", nil, spec, &w); err != nil {
+	w, err := c.AddWatch(ctx, spec)
+	if err != nil {
 		return err
 	}
 	if *asJSON {
@@ -191,8 +191,8 @@ func list(ctx context.Context, c *api.Client, args []string, out io.Writer) erro
 	if _, err := parseFlags(fs, args, 0); err != nil {
 		return err
 	}
-	var watches []api.Watch
-	if err := c.Do(ctx, "GET", "/api/v1/watches", nil, nil, &watches); err != nil {
+	watches, err := c.Watches(ctx)
+	if err != nil {
 		return err
 	}
 	if *asJSON {
@@ -209,20 +209,30 @@ func list(ctx context.Context, c *api.Client, args []string, out io.Writer) erro
 	return tw.Flush()
 }
 
+type deleteWatchResult struct {
+	ID      string `json:"id"`
+	Removed bool   `json:"removed"`
+}
+
+type retryOutboxResult struct {
+	ID       string `json:"id"`
+	Retrying bool   `json:"retrying"`
+}
+
 func unwatch(ctx context.Context, c *api.Client, args []string, out io.Writer) error {
 	fs, asJSON := jsonFlag("unwatch")
 	pos, err := parseFlags(fs, args, 1)
 	if err != nil {
 		return err
 	}
-	if err := c.Do(ctx, "DELETE", "/api/v1/watches/"+url.PathEscape(pos[0]), nil, nil, nil); err != nil {
+	if err := c.DeleteWatch(ctx, pos[0]); err != nil {
 		if api.IsNotFound(err) {
 			return fmt.Errorf("no watch %s", pos[0])
 		}
 		return err
 	}
 	if *asJSON {
-		return printJSON(out, map[string]any{"id": pos[0], "removed": true})
+		return printJSON(out, deleteWatchResult{ID: pos[0], Removed: true})
 	}
 	fmt.Fprintf(out, "removed %s\n", pos[0])
 	return nil
@@ -233,8 +243,8 @@ func status(ctx context.Context, c *api.Client, args []string, out io.Writer) er
 	if _, err := parseFlags(fs, args, 0); err != nil {
 		return err
 	}
-	var s api.Status
-	if err := c.Do(ctx, "GET", "/api/v1/status", nil, nil, &s); err != nil {
+	s, err := c.Status(ctx)
+	if err != nil {
 		return err
 	}
 	if *asJSON {
@@ -264,12 +274,11 @@ func events(ctx context.Context, c *api.Client, args []string, out io.Writer) er
 	if _, err := parseFlags(fs, args, 0); err != nil {
 		return err
 	}
-	q := url.Values{"limit": {strconv.Itoa(*limit)}}
-	if *subject != "" {
-		q.Set("subject", *subject)
+	if *limit < 1 {
+		return errors.New("limit must be a positive integer")
 	}
-	var evs []api.Event
-	if err := c.Do(ctx, "GET", "/api/v1/events", q, nil, &evs); err != nil {
+	evs, err := c.Events(ctx, *subject, *limit)
+	if err != nil {
 		return err
 	}
 	if *asJSON {
@@ -291,8 +300,8 @@ func routes(ctx context.Context, c *api.Client, args []string, out io.Writer) er
 	if _, err := parseFlags(fs, args, 0); err != nil {
 		return err
 	}
-	var rs []api.Route
-	if err := c.Do(ctx, "GET", "/api/v1/routes", nil, nil, &rs); err != nil {
+	rs, err := c.Routes(ctx)
+	if err != nil {
 		return err
 	}
 	if *asJSON {
@@ -316,14 +325,18 @@ func outbox(ctx context.Context, c *api.Client, args []string, out io.Writer) er
 		if err != nil {
 			return err
 		}
-		if err := c.Do(ctx, "POST", "/api/v1/outbox/"+url.PathEscape(pos[0])+"/retry", nil, nil, nil); err != nil {
+		id, err := strconv.ParseInt(pos[0], 10, 64)
+		if err != nil {
+			return errors.New("id must be a number")
+		}
+		if err := c.RetryOutbox(ctx, id); err != nil {
 			if api.IsNotFound(err) {
 				return fmt.Errorf("no dead or pending outbox row %s", pos[0])
 			}
 			return err
 		}
 		if *asJSON {
-			return printJSON(out, map[string]any{"id": pos[0], "retrying": true})
+			return printJSON(out, retryOutboxResult{ID: pos[0], Retrying: true})
 		}
 		fmt.Fprintf(out, "retrying %s\n", pos[0])
 		return nil
@@ -337,12 +350,11 @@ func outbox(ctx context.Context, c *api.Client, args []string, out io.Writer) er
 	if _, err := parseFlags(fs, args, 0); err != nil {
 		return err
 	}
-	q := url.Values{"limit": {strconv.Itoa(*limit)}}
-	if *statusFilter != "" {
-		q.Set("status", *statusFilter)
+	if *limit < 1 {
+		return errors.New("limit must be a positive integer")
 	}
-	var rows []api.OutboxRow
-	if err := c.Do(ctx, "GET", "/api/v1/outbox", q, nil, &rows); err != nil {
+	rows, err := c.Outbox(ctx, *statusFilter, *limit)
+	if err != nil {
 		return err
 	}
 	if *asJSON {

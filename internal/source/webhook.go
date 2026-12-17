@@ -54,6 +54,7 @@ type Auth struct {
 type Route struct {
 	spec    RouteSpec
 	secret  []byte
+	match   transition.Matcher
 	subject *template.Template
 }
 
@@ -107,9 +108,11 @@ func NewRoute(spec RouteSpec) (*Route, error) {
 	if _, reserved := spec.Fields["prev"]; reserved {
 		return nil, errors.New(`field name "prev" is reserved`)
 	}
-	if err := spec.Match.Validate(); err != nil {
+	match, err := spec.Match.Compile()
+	if err != nil {
 		return nil, fmt.Errorf("match: %w", err)
 	}
+	r.match = match
 	tmpl, err := template.New("subject").Option("missingkey=error").Parse(spec.Subject)
 	if err != nil {
 		return nil, fmt.Errorf("subject: %w", err)
@@ -208,7 +211,7 @@ func (r *Route) items(doc any) ([]Item, error) {
 	}
 	var out []Item
 	for i, item := range items {
-		if len(r.spec.Match) > 0 && !r.spec.Match.Holds(item) {
+		if !r.match.Holds(item) {
 			continue
 		}
 		var b strings.Builder

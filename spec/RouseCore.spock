@@ -1,0 +1,404 @@
+// Mirror of RouseCore.tla for the bounds in RouseCore.cfg.
+// Use the same names as the SQLite rows for targets, IDs, event kinds and statuses.
+const SUB_VALS: Set<Int>;
+const NOISY_VALS: Set<Int>;
+const TERMINAL: Set<Int>;
+const TERMINAL_NOISY: Set<Int>;
+const EMIT_INITIAL: Bool;
+const MAX_NOISY: Int;
+const DELIVERIES: Set<String>;
+const NO_ID: String;
+const TARGETS: Set<String>;
+const COALESCE_TARGETS: Set<String>;
+const MAX_CHANGES: Int;
+const MAX_FAULTS: Int;
+const MAX_EXPIRIES: Int;
+const MAX_REPLAYS: Int;
+
+struct Observation {
+    s: Int,
+    n: Int,
+}
+
+struct Snapshot {
+    has: Bool,
+    st: Observation,
+    wakes: Int,
+    done: Bool,
+}
+
+struct Event {
+    kind: String,
+    prev: Observation,
+    next: Observation,
+    done: Bool,
+}
+
+struct Message {
+    id: String,
+    st: Observation,
+}
+
+fn assumptions_hold() -> Bool {
+    TERMINAL <= SUB_VALS
+    && TERMINAL_NOISY <= NOISY_VALS
+    && !(NO_ID in DELIVERIES)
+    && !TARGETS.is_empty()
+    && COALESCE_TARGETS <= TARGETS
+}
+
+fn states() -> Set<Observation> {
+    {Observation { s, n } for s in SUB_VALS, n in NOISY_VALS}
+}
+
+fn mark(seq: Seq<String>, from: String, to: String) -> Seq<String> {
+    if seq.is_empty() {
+        []
+    } else {
+        [if seq.head() == from { to } else { seq.head() }] ++ mark(seq.tail(), from, to)
+    }
+}
+
+fn pending_head(seq: Seq<String>) -> Int {
+    choose i in 0..seq.len() {
+        seq[i] == "pending"
+        && all j in 0..i {
+            seq[j] != "pending"
+        }
+    }
+}
+
+struct State {
+    world: Observation,
+    snap: Snapshot,
+    log: Seq<Event>,
+    outbox: Map<String, Seq<String>>,
+    inbox: Set<Message>,
+    seen: Set<String>,
+    evals: Map<String, Int>,
+    expiries: Map<String, Int>,
+    last_sub: Int,
+    done_open: Bool,
+    changes: Int,
+    faults: Int,
+    replays: Int,
+}
+
+impl State {
+    action init() -> State {
+        let world: Observation = one_of(states());
+        State {
+            world,
+            snap:
+                Snapshot {
+                    has: false,
+                    // A fixed witness for Init's CHOOSE before the first observation.
+                    st: Observation { s: 0, n: 0 },
+                    wakes: 0,
+                    done: false,
+                },
+            log: [],
+            outbox: {t -> [] for t in TARGETS},
+            inbox: {},
+            seen: {},
+            evals: {d -> 0 for d in DELIVERIES},
+            expiries: {d -> 0 for d in DELIVERIES},
+            last_sub: 0,
+            done_open: false,
+            changes: 0,
+            faults: 0,
+            replays: 0,
+        }
+    }
+
+    fn evaluate(self, obs: Observation, open: Bool) -> State {
+        let prev = self.snap.st;
+        let done = obs.s in TERMINAL || obs.n in TERMINAL_NOISY;
+        if self.snap.done || (self.snap.has && obs == prev) {
+            self
+        } else {
+            let initial = !self.snap.has;
+            let reset = initial || obs.s != prev.s || done;
+            let emit = open
+            && (if initial { EMIT_INITIAL || done } else { reset || self.snap.wakes < MAX_NOISY });
+            let kind = if initial { "initial" } else if reset { "substantive" } else { "noisy" };
+            let wakes = if reset {
+                0
+            } else if emit {
+                self.snap.wakes + 1
+            } else {
+                self.snap.wakes
+            };
+            let log = if emit {
+                self.log.push(Event { kind, prev, next: obs, done })
+            } else {
+                self.log
+            };
+            Self {
+                ..self,
+                snap: Snapshot { has: true, st: obs, wakes, done },
+                done_open: if done { open } else { self.done_open },
+                log,
+                outbox:
+                    if emit {
+                        {t -> self.outbox[t].push("pending") for t in TARGETS}
+                    } else {
+                        self.outbox
+                    },
+                last_sub: if reset { log.len() } else { self.last_sub },
+            }
+        }
+    }
+
+    action change(self) -> State {
+        require self.changes < MAX_CHANGES;
+        any st in states() - {self.world} {
+            Self {
+                ..self,
+                world: st,
+                changes: self.changes + 1,
+            }
+        }
+    }
+
+    action poll(self, open: Bool) -> State {
+        self.evaluate(self.world, open)
+    }
+
+    action send(self, d: String) -> State {
+        require d == NO_ID || !(d in {m.id for m in self.inbox});
+        let inbox = self.inbox | {Message { id: d, st: self.world }};
+        require inbox != self.inbox;
+        Self {
+            ..self,
+            inbox,
+        }
+    }
+
+    action receive(self, m: Message, open: Bool) -> State {
+        if m.id == NO_ID {
+            require self.replays < MAX_REPLAYS;
+            Self {
+                ..self.evaluate(m.st, open),
+                replays: self.replays + 1,
+            }
+        } else {
+            require !(m.id in self.seen);
+            Self {
+                ..self.evaluate(m.st, open),
+                seen: self.seen | {m.id},
+                evals: self.evals.update(m.id, self.evals[m.id] + 1),
+            }
+        }
+    }
+
+    action redeliver(self) -> State {
+        require exists m in self.inbox {
+            m.id in self.seen
+        };
+        self
+    }
+
+    action expire(self) -> State {
+        any d in self.seen {
+            require self.expiries[d] < MAX_EXPIRIES;
+            Self {
+                ..self,
+                seen: self.seen - {d},
+                expiries: self.expiries.update(d, self.expiries[d] + 1),
+            }
+        }
+    }
+
+    action claim(self, t: String) -> State {
+        let seq = self.outbox[t];
+        require "pending" in seq.elements();
+        require !("delivering" in seq.elements());
+        let claimed = if t in COALESCE_TARGETS {
+            mark(seq, "pending", "delivering")
+        } else {
+            seq.update(pending_head(seq), "delivering")
+        };
+        Self {
+            ..self,
+            outbox: self.outbox.update(t, claimed),
+        }
+    }
+
+    action deliver(self, t: String) -> State {
+        require "delivering" in self.outbox[t].elements();
+        Self {
+            ..self,
+            outbox: self.outbox.update(t, mark(self.outbox[t], "delivering", "delivered")),
+        }
+    }
+
+    action fail(self, t: String, to: String) -> State {
+        require self.faults < MAX_FAULTS;
+        require "delivering" in self.outbox[t].elements();
+        Self {
+            ..self,
+            outbox: self.outbox.update(t, mark(self.outbox[t], "delivering", to)),
+            faults: self.faults + 1,
+        }
+    }
+
+    action restart(self) -> State {
+        require self.faults < MAX_FAULTS;
+        require exists t in TARGETS {
+            "delivering" in self.outbox[t].elements()
+        };
+        Self {
+            ..self,
+            outbox: {t -> mark(self.outbox[t], "delivering", "pending") for t in TARGETS},
+            faults: self.faults + 1,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.change(),
+            any open in {true, false} {
+                self.poll(open),
+                any m in self.inbox {
+                    self.receive(m, open)
+                },
+            },
+            any d in DELIVERIES | {NO_ID} {
+                self.send(d)
+            },
+            self.redeliver(),
+            self.expire(),
+            any t in TARGETS {
+                self.claim(t),
+                self.deliver(t),
+                any to in {"pending", "dead"} {
+                    self.fail(t, to)
+                },
+            },
+            self.restart(),
+        }
+    }
+
+    fn type_ok(self) -> Bool {
+        self.world in states()
+        && self.snap.wakes in 0..=MAX_NOISY
+        && self.outbox.keys() == TARGETS
+        && all t in TARGETS {
+            self.outbox[t].elements() <= {"pending", "delivering", "delivered", "dead"}
+        }
+    }
+
+    fn no_wake_on_unchanged_state(self) -> Bool {
+        all e in self.log.elements() {
+            e.kind != "initial"
+            ==> e.prev != e.next && ((e.kind == "noisy") == (e.prev.s == e.next.s && !e.done))
+        }
+    }
+
+    fn noisy_wakes_bounded(self) -> Bool {
+        {i for i in self.last_sub..self.log.len() if self.log[i].kind == "noisy"}.len() <= MAX_NOISY
+    }
+
+    fn no_lost_transition(self) -> Bool {
+        all t in TARGETS {
+            self.outbox[t].len() == self.log.len()
+        }
+    }
+
+    fn fifo_per_target(self) -> Bool {
+        all t in TARGETS {
+            all j in 0..self.outbox[t].len(),
+            i in 0..j {
+                self.outbox[t][j] in {"delivering", "delivered"} ==> self.outbox[t][i] != "pending"
+            }
+            && (
+                !(t in COALESCE_TARGETS)
+                ==> {
+                    i for i in 0..self.outbox[t].len() if self.outbox[t][i] == "delivering"
+                }.len() <= 1
+            )
+        }
+    }
+
+    fn dedup_within_ttl(self) -> Bool {
+        all d in DELIVERIES {
+            self.evals[d] <= self.expiries[d] + 1
+        }
+    }
+
+    fn completion_wakes(self) -> Bool {
+        self.snap.done
+        && self.done_open
+        ==> exists e in self.log.elements() {
+            e.done
+        }
+    }
+
+    fn completed_is_final(self, next: State) -> Bool {
+        self.snap.done ==> next.snap == self.snap
+    }
+
+    fn settled_is_final(self, next: State) -> Bool {
+        all t in TARGETS {
+            all i in 0..self.outbox[t].len() {
+                self.outbox[t][i] in {"delivered", "dead"}
+                ==> next.outbox[t][i] == self.outbox[t][i]
+            }
+        }
+    }
+
+    fn eventually_settled() -> Temporal {
+        eventually(
+            always(
+                fn(st: State) {
+                    all t in TARGETS {
+                        st.outbox[t].elements() <= {"delivered", "dead"}
+                    }
+                }
+            )
+        )
+    }
+}
+
+model rouse_core {
+    const SUB_VALS = {0, 1};
+    const NOISY_VALS = {0, 1, 2};
+    const TERMINAL = {1};
+    const TERMINAL_NOISY = {2};
+    const EMIT_INITIAL = false;
+    const MAX_NOISY = 1;
+    const DELIVERIES = {"d1"};
+    const NO_ID = "";
+    const TARGETS = {"t1", "t2"};
+    const COALESCE_TARGETS = {"t1"};
+    const MAX_CHANGES = 2;
+    const MAX_FAULTS = 1;
+    const MAX_EXPIRIES = 1;
+    const MAX_REPLAYS = 1;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumptions_hold];
+    invariants = [
+        State::type_ok,
+        State::no_wake_on_unchanged_state,
+        State::noisy_wakes_bounded,
+        State::no_lost_transition,
+        State::fifo_per_target,
+        State::dedup_within_ttl,
+        State::completion_wakes,
+    ];
+    fairness = [
+        all t in TARGETS {
+            weakly_fair(fn(st: State) { st.claim(t) })
+        },
+        all t in TARGETS {
+            weakly_fair(fn(st: State) { st.deliver(t) })
+        },
+    ];
+    step_properties = [
+        State::completed_is_final,
+        State::settled_is_final,
+    ];
+    properties = [State::eventually_settled];
+}

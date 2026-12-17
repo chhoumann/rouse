@@ -48,3 +48,9 @@ Each property was also checked against a mutant that breaks it, and TLC reported
 | drop fairness for `Deliver` | `EventuallySettled` |
 
 Raising `MaxChanges`, `MaxFaults`, `MaxExpiries` or `MaxReplays` grows the state space fast.
+
+## Run Spock
+
+```sh
+./spec/check-spock.sh
+```

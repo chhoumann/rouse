@@ -20,6 +20,15 @@ jobs:
       - run: go vet ./...
       - run: go test -race ./...
 
+  spock:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: ./spec/check-spock.sh
+
   cross-build:
     runs-on: ubuntu-latest
     steps:

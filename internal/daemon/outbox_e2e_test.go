@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/chhoumann/rouse/internal/api"
 	"github.com/chhoumann/rouse/internal/store"
 	"github.com/chhoumann/rouse/internal/target"
 )
@@ -105,8 +104,7 @@ routes:
 		t.Fatalf("post: %d %v", code, out)
 	}
 	eventually(t, "both targets attempted and pending", func() bool {
-		var rows []api.OutboxRow
-		h.client.Do(context.Background(), "GET", "/api/v1/outbox", map[string][]string{"status": {"pending"}}, nil, &rows)
+		rows, _ := h.client.Outbox(context.Background(), "pending", 0)
 		return len(rows) == 2 && rows[0].Attempts >= 1 && rows[1].Attempts >= 1
 	})
 	h.stop()
@@ -152,8 +150,7 @@ routes:
 		t.Fatalf("t1 recovered wake = %+v", got)
 	}
 	eventually(t, "removed target t2 row dead-lettered", func() bool {
-		var dead []api.OutboxRow
-		h.client.Do(context.Background(), "GET", "/api/v1/outbox", map[string][]string{"status": {"dead"}}, nil, &dead)
+		dead, _ := h.client.Outbox(context.Background(), "dead", 0)
 		return len(dead) == 1 && dead[0].Target == "t2" && dead[0].LastError == `no target named "t2" in config`
 	})
 }

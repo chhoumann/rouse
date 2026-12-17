@@ -264,7 +264,7 @@ func TestPerTargetWorkersIsolateHeadOfLineBlocking(t *testing.T) {
 	if _, err := s.Apply(ctx, now, store.Batch{Updates: []store.Update{{
 		Stream: "s1", Subject: "s1", Targets: []string{"a", "b"},
 		Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
-			return transition.Evaluate(prev, transition.Observation{"v": 1}, transition.Policy{EmitInitial: true}, now)
+			return transition.Evaluate(prev, transition.Observation{"v": 1}, emitInitialPolicy, now)
 		},
 	}}}); err != nil {
 		t.Fatal(err)

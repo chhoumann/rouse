@@ -102,7 +102,7 @@ func (d *Daemon) hook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if res.Transitions > 0 {
-		signal(d.outWake)
+		d.outbox.Notify()
 	}
 	if res.Nudged > 0 {
 		signal(d.pollWake)
@@ -264,7 +264,7 @@ func (d *Daemon) apiRetry(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
-	signal(d.outWake)
+	d.outbox.Notify()
 	w.WriteHeader(http.StatusNoContent)
 }
 

@@ -53,7 +53,8 @@ type Daemon struct {
 	dedupeTTL     time.Duration
 	started       time.Time
 
-	pollWake, outWake chan struct{}
+	pollWake chan struct{}
+	outbox   *outbox.Worker
 
 	mu      sync.Mutex
 	pollers map[string]*poller
@@ -103,7 +104,6 @@ func New(cfg Config, opts Options) (*Daemon, error) {
 		token:         os.Getenv(cfg.APITokenEnv),
 		dedupeTTL:     24 * time.Hour,
 		pollWake:      make(chan struct{}, 1),
-		outWake:       make(chan struct{}, 1),
 		pollers:       map[string]*poller{},
 	}
 	// A request must finish well inside the default 60s poll interval.
@@ -158,6 +158,11 @@ func New(cfg Config, opts Options) (*Daemon, error) {
 	if err := d.store.ResetOrphanedDeliveries(context.Background(), d.now()); err != nil {
 		d.Close()
 		return nil, err
+	}
+	d.outbox = &outbox.Worker{
+		Store: d.store, Targets: d.targets, Now: d.now, Log: d.log,
+		BackoffBase: cmp.Or(d.opts.BackoffBase, outbox.DefaultBackoffBase),
+		BackoffMax:  cmp.Or(d.opts.BackoffMax, outbox.DefaultBackoffMax),
 	}
 	return d, nil
 }
@@ -464,13 +469,8 @@ func (d *Daemon) Serve(ctx context.Context) error {
 		serve(d.httpLn, d.handler(true))
 	}
 
-	worker := &outbox.Worker{
-		Store: d.store, Targets: d.targets, Now: d.now, Wake: d.outWake, Log: d.log,
-		BackoffBase: cmp.Or(d.opts.BackoffBase, outbox.DefaultBackoffBase),
-		BackoffMax:  cmp.Or(d.opts.BackoffMax, outbox.DefaultBackoffMax),
-	}
 	var loops sync.WaitGroup
-	for _, loop := range []func(context.Context){d.pollLoop, worker.Run, d.pruneLoop} {
+	for _, loop := range []func(context.Context){d.pollLoop, d.outbox.Run, d.pruneLoop} {
 		loops.Add(1)
 		go func() {
 			defer loops.Done()
@@ -610,7 +610,7 @@ func (d *Daemon) pollOnce(ctx context.Context, w store.Watch, p *poller) bool {
 	d.mu.Unlock()
 	if res.Transitions > 0 {
 		d.log.Info("transition", "watch", w.ID, "subject", w.Subject)
-		signal(d.outWake)
+		d.outbox.Notify()
 	}
 	return res.Active
 }

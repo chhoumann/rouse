@@ -123,6 +123,10 @@ ALTER TABLE outbox DROP COLUMN lease_until;
 ALTER TABLE outbox DROP COLUMN lease_token;
 CREATE INDEX outbox_due ON outbox(status, target, next_attempt_at);
 CREATE INDEX outbox_group ON outbox(stream, target, status, id);
+`, `
+ALTER TABLE snapshots ADD COLUMN cursor TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE watches ADD COLUMN reset_key TEXT NOT NULL DEFAULT '';
+UPDATE watches SET reset_key = COALESCE(json_extract(spec, '$.ref'), '') WHERE reset_key = '';
 `}
 
 func (s *Store) migrate(ctx context.Context) error {

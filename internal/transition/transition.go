@@ -166,7 +166,20 @@ func Evaluate(prev Snapshot, next Observation, p Policy, now time.Time) (Snapsho
 	if prev.Completed {
 		return prev, nil, nil
 	}
-	fields := p.Filter(next)
+	return Compare(prev, p.Filter(next), p, now)
+}
+
+// Compare folds an already-filtered observation into prev under compiled
+// policy p, without running p.Filter again. Callers that filter before
+// deriving fields (such as check rollups) use Compare to run a single
+// filter -> derive -> compare pipeline.
+func Compare(prev Snapshot, fields Observation, p Policy, now time.Time) (Snapshot, *Transition, error) {
+	if !p.compiled {
+		return prev, nil, errors.New("policy must be compiled with Compile")
+	}
+	if prev.Completed {
+		return prev, nil, nil
+	}
 	fp, err := Fingerprint(fields)
 	if err != nil {
 		return prev, nil, err

@@ -337,7 +337,7 @@ func TestOpenRejectsNewerSchemaVersionWithoutDowngrading(t *testing.T) {
 	}
 }
 
-func TestOpenMigratesV1ToV2PreservingRows(t *testing.T) {
+func TestOpenMigratesV1ToCurrentPreservingRows(t *testing.T) {
 	path := tempDB(t)
 	raw, err := sql.Open("sqlite", path)
 	if err != nil {
@@ -386,8 +386,8 @@ func TestOpenMigratesV1ToV2PreservingRows(t *testing.T) {
 	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 2 {
-		t.Fatalf("user_version = %d, want 2", version)
+	if version != len(migrations) {
+		t.Fatalf("user_version = %d, want %d", version, len(migrations))
 	}
 
 	// Verify lease_until and lease_token columns are gone.
@@ -454,5 +454,150 @@ func TestOpenMigratesV1ToV2PreservingRows(t *testing.T) {
 	}
 	if byStatus[Delivered].DeliveredAt.IsZero() {
 		t.Fatalf("delivered row lost delivered_at: %+v", byStatus[Delivered])
+	}
+}
+
+func TestCursorPersistsAtomicallyWithSnapshot(t *testing.T) {
+	s := open(t, tempDB(t))
+	stream := WatchStream("w1")
+	insert(t, s, Watch{ID: "w1", Subject: "github.repo:acme/app", ResetKey: "acme/app", Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Minute, NextPollAt: t0, CreatedAt: t0})
+
+	// Missing snapshot returns default empty cursor "{}".
+	cur, err := s.Cursor(ctx, stream)
+	if err != nil || string(cur) != "{}" {
+		t.Fatalf("initial cursor = %q, err %v; want {}", cur, err)
+	}
+
+	// Apply commits snapshot and cursor atomically.
+	u := observe(stream, transition.Observation{"v": 1}, "bot")
+	u.WatchID, u.Subject = "w1", "github.repo:acme/app"
+	u.Cursor = json.RawMessage(`{"polled":true,"comment_mark":"2026-01-01T00:00:00Z"}`)
+	if _, err := s.Apply(ctx, t0, Batch{Updates: []Update{u}, Poll: "w1"}); err != nil {
+		t.Fatal(err)
+	}
+	if cur, err = s.Cursor(ctx, stream); err != nil || string(cur) != string(u.Cursor) {
+		t.Fatalf("after commit: cursor = %q, err %v; want %q", cur, err, u.Cursor)
+	}
+
+	// Cursor-only change (identical snapshot state) still persists the updated cursor.
+	u2 := u
+	u2.Cursor = json.RawMessage(`{"polled":true,"comment_mark":"2026-01-01T00:05:00Z"}`)
+	if _, err := s.Apply(ctx, t0.Add(time.Minute), Batch{Updates: []Update{u2}, Poll: "w1"}); err != nil {
+		t.Fatal(err)
+	}
+	if cur, err = s.Cursor(ctx, stream); err != nil || string(cur) != string(u2.Cursor) {
+		t.Fatalf("after cursor-only update: cursor = %q, err %v; want %q", cur, err, u2.Cursor)
+	}
+
+	// Empty Cursor on Update preserves the existing persisted cursor.
+	u3 := observe(stream, transition.Observation{"v": 2}, "bot")
+	u3.WatchID, u3.Subject = "w1", "github.repo:acme/app"
+	if _, err := s.Apply(ctx, t0.Add(2*time.Minute), Batch{Updates: []Update{u3}, Poll: "w1"}); err != nil {
+		t.Fatal(err)
+	}
+	if cur, err = s.Cursor(ctx, stream); err != nil || string(cur) != string(u2.Cursor) {
+		t.Fatalf("after nil-cursor update: cursor = %q, err %v; want preserved %q", cur, err, u2.Cursor)
+	}
+
+	// Error later in the same batch rolls back both snapshot and cursor.
+	u4 := observe(stream, transition.Observation{"v": 3}, "bot")
+	u4.WatchID, u4.Subject = "w1", "github.repo:acme/app"
+	u4.Cursor = json.RawMessage(`{"polled":true,"comment_mark":"rolled-back"}`)
+	failing := Update{
+		Stream: "other", Subject: "other",
+		Eval: func(transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
+			return transition.Snapshot{}, nil, errors.New("boom")
+		},
+	}
+	if _, err := s.Apply(ctx, t0.Add(3*time.Minute), Batch{Updates: []Update{u4, failing}, Poll: "w1"}); err == nil {
+		t.Fatal("batch with failing update succeeded")
+	}
+	if cur, err = s.Cursor(ctx, stream); err != nil || string(cur) != string(u2.Cursor) {
+		t.Fatalf("after rolled-back batch: cursor = %q, err %v; want %q", cur, err, u2.Cursor)
+	}
+	if events, _ := s.Events(ctx, "github.repo:acme/app", 10); len(events) != 2 {
+		t.Fatalf("after rolled-back batch: %d events, want 2", len(events))
+	}
+
+	// Invalid cursor JSON fails and rolls back the snapshot update.
+	u5 := u4
+	u5.Cursor = json.RawMessage(`{not-json`)
+	if _, err := s.Apply(ctx, t0.Add(4*time.Minute), Batch{Updates: []Update{u5}, Poll: "w1"}); err == nil {
+		t.Fatal("invalid cursor JSON was accepted")
+	}
+	if cur, err = s.Cursor(ctx, stream); err != nil || string(cur) != string(u2.Cursor) {
+		t.Fatalf("after invalid cursor: cursor = %q, err %v; want %q", cur, err, u2.Cursor)
+	}
+}
+
+func TestUpgradeToV3PreservesWatchAndDefaultsCursor(t *testing.T) {
+	for _, fromVersion := range []int{1, 2} {
+		t.Run("v"+string(rune('0'+fromVersion))+"-to-v3", func(t *testing.T) {
+			path := tempDB(t)
+			raw, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := range fromVersion {
+				if _, err := raw.Exec(migrations[i]); err != nil {
+					raw.Close()
+					t.Fatal(err)
+				}
+			}
+			if _, err := raw.Exec(`PRAGMA user_version = ` + string(rune('0'+fromVersion))); err != nil {
+				raw.Close()
+				t.Fatal(err)
+			}
+			if _, err := raw.Exec(`
+				INSERT INTO watches (id, subject, spec, origin, status, interval_ms, next_poll_at, created_at)
+				VALUES ('repo', 'github.repo:acme/app', '{"id":"repo","kind":"github.repo","ref":"acme/app"}', 'config', 'active', 60000, ?, ?)`,
+				ms(t0), ms(t0)); err != nil {
+				raw.Close()
+				t.Fatal(err)
+			}
+			if _, err := raw.Exec(`
+				INSERT INTO snapshots (stream, subject, state, updated_at)
+				VALUES (?, 'github.repo:acme/app', '{"fields":{"issues":{}},"fingerprint":"abc"}', ?)`,
+				WatchStream("repo"), ms(t0)); err != nil {
+				raw.Close()
+				t.Fatal(err)
+			}
+			raw.Close()
+
+			s := open(t, path)
+			var version int
+			if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+				t.Fatal(err)
+			}
+			if version != 3 {
+				t.Fatalf("user_version = %d, want 3", version)
+			}
+			cur, err := s.Cursor(ctx, WatchStream("repo"))
+			if err != nil || string(cur) != "{}" {
+				t.Fatalf("upgraded snapshot cursor = %q, err %v; want {}", cur, err)
+			}
+
+			// Reconcile with the same Subject and ResetKey keeps the upgraded snapshot.
+			keep := Watch{ID: "repo", Subject: "github.repo:acme/app", ResetKey: "acme/app", Spec: json.RawMessage(`{"opaque":true}`), Interval: time.Minute}
+			if err := s.Reconcile(ctx, nil, []Watch{keep}, t0.Add(time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+			var count int
+			s.db.QueryRow(`SELECT COUNT(*) FROM snapshots WHERE stream = ?`, WatchStream("repo")).Scan(&count)
+			if count != 1 {
+				t.Fatalf("reconcile after v%d upgrade dropped the snapshot: count=%d", fromVersion, count)
+			}
+
+			// Changing ResetKey while keeping Subject (e.g. redacted URL query change)
+			// resets the watch and drops its snapshot without inspecting Spec JSON.
+			retarget := Watch{ID: "repo", Subject: "github.repo:acme/app", ResetKey: "acme/other", Spec: json.RawMessage(`{"opaque":true}`), Interval: time.Minute}
+			if err := s.Reconcile(ctx, nil, []Watch{retarget}, t0.Add(2*time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+			s.db.QueryRow(`SELECT COUNT(*) FROM snapshots WHERE stream = ?`, WatchStream("repo")).Scan(&count)
+			if count != 0 {
+				t.Fatalf("retarget via ResetKey kept stale snapshot: count=%d", count)
+			}
+		})
 	}
 }

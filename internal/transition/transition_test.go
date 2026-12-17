@@ -533,3 +533,30 @@ func TestNilListsMatchTheirStoredForm(t *testing.T) {
 		t.Fatalf("after a round trip through the store: %+v, want only s changed", tr)
 	}
 }
+
+func TestCompareMatchesEvaluateOnFilteredInputWithoutRefiltering(t *testing.T) {
+	p := prPolicy
+	raw := pr("open", "a", comment(1, "alice", "lgtm"), comment(2, "coderabbitai[bot]", "Review triggered."))
+	evalSnap, evalTr, err := Evaluate(Snapshot{}, raw, p, t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmpSnap, cmpTr, err := Compare(Snapshot{}, p.Filter(raw), p, t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(evalSnap, cmpSnap) || !reflect.DeepEqual(evalTr, cmpTr) {
+		t.Fatalf("Compare(Filter(raw)) != Evaluate(raw):\nCompare:  %+v %+v\nEvaluate: %+v %+v", cmpSnap, cmpTr, evalSnap, evalTr)
+	}
+	// Passing unfiltered input directly to Compare must not filter it.
+	unfilteredSnap, _, err := Compare(Snapshot{}, raw, p, t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(unfilteredSnap.Fields["comments"].([]any)) != 2 {
+		t.Fatalf("Compare ran policy.Filter: got %d comments, want 2", len(unfilteredSnap.Fields["comments"].([]any)))
+	}
+	if _, _, err := Compare(Snapshot{}, raw, Policy{}, t0); err == nil {
+		t.Fatal("Compare accepted an uncompiled zero-value Policy")
+	}
+}

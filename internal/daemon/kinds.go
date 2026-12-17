@@ -3,12 +3,14 @@ package daemon
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
 	"net/http"
 	"net/url"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/chhoumann/rouse/internal/api"
 	"github.com/chhoumann/rouse/internal/redact"
@@ -16,111 +18,106 @@ import (
 	"github.com/chhoumann/rouse/internal/transition"
 )
 
-type kind struct {
-	subject          func(spec api.WatchSpec) (string, error)
-	poll             func(ctx context.Context, d *Daemon, cache *source.Cache, spec api.WatchSpec) (transition.Observation, bool, error)
+// Kind defines the contract for a watch kind. Each kind encapsulates subject
+// validation and normalization, reset-key extraction, default policy settings,
+// polling (given an ephemeral HTTP cache and durable cursor), and observation
+// preparation/derivation around the single policy.Filter pass.
+type Kind interface {
+	Subject(spec api.WatchSpec) (string, error)
+	ResetKey(spec api.WatchSpec) string
+	Defaults() api.PolicySpec
+	OnceDone() transition.Match
+	Poll(ctx context.Context, cache *source.Cache, cursor json.RawMessage, spec api.WatchSpec) (obs transition.Observation, nextCursor json.RawMessage, changed bool, err error)
+	Prepare(prev map[string]any, raw transition.Observation) transition.Observation
+	Derive(prev map[string]any, filtered transition.Observation) transition.Observation
+}
+
+func newKinds(gh *source.GitHub, fetcher *source.Fetcher) map[string]Kind {
+	return map[string]Kind{
+		"github.pr": githubPRKind{
+			baseKind: baseKind{
+				noisy:            []string{"comments"},
+				quiet:            []string{"checks"},
+				onceDoneComplete: transition.Match{"state": {In: []string{"merged", "closed"}}},
+			},
+			gh: gh,
+		},
+		"github.issue": githubIssueKind{
+			baseKind: baseKind{
+				noisy:            []string{"comments"},
+				onceDoneComplete: transition.Match{"state": {In: []string{"closed"}}},
+			},
+			gh: gh,
+		},
+		"github.run": githubRunKind{
+			baseKind: baseKind{
+				noisy:            []string{},
+				onceDoneComplete: transition.Match{"status": {In: []string{"completed"}}},
+			},
+			gh: gh,
+		},
+		// A repository never finishes, so once_done needs auto_complete.
+		"github.repo": githubRepoKind{
+			baseKind: baseKind{
+				noisy: []string{"comments", "reviews"},
+				quiet: []string{"workflows"},
+			},
+			gh: gh,
+		},
+		"http.json": httpJSONKind{
+			baseKind: baseKind{
+				noisy: []string{},
+			},
+			fetcher: fetcher,
+		},
+	}
+}
+
+type baseKind struct {
 	noisy, quiet     []string
 	onceDoneComplete transition.Match
-	// derive, when set, rewrites an observation before it is evaluated. It
-	// sees the stored fields, the observation as polled, and the watch policy.
-	derive func(prev map[string]any, raw transition.Observation, policy transition.Policy) transition.Observation
 }
 
-var kinds = map[string]kind{
-	"github.pr": {
-		subject:          githubSubject("github.pr", source.ParseRef),
-		poll:             githubPoll(source.ParseRef, (*source.GitHub).PR),
-		noisy:            []string{"comments"},
-		quiet:            []string{"checks"},
-		onceDoneComplete: transition.Match{"state": {In: []string{"merged", "closed"}}},
-		derive:           derivePR,
-	},
-	"github.issue": {
-		subject:          githubSubject("github.issue", source.ParseRef),
-		poll:             githubPoll(source.ParseRef, (*source.GitHub).Issue),
-		noisy:            []string{"comments"},
-		onceDoneComplete: transition.Match{"state": {In: []string{"closed"}}},
-	},
-	"github.run": {
-		subject:          githubSubject("github.run", source.ParseRef),
-		poll:             githubPoll(source.ParseRef, (*source.GitHub).Run),
-		noisy:            []string{},
-		onceDoneComplete: transition.Match{"status": {In: []string{"completed"}}},
-	},
-	// A repository never finishes, so once_done needs auto_complete.
-	"github.repo": {
-		subject: githubSubject("github.repo", source.ParseRepo),
-		poll:    githubPoll(source.ParseRepo, (*source.GitHub).Repo),
-		noisy:   []string{"comments", "reviews"},
-		quiet:   []string{"workflows"},
-		derive:  deriveRepo,
-	},
-	"http.json": {
-		subject: func(spec api.WatchSpec) (string, error) {
-			u, err := url.Parse(spec.Ref)
-			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-				return "", errors.New("http.json ref must be an http(s) URL")
-			}
-			if len(spec.Fields) == 0 {
-				return "", errors.New("http.json needs at least one field")
-			}
-			for name, path := range spec.Fields {
-				if name == "" || path == "" {
-					return "", errors.New("http.json fields need a name and a path")
-				}
-				if name == "prev" {
-					return "", errors.New(`http.json field name "prev" is reserved`)
-				}
-			}
-			return "http.json:" + redact.URL(spec.Ref), nil
-		},
-		poll: func(ctx context.Context, d *Daemon, c *source.Cache, spec api.WatchSpec) (transition.Observation, bool, error) {
-			h := http.Header{}
-			for k, v := range spec.Headers {
-				h.Set(k, v)
-			}
-			return source.PollJSON(ctx, d.fetcher, c, spec.Ref, h, spec.Fields)
-		},
-		noisy: []string{},
-	},
+func (b baseKind) ResetKey(spec api.WatchSpec) string { return spec.Ref }
+
+func (b baseKind) Defaults() api.PolicySpec {
+	return api.PolicySpec{Noisy: b.noisy, Quiet: b.quiet}
 }
 
-func kindNames() string {
-	names := slices.Sorted(maps.Keys(kinds))
-	return strings.Join(names, ", ")
+func (b baseKind) OnceDone() transition.Match { return b.onceDoneComplete }
+
+func (b baseKind) Prepare(_ map[string]any, raw transition.Observation) transition.Observation {
+	return raw
 }
 
-type parseRef func(string) (source.Ref, error)
+func (b baseKind) Derive(_ map[string]any, filtered transition.Observation) transition.Observation {
+	return filtered
+}
 
-func githubSubject(prefix string, parse parseRef) func(api.WatchSpec) (string, error) {
-	return func(spec api.WatchSpec) (string, error) {
-		if len(spec.Fields) > 0 || len(spec.Headers) > 0 {
-			return "", errors.New("fields and headers apply only to http.json")
-		}
-		ref, err := parse(spec.Ref)
-		if err != nil {
-			return "", err
-		}
-		return prefix + ":" + ref.String(), nil
+type githubPRKind struct {
+	baseKind
+	gh *source.GitHub
+}
+
+func (k githubPRKind) Subject(spec api.WatchSpec) (string, error) {
+	return githubSubject("github.pr", source.ParseRef, spec)
+}
+
+func (k githubPRKind) Poll(ctx context.Context, cache *source.Cache, _ json.RawMessage, spec api.WatchSpec) (transition.Observation, json.RawMessage, bool, error) {
+	ref, err := source.ParseRef(spec.Ref)
+	if err != nil {
+		return nil, nil, false, err
 	}
+	obs, changed, err := k.gh.PR(ctx, cache, ref)
+	return obs, nil, changed, err
 }
 
-func githubPoll(parse parseRef, observe func(*source.GitHub, context.Context, *source.Cache, source.Ref) (transition.Observation, bool, error)) func(context.Context, *Daemon, *source.Cache, api.WatchSpec) (transition.Observation, bool, error) {
-	return func(ctx context.Context, d *Daemon, c *source.Cache, spec api.WatchSpec) (transition.Observation, bool, error) {
-		ref, err := parse(spec.Ref)
-		if err != nil {
-			return nil, false, err
-		}
-		return observe(d.github, ctx, c, ref)
-	}
-}
-
-// derivePR rolls checks_state up from the checks left after the ignore
-// filters, so an ignored check never moves it. While GitHub recomputes
-// mergeability and reports "unknown", it keeps the last known
-// mergeable_state, so the round trip through "unknown" never wakes.
-func derivePR(prev map[string]any, raw transition.Observation, policy transition.Policy) transition.Observation {
-	out := policy.Filter(raw)
+// Derive rolls checks_state up from the checks left after the ignore filters,
+// so an ignored check never moves it. While GitHub recomputes mergeability and
+// reports "unknown", it keeps the last known mergeable_state, so the round
+// trip through "unknown" never wakes.
+func (k githubPRKind) Derive(prev map[string]any, filtered transition.Observation) transition.Observation {
+	out := maps.Clone(filtered)
 	checks, _ := out["checks"].(map[string]any)
 	out["checks_state"] = source.ChecksState(checks)
 	if known, ok := prev["mergeable_state"]; ok && out["mergeable_state"] == "unknown" {
@@ -129,18 +126,83 @@ func derivePR(prev map[string]any, raw transition.Observation, policy transition
 	return out
 }
 
+type githubIssueKind struct {
+	baseKind
+	gh *source.GitHub
+}
+
+func (k githubIssueKind) Subject(spec api.WatchSpec) (string, error) {
+	return githubSubject("github.issue", source.ParseRef, spec)
+}
+
+func (k githubIssueKind) Poll(ctx context.Context, cache *source.Cache, _ json.RawMessage, spec api.WatchSpec) (transition.Observation, json.RawMessage, bool, error) {
+	ref, err := source.ParseRef(spec.Ref)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	obs, changed, err := k.gh.Issue(ctx, cache, ref)
+	return obs, nil, changed, err
+}
+
+type githubRunKind struct {
+	baseKind
+	gh *source.GitHub
+}
+
+func (k githubRunKind) Subject(spec api.WatchSpec) (string, error) {
+	return githubSubject("github.run", source.ParseRef, spec)
+}
+
+func (k githubRunKind) Poll(ctx context.Context, cache *source.Cache, _ json.RawMessage, spec api.WatchSpec) (transition.Observation, json.RawMessage, bool, error) {
+	ref, err := source.ParseRef(spec.Ref)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	obs, changed, err := k.gh.Run(ctx, cache, ref)
+	return obs, nil, changed, err
+}
+
 // recentItems bounds the comments and reviews a repository watch keeps, and
 // so the state every wake carries, to the latest exchange an agent reads on
 // waking.
 const recentItems = 20
 
-// deriveRepo keeps the newest 20 comments and reviews among the ones the
-// ignore filters kept and the ones stored before, so ignored activity never
-// pushes a kept item out, and an item that falls off GitHub's newest page
-// stays until newer kept items replace it. A workflow that reads "unknown"
-// keeps its stored state, or stays out until it has one, before ignore filters
-// run so workflows and workflows_state always agree.
-func deriveRepo(prev map[string]any, raw transition.Observation, policy transition.Policy) transition.Observation {
+type githubRepoKind struct {
+	baseKind
+	gh *source.GitHub
+}
+
+func (k githubRepoKind) Subject(spec api.WatchSpec) (string, error) {
+	return githubSubject("github.repo", source.ParseRepo, spec)
+}
+
+func (k githubRepoKind) Poll(ctx context.Context, cache *source.Cache, cursor json.RawMessage, spec api.WatchSpec) (transition.Observation, json.RawMessage, bool, error) {
+	ref, err := source.ParseRepo(spec.Ref)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	var cur source.RepoCursor
+	if len(cursor) > 0 {
+		if err := json.Unmarshal(cursor, &cur); err != nil {
+			return nil, nil, false, err
+		}
+	}
+	obs, next, changed, err := k.gh.Repo(ctx, cache, cur, ref)
+	if err != nil || !changed {
+		return obs, nil, changed, err
+	}
+	nextRaw, err := json.Marshal(next)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	return obs, nextRaw, true, nil
+}
+
+// Prepare resolves "unknown" workflow states against stored values and unions
+// stored comments/reviews with the newly polled ones (letting polled items
+// replace stored ones of the same ID) so the single policy.Filter pass applies
+// cleanly to both resolved workflows and carried-over items.
+func (k githubRepoKind) Prepare(prev map[string]any, raw transition.Observation) transition.Observation {
 	stored, _ := prev["workflows"].(map[string]any)
 	rawWorkflows, _ := raw["workflows"].(map[string]any)
 	workflows := make(map[string]any, len(rawWorkflows))
@@ -152,35 +214,103 @@ func deriveRepo(prev map[string]any, raw transition.Observation, policy transiti
 			workflows[name] = state
 		}
 	}
-	merged := maps.Clone(raw)
-	merged["workflows"] = workflows
-	out := policy.Filter(merged)
-	out["comments"] = newest(prev["comments"], out["comments"], raw["comments"], "created_at")
-	out["reviews"] = newest(prev["reviews"], out["reviews"], raw["reviews"], "submitted_at")
+	out := maps.Clone(raw)
+	out["workflows"] = workflows
+	out["comments"] = mergeItems(prev["comments"], raw["comments"])
+	out["reviews"] = mergeItems(prev["reviews"], raw["reviews"])
+	return out
+}
+
+// Derive bounds filtered comments and reviews to the newest recentItems and
+// rolls workflows_state up from the workflows left after ignore filters.
+func (k githubRepoKind) Derive(_ map[string]any, filtered transition.Observation) transition.Observation {
+	out := maps.Clone(filtered)
+	out["comments"] = topRecent(filtered["comments"], "created_at")
+	out["reviews"] = topRecent(filtered["reviews"], "submitted_at")
 	kept, _ := out["workflows"].(map[string]any)
 	out["workflows_state"] = source.ChecksState(kept)
 	return out
 }
 
-// newest returns the newest recentItems of the stored items and the kept
-// ones, newest first by the timestamp at path. An item the poll read, by
-// kind and id, comes from kept or not at all, so an edit shows, even one
-// that an ignore filter now drops.
-func newest(prev, kept, raw any, path string) []any {
-	read := map[string]bool{}
-	for _, item := range list(raw) {
-		read[itemID(item)] = true
+type httpJSONKind struct {
+	baseKind
+	fetcher *source.Fetcher
+}
+
+func (k httpJSONKind) Subject(spec api.WatchSpec) (string, error) {
+	u, err := url.Parse(spec.Ref)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", errors.New("http.json ref must be an http(s) URL")
 	}
-	byID := map[string]any{}
-	for _, item := range list(prev) {
-		if !read[itemID(item)] {
-			byID[itemID(item)] = item
+	if len(spec.Fields) == 0 {
+		return "", errors.New("http.json needs at least one field")
+	}
+	for name, path := range spec.Fields {
+		if name == "" || path == "" {
+			return "", errors.New("http.json fields need a name and a path")
+		}
+		if name == "prev" {
+			return "", errors.New(`http.json field name "prev" is reserved`)
 		}
 	}
-	for _, item := range list(kept) {
+	return "http.json:" + redact.URL(spec.Ref), nil
+}
+
+func (k httpJSONKind) Poll(ctx context.Context, cache *source.Cache, _ json.RawMessage, spec api.WatchSpec) (transition.Observation, json.RawMessage, bool, error) {
+	h := http.Header{}
+	for name, v := range spec.Headers {
+		h.Set(name, v)
+	}
+	obs, changed, err := source.PollJSON(ctx, k.fetcher, cache, spec.Ref, h, spec.Fields)
+	return obs, nil, changed, err
+}
+
+// evaluateWatch runs the unified filter -> derive -> compare pipeline for a
+// watch observation, executing policy.Filter exactly once.
+func evaluateWatch(k Kind, prev transition.Snapshot, raw transition.Observation, policy transition.Policy, now time.Time) (transition.Snapshot, *transition.Transition, error) {
+	if prev.Completed {
+		return prev, nil, nil
+	}
+	prepared := k.Prepare(prev.Fields, raw)
+	filtered := policy.Filter(prepared)
+	derived := k.Derive(prev.Fields, filtered)
+	return transition.Compare(prev, derived, policy, now)
+}
+
+type parseRef func(string) (source.Ref, error)
+
+func githubSubject(prefix string, parse parseRef, spec api.WatchSpec) (string, error) {
+	if len(spec.Fields) > 0 || len(spec.Headers) > 0 {
+		return "", errors.New("fields and headers apply only to http.json")
+	}
+	ref, err := parse(spec.Ref)
+	if err != nil {
+		return "", err
+	}
+	return prefix + ":" + ref.String(), nil
+}
+
+// mergeItems unions stored and polled items by kind and id, letting any item
+// present in raw replace its stored copy (so edits, including ones that an
+// ignore filter now drops, take effect).
+func mergeItems(prev, raw any) []any {
+	byID := map[string]any{}
+	for _, item := range list(prev) {
 		byID[itemID(item)] = item
 	}
-	out := slices.AppendSeq([]any{}, maps.Values(byID))
+	for _, item := range list(raw) {
+		byID[itemID(item)] = item
+	}
+	return slices.AppendSeq(make([]any, 0, len(byID)), maps.Values(byID))
+}
+
+// topRecent returns the newest recentItems of v, newest first by the timestamp
+// at path (tie-broken by itemID).
+func topRecent(v any, path string) []any {
+	out := slices.Clone(list(v))
+	if out == nil {
+		out = []any{}
+	}
 	slices.SortFunc(out, func(a, b any) int {
 		return cmp.Or(strings.Compare(field(b, path), field(a, path)), strings.Compare(itemID(b), itemID(a)))
 	})
@@ -199,19 +329,20 @@ func field(item any, path string) string {
 	return transition.String(v)
 }
 
-func (k kind) defaultPolicy() api.PolicySpec {
-	return api.PolicySpec{Noisy: k.noisy, Quiet: k.quiet}
+func (d *Daemon) kindNames() string {
+	names := slices.Sorted(maps.Keys(d.kinds))
+	return strings.Join(names, ", ")
 }
 
 func (d *Daemon) watchPolicy(spec api.WatchSpec) (transition.Policy, error) {
-	k, ok := kinds[spec.Kind]
+	k, ok := d.kinds[spec.Kind]
 	if !ok {
 		return transition.Policy{}, errors.New("unknown kind " + spec.Kind)
 	}
-	base := k.defaultPolicy()
+	base := k.Defaults()
 	if spec.OnceDone {
-		if k.onceDoneComplete != nil {
-			base.AutoComplete = k.onceDoneComplete
+		if k.OnceDone() != nil {
+			base.AutoComplete = k.OnceDone()
 		} else if d.cfg.Defaults[spec.Kind].AutoComplete == nil && spec.Policy.AutoComplete == nil {
 			return transition.Policy{}, errors.New("once_done needs policy.auto_complete for " + spec.Kind)
 		}

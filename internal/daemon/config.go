@@ -27,6 +27,9 @@ type Config struct {
 	GitHubAPIURL string `json:"github_api_url"`
 	// DedupeTTL is how long webhook delivery IDs are remembered. Default 24h.
 	DedupeTTL string `json:"dedupe_ttl"`
+	// Retention is how long delivered/dead outbox rows and unreferenced events
+	// are kept. Default 30d (720h). Set to "0", "0s", or "off" to disable.
+	Retention string `json:"retention"`
 	// Defaults layer under every watch's policy, by kind.
 	Defaults map[string]api.PolicySpec `json:"defaults"`
 	Targets  map[string]target.Config  `json:"targets"`
@@ -59,6 +62,11 @@ func LoadConfig(path string) (Config, error) {
 	}
 	if doc == nil {
 		return cfg, nil
+	}
+	if m, ok := doc.(map[string]any); ok {
+		if v, ok := m["retention"].(int); ok && v == 0 {
+			m["retention"] = "0"
+		}
 	}
 	data, err := json.Marshal(doc)
 	if err != nil {

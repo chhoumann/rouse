@@ -12,11 +12,13 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -66,6 +68,7 @@ type Daemon struct {
 	kinds         map[string]Kind
 	token         string
 	dedupeTTL     time.Duration
+	retention     time.Duration
 	started       time.Time
 
 	pollWake chan struct{}
@@ -98,6 +101,36 @@ type route struct {
 	policy transition.Policy
 }
 
+const (
+	defaultDedupeTTL = 24 * time.Hour
+	defaultRetention = 30 * 24 * time.Hour
+)
+
+func parseRetention(raw string) (time.Duration, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return defaultRetention, nil
+	}
+	if strings.EqualFold(s, "off") {
+		return 0, nil
+	}
+	if strings.HasPrefix(s, "-") {
+		return 0, fmt.Errorf("retention: want a non-negative duration (e.g. 30d, 720h) or off, got %q", raw)
+	}
+	if daysStr, ok := strings.CutSuffix(s, "d"); ok && daysStr != "" {
+		days, err := strconv.ParseInt(daysStr, 10, 64)
+		if err != nil || days < 0 || days > math.MaxInt64/int64(24*time.Hour) {
+			return 0, fmt.Errorf("retention: want a non-negative duration (e.g. 30d, 720h) or off, got %q", raw)
+		}
+		return time.Duration(days) * 24 * time.Hour, nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil || d < 0 {
+		return 0, fmt.Errorf("retention: want a non-negative duration (e.g. 30d, 720h) or off, got %q", raw)
+	}
+	return d, nil
+}
+
 // New validates the whole of cfg, takes the database's lock, and only then
 // reconciles config-declared routes and watches into it, in one transaction.
 func New(cfg Config, opts Options) (*Daemon, error) {
@@ -123,7 +156,8 @@ func New(cfg Config, opts Options) (*Daemon, error) {
 		routes:        map[string]*route{},
 		configHeaders: map[string]map[string]string{},
 		token:         os.Getenv(cfg.APITokenEnv),
-		dedupeTTL:     24 * time.Hour,
+		dedupeTTL:     defaultDedupeTTL,
+		retention:     defaultRetention,
 		pollWake:      make(chan struct{}, 1),
 		pollers:       map[string]*poller{},
 	}
@@ -138,6 +172,11 @@ func New(cfg Config, opts Options) (*Daemon, error) {
 		}
 		d.dedupeTTL = ttl
 	}
+	retention, err := parseRetention(cfg.Retention)
+	if err != nil {
+		return nil, err
+	}
+	d.retention = retention
 	for name, tc := range cfg.Targets {
 		t, err := target.New(name, tc)
 		if err != nil {
@@ -834,19 +873,36 @@ func (d *Daemon) recordPollFailure(ctx context.Context, w store.Watch, spec api.
 	}
 }
 
-// pruneLoop forgets webhook delivery IDs older than the dedupe TTL, hourly.
+// pruneLoop forgets old webhook delivery IDs, trims aged outbox and event
+// history, and runs PRAGMA optimize, hourly.
 func (d *Daemon) pruneLoop(ctx context.Context) {
 	ticker := time.NewTicker(time.Hour)
 	defer ticker.Stop()
 	for {
-		if _, err := d.store.PruneDeliveries(ctx, d.now().Add(-d.dedupeTTL)); err != nil && ctx.Err() == nil {
-			d.log.Error("prune deliveries", "err", err)
-		}
+		d.pruneOnce(ctx)
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 		}
+	}
+}
+
+func (d *Daemon) pruneOnce(ctx context.Context) {
+	now := d.now()
+	if _, err := d.store.PruneDeliveries(ctx, now.Add(-d.dedupeTTL)); err != nil && ctx.Err() == nil {
+		d.log.Error("prune deliveries", "err", err)
+	}
+	if d.retention > 0 {
+		outboxDel, eventsDel, err := d.store.PruneHistory(ctx, now.Add(-d.retention))
+		if err != nil && ctx.Err() == nil {
+			d.log.Error("prune history", "err", err)
+		} else if outboxDel > 0 || eventsDel > 0 {
+			d.log.Info("pruned history", "outbox", outboxDel, "events", eventsDel)
+		}
+	}
+	if err := d.store.Optimize(ctx); err != nil && ctx.Err() == nil {
+		d.log.Error("optimize store", "err", err)
 	}
 }
 

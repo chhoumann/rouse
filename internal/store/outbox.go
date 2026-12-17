@@ -53,7 +53,15 @@ func scanOutbox(rows *sql.Rows) (OutboxRow, error) {
 }
 
 func (s *Store) queryOutbox(ctx context.Context, q queryer, where string, args ...any) ([]OutboxRow, error) {
-	rows, err := q.QueryContext(ctx, `SELECT `+outboxColumns+` FROM outbox o JOIN events e ON e.id = o.event_id `+where, args...)
+	return s.queryOutboxIndexed(ctx, q, "", where, args...)
+}
+
+func (s *Store) queryOutboxIndexed(ctx context.Context, q queryer, index, where string, args ...any) ([]OutboxRow, error) {
+	hint := ""
+	if index != "" {
+		hint = " INDEXED BY " + index
+	}
+	rows, err := q.QueryContext(ctx, `SELECT `+outboxColumns+` FROM outbox o`+hint+` JOIN events e ON e.id = o.event_id `+where, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -73,21 +81,34 @@ type queryer interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
+const activeOutbox = `status IN ('` + Pending + `', '` + Delivering + `')`
+
 // pendingHeads are the oldest pending row of each (stream, target) for a
 // target that has no delivery currently in flight. Only a head is ever
 // claimed, so each stream delivers to each target in order and at most one
 // delivery per (stream, target) is in flight at a time.
-const pendingHeads = `SELECT o.id, o.stream, o.next_attempt_at AS due
-	FROM outbox o
+//
+// Literal status predicates match the partial indexes outbox_active_due and
+// outbox_active_group, and INDEXED BY pins both plans so stale sqlite_stat1
+// statistics from a tiny queue can never flip the anti-joins or head scan back
+// to a full table scan once historical delivered/dead rows accumulate.
+const (
+	pendingHeads = `SELECT o.id, o.stream, o.next_attempt_at AS due
+	FROM outbox o INDEXED BY outbox_active_due
 	WHERE o.target = ?
-	  AND o.status = ?
-	  AND NOT EXISTS (SELECT 1 FROM outbox p WHERE p.stream = o.stream AND p.target = o.target
-	                  AND p.status = ? AND p.id < o.id)
-	  AND NOT EXISTS (SELECT 1 FROM outbox a WHERE a.stream = o.stream AND a.target = o.target
-	                  AND a.status = ?)`
+	  AND o.status = '` + Pending + `'
+	  AND NOT EXISTS (SELECT 1 FROM outbox p INDEXED BY outbox_active_group
+	                  WHERE p.stream = o.stream AND p.target = o.target
+	                    AND p.` + activeOutbox + ` AND p.status = '` + Pending + `' AND p.id < o.id)
+	  AND NOT EXISTS (SELECT 1 FROM outbox a INDEXED BY outbox_active_group
+	                  WHERE a.stream = o.stream AND a.target = o.target
+	                    AND a.` + activeOutbox + ` AND a.status = '` + Delivering + `')`
+	claimQuery       = `SELECT id, stream FROM (` + pendingHeads + `) WHERE due <= ? ORDER BY due, id LIMIT 1`
+	nextAttemptQuery = `SELECT MIN(due) FROM (` + pendingHeads + `)`
+)
 
 func pendingHeadsArgs(target string, extra ...any) []any {
-	return append([]any{target, Pending, Pending, Delivering}, extra...)
+	return append([]any{target}, extra...)
 }
 
 // Claim is an in-flight group of outbox rows for one (stream, target), oldest
@@ -106,8 +127,7 @@ func (s *Store) Claim(ctx context.Context, target string, now time.Time, coalesc
 	err := s.tx(ctx, func(tx *sql.Tx) error {
 		var id int64
 		var stream string
-		err := tx.QueryRowContext(ctx, `SELECT id, stream FROM (`+pendingHeads+`) WHERE due <= ? ORDER BY due, id LIMIT 1`,
-			pendingHeadsArgs(target, ms(now))...).Scan(&id, &stream)
+		err := tx.QueryRowContext(ctx, claimQuery, pendingHeadsArgs(target, ms(now))...).Scan(&id, &stream)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -116,11 +136,14 @@ func (s *Store) Claim(ctx context.Context, target string, now time.Time, coalesc
 		}
 		var rows []OutboxRow
 		if coalesce {
-			if _, err := tx.ExecContext(ctx, `UPDATE outbox SET status = ?, attempts = attempts + 1 WHERE stream = ? AND target = ? AND status = ?`,
-				Delivering, stream, target, Pending); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE outbox INDEXED BY outbox_active_group
+				SET status = ?, attempts = attempts + 1
+				WHERE stream = ? AND target = ? AND `+activeOutbox+` AND status = '`+Pending+`'`,
+				Delivering, stream, target); err != nil {
 				return err
 			}
-			rows, err = s.queryOutbox(ctx, tx, `WHERE o.stream = ? AND o.target = ? AND o.status = ? ORDER BY o.id`, stream, target, Delivering)
+			rows, err = s.queryOutboxIndexed(ctx, tx, "outbox_active_group",
+				`WHERE o.stream = ? AND o.target = ? AND o.`+activeOutbox+` AND o.status = '`+Delivering+`' ORDER BY o.id`, stream, target)
 		} else {
 			if _, err := tx.ExecContext(ctx, `UPDATE outbox SET status = ?, attempts = attempts + 1 WHERE id = ? AND status = ?`,
 				Delivering, id, Pending); err != nil {
@@ -142,8 +165,10 @@ func (s *Store) Delivered(ctx context.Context, c *Claim, now time.Time) error {
 	if c == nil || c.Stream == "" || c.Target == "" {
 		return errors.New("empty claim")
 	}
-	_, err := s.db.ExecContext(ctx, `UPDATE outbox SET status = ?, delivered_at = ?, last_error = '' WHERE stream = ? AND target = ? AND status = ?`,
-		Delivered, ms(now), c.Stream, c.Target, Delivering)
+	_, err := s.execWrite(ctx, `UPDATE outbox INDEXED BY outbox_active_group
+		SET status = ?, delivered_at = ?, last_error = ''
+		WHERE stream = ? AND target = ? AND `+activeOutbox+` AND status = '`+Delivering+`'`,
+		Delivered, ms(now), c.Stream, c.Target)
 	return err
 }
 
@@ -153,11 +178,12 @@ func (s *Store) Failed(ctx context.Context, c *Claim, retryAt time.Time, maxAtte
 	if c == nil || c.Stream == "" || c.Target == "" {
 		return errors.New("empty claim")
 	}
-	_, err := s.db.ExecContext(ctx, `
-		UPDATE outbox SET status = CASE WHEN attempts >= ? THEN ? ELSE ? END,
+	_, err := s.execWrite(ctx, `
+		UPDATE outbox INDEXED BY outbox_active_group
+		SET status = CASE WHEN attempts >= ? THEN ? ELSE ? END,
 			next_attempt_at = ?, last_error = ?
-		WHERE stream = ? AND target = ? AND status = ?`,
-		maxAttempts, Dead, Pending, ms(retryAt), truncate(errMsg), c.Stream, c.Target, Delivering)
+		WHERE stream = ? AND target = ? AND `+activeOutbox+` AND status = '`+Delivering+`'`,
+		maxAttempts, Dead, Pending, ms(retryAt), truncate(errMsg), c.Stream, c.Target)
 	return err
 }
 
@@ -167,35 +193,39 @@ func (s *Store) Release(ctx context.Context, c *Claim, now time.Time) error {
 	if c == nil || c.Stream == "" || c.Target == "" {
 		return errors.New("empty claim")
 	}
-	_, err := s.db.ExecContext(ctx, `
-		UPDATE outbox SET status = ?, attempts = MAX(attempts - 1, 0), next_attempt_at = ?
-		WHERE stream = ? AND target = ? AND status = ?`,
-		Pending, ms(now), c.Stream, c.Target, Delivering)
+	_, err := s.execWrite(ctx, `
+		UPDATE outbox INDEXED BY outbox_active_group
+		SET status = ?, attempts = MAX(attempts - 1, 0), next_attempt_at = ?
+		WHERE stream = ? AND target = ? AND `+activeOutbox+` AND status = '`+Delivering+`'`,
+		Pending, ms(now), c.Stream, c.Target)
 	return err
 }
 
 // ResetOrphanedDeliveries returns every delivering row left behind by a prior
 // crash to pending at now. Call only after taking exclusive ownership of the DB.
 func (s *Store) ResetOrphanedDeliveries(ctx context.Context, now time.Time) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE outbox SET status = ?, next_attempt_at = ? WHERE status = ?`,
-		Pending, ms(now), Delivering)
+	_, err := s.execWrite(ctx, `UPDATE outbox INDEXED BY outbox_active_group
+		SET status = ?, next_attempt_at = ?
+		WHERE `+activeOutbox+` AND status = '`+Delivering+`'`,
+		Pending, ms(now))
 	return err
 }
 
 // FailUnknownTargets marks pending rows for any target not in knownTargets as
 // dead so rows for targets removed from config are not stranded pending.
 func (s *Store) FailUnknownTargets(ctx context.Context, knownTargets []string, now time.Time) (int64, error) {
-	query := `UPDATE outbox SET status = ?, attempts = attempts + 1, next_attempt_at = ?,
+	query := `UPDATE outbox INDEXED BY outbox_active_due
+		SET status = ?, attempts = attempts + 1, next_attempt_at = ?,
 		last_error = printf('no target named "%s" in config', target)
-		WHERE status = ?`
-	args := []any{Dead, ms(now), Pending}
+		WHERE status = '` + Pending + `'`
+	args := []any{Dead, ms(now)}
 	if len(knownTargets) > 0 {
 		query += ` AND target NOT IN (?` + strings.Repeat(`,?`, len(knownTargets)-1) + `)`
 		for _, t := range knownTargets {
 			args = append(args, t)
 		}
 	}
-	res, err := s.db.ExecContext(ctx, query, args...)
+	res, err := s.execWrite(ctx, query, args...)
 	if err != nil {
 		return 0, err
 	}
@@ -206,7 +236,7 @@ func (s *Store) FailUnknownTargets(ctx context.Context, knownTargets []string, n
 // when nothing is claimably pending for target.
 func (s *Store) NextAttemptAt(ctx context.Context, target string) (at time.Time, ok bool, err error) {
 	var v sql.NullInt64
-	err = s.db.QueryRowContext(ctx, `SELECT MIN(due) FROM (`+pendingHeads+`)`, pendingHeadsArgs(target)...).Scan(&v)
+	err = s.db.QueryRowContext(ctx, nextAttemptQuery, pendingHeadsArgs(target)...).Scan(&v)
 	return fromMS(v.Int64), v.Valid, err
 }
 
@@ -220,7 +250,7 @@ func (s *Store) Outbox(ctx context.Context, status string, limit int) ([]OutboxR
 
 // Retry makes a dead or pending row due now with a fresh attempt budget.
 func (s *Store) Retry(ctx context.Context, id int64, now time.Time) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE outbox SET status = ?, attempts = 0, next_attempt_at = ? WHERE id = ? AND status IN (?, ?)`,
+	res, err := s.execWrite(ctx, `UPDATE outbox SET status = ?, attempts = 0, next_attempt_at = ? WHERE id = ? AND status IN (?, ?)`,
 		Pending, ms(now), id, Dead, Pending)
 	if err != nil {
 		return err

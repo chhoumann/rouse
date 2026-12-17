@@ -16,6 +16,7 @@ import (
 
 	"github.com/chhoumann/rouse/internal/api"
 	"github.com/chhoumann/rouse/internal/daemon"
+	"github.com/chhoumann/rouse/internal/fakegithub"
 	"github.com/chhoumann/rouse/internal/target"
 	"github.com/chhoumann/rouse/internal/transition"
 )
@@ -41,7 +42,9 @@ func TestParseIgnore(t *testing.T) {
 
 func TestWatchSentinelFlagsOnWire(t *testing.T) {
 	var rawBody []byte
+	var rawQuery string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawQuery = r.URL.RawQuery
 		rawBody, _ = io.ReadAll(r.Body)
 		var spec api.WatchSpec
 		json.Unmarshal(rawBody, &spec)
@@ -61,10 +64,16 @@ func TestWatchSentinelFlagsOnWire(t *testing.T) {
 		wantEmitInitial *bool
 		wantMaxNoisy    *int
 		wantRawSubstr   string
+		wantQuery       string
 	}{
 		{
 			name: "omitted flags stay nil",
 			args: []string{"pr", "acme/app#1", "--target", "a"},
+		},
+		{
+			name:      "no-verify sends query param",
+			args:      []string{"pr", "acme/app#1", "--target", "a", "--no-verify"},
+			wantQuery: "no_verify=true",
 		},
 		{
 			name:            "emit-initial=false after ref sends false",
@@ -100,10 +109,13 @@ func TestWatchSentinelFlagsOnWire(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			rawBody = nil
+			rawBody, rawQuery = nil, ""
 			var out bytes.Buffer
 			if err := watch(context.Background(), c, tc.args, &out); err != nil {
 				t.Fatalf("watch(%v): %v", tc.args, err)
+			}
+			if rawQuery != tc.wantQuery {
+				t.Errorf("query = %q, want %q", rawQuery, tc.wantQuery)
 			}
 			var got api.WatchSpec
 			if err := json.Unmarshal(rawBody, &got); err != nil {
@@ -124,12 +136,17 @@ func TestWatchSentinelFlagsOnWire(t *testing.T) {
 
 func TestWatchNegativeMaxNoisyWakesRejectedByDaemon(t *testing.T) {
 	t.Setenv("ROUSE_TOKEN", "tok")
+	t.Setenv("GITHUB_TOKEN", "test")
+	gh := fakegithub.New()
+	defer gh.Close()
+	gh.SetPR("acme/app#1", func(p *fakegithub.PR) { p.HeadSHA = "a1" })
 	yes := true
 	d, err := daemon.New(daemon.Config{
-		DB:       filepath.Join(t.TempDir(), "rouse.db"),
-		Listen:   "127.0.0.1:0",
-		Targets:  map[string]target.Config{"a": {Type: "exec", Command: []string{"true"}}},
-		Defaults: map[string]api.PolicySpec{"github.pr": {EmitInitial: &yes}},
+		DB:           filepath.Join(t.TempDir(), "rouse.db"),
+		Listen:       "127.0.0.1:0",
+		GitHubAPIURL: gh.URL,
+		Targets:      map[string]target.Config{"a": {Type: "exec", Command: []string{"true"}}},
+		Defaults:     map[string]api.PolicySpec{"github.pr": {EmitInitial: &yes}},
 	}, daemon.Options{Version: "test", Log: slog.New(slog.DiscardHandler)})
 	if err != nil {
 		t.Fatal(err)

@@ -143,7 +143,7 @@ func (f *Fetcher) Get(ctx context.Context, cache *Cache, url string, header http
 	}
 	resp, err := f.Client.Do(req)
 	if err != nil {
-		return nil, false, fmt.Errorf("GET %s: %w", shown, unwrapURL(err))
+		return nil, false, fmt.Errorf("GET %s: %w", shown, redactErr(unwrapURL(err), url, header))
 	}
 	defer resp.Body.Close()
 
@@ -153,7 +153,7 @@ func (f *Fetcher) Get(ctx context.Context, cache *Cache, url string, header http
 	}
 	body, err = io.ReadAll(io.LimitReader(resp.Body, MaxBody+1))
 	if err != nil {
-		return nil, false, fmt.Errorf("GET %s: %w", shown, err)
+		return nil, false, fmt.Errorf("GET %s: %w", shown, redactErr(err, url, header))
 	}
 	if len(body) > MaxBody {
 		return nil, false, fmt.Errorf("GET %s: body exceeds %d bytes", shown, MaxBody)
@@ -174,6 +174,19 @@ func unwrapURL(err error) error {
 		return uerr.Err
 	}
 	return err
+}
+
+type redactedError struct {
+	msg string
+	err error
+}
+
+func (e redactedError) Error() string { return e.msg }
+func (e redactedError) Unwrap() error { return e.err }
+
+func redactErr(err error, url string, header http.Header) error {
+	secrets := append(redact.URLSecrets(url), redact.HeaderSecrets(header)...)
+	return redactedError{msg: redact.Secrets(err.Error(), secrets...), err: err}
 }
 
 // excerpt is the start of the error body for a GET of url with header. The

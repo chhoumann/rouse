@@ -81,7 +81,7 @@ func (s *Store) Apply(ctx context.Context, now time.Time, b Batch) (Applied, err
 		if b.Poll == "" {
 			return nil
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE watches SET last_poll_at = ?, last_error = '' WHERE id = ?`,
+		if _, err := tx.ExecContext(ctx, `UPDATE watches SET last_poll_at = ?, last_error = '', consecutive_failures = 0, error_woken = 0 WHERE id = ?`,
 			ms(now), b.Poll); err != nil {
 			return err
 		}

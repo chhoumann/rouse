@@ -25,29 +25,33 @@ const (
 // Watch is a polled subject. Spec is opaque watch spec JSON; the store never
 // parses it. Changing Subject or ResetKey on a config watch resets it.
 type Watch struct {
-	ID         string
-	Subject    string
-	ResetKey   string
-	Spec       json.RawMessage
-	Origin     string
-	Status     string
-	Interval   time.Duration
-	NextPollAt time.Time
-	LastPollAt time.Time
-	LastError  string
-	CreatedAt  time.Time
+	ID                  string
+	Subject             string
+	ResetKey            string
+	Spec                json.RawMessage
+	Origin              string
+	Status              string
+	Interval            time.Duration
+	NextPollAt          time.Time
+	LastPollAt          time.Time
+	LastError           string
+	ConsecutiveFailures int
+	ErrorWoken          bool
+	CreatedAt           time.Time
 }
 
-const watchColumns = `id, subject, reset_key, spec, origin, status, interval_ms, next_poll_at, last_poll_at, last_error, created_at`
+const watchColumns = `id, subject, reset_key, spec, origin, status, interval_ms, next_poll_at, last_poll_at, last_error, consecutive_failures, error_woken, created_at`
 
 func scanWatch(row interface{ Scan(...any) error }) (Watch, error) {
 	var w Watch
 	var spec string
 	var interval, next, last, created int64
-	err := row.Scan(&w.ID, &w.Subject, &w.ResetKey, &spec, &w.Origin, &w.Status, &interval, &next, &last, &w.LastError, &created)
+	var errorWoken int
+	err := row.Scan(&w.ID, &w.Subject, &w.ResetKey, &spec, &w.Origin, &w.Status, &interval, &next, &last, &w.LastError, &w.ConsecutiveFailures, &errorWoken, &created)
 	w.Spec = json.RawMessage(spec)
 	w.Interval = time.Duration(interval) * time.Millisecond
 	w.NextPollAt, w.LastPollAt, w.CreatedAt = fromMS(next), fromMS(last), fromMS(created)
+	w.ErrorWoken = errorWoken != 0
 	return w, err
 }
 
@@ -142,7 +146,7 @@ func reconcileWatch(ctx context.Context, tx *sql.Tx, w Watch, now time.Time) err
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `
-		UPDATE watches SET subject = ?, reset_key = ?, spec = ?, interval_ms = ?, status = ?, next_poll_at = ?, last_poll_at = 0, last_error = ''
+		UPDATE watches SET subject = ?, reset_key = ?, spec = ?, interval_ms = ?, status = ?, next_poll_at = ?, last_poll_at = 0, last_error = '', consecutive_failures = 0, error_woken = 0
 		WHERE id = ?`,
 		w.Subject, w.ResetKey, string(w.Spec), w.Interval.Milliseconds(), Active, ms(now), w.ID); err != nil {
 		return err
@@ -240,6 +244,155 @@ func (s *Store) RecordPoll(ctx context.Context, id string, started, after time.T
 	_, err := s.db.ExecContext(ctx, `UPDATE watches SET last_poll_at = ?, next_poll_at = MAX(next_poll_at, ?), last_error = ? WHERE id = ?`,
 		ms(started), ms(after), truncate(errMsg), id)
 	return err
+}
+
+// PollFailure describes a poll failure that counts toward outage detection and
+// poll backoff (excluding rate-limit deferrals and shutdown cancellations).
+type PollFailure struct {
+	WatchID   string
+	Subject   string
+	Started   time.Time
+	Now       time.Time
+	ErrMsg    string
+	Permanent bool
+	// Threshold is the number of consecutive transient failures before emitting
+	// one kind:"error" wake. Non-positive disables threshold-based wakes.
+	Threshold int
+	// Backoff computes the next-poll delay from the watch's interval and the
+	// incremented failure count. If nil, next_poll_at is not pushed back.
+	Backoff func(interval time.Duration, failures int) time.Duration
+	Targets []string
+	Args    map[string]string
+}
+
+// RecordPollFailure atomically increments consecutive_failures, updates
+// next_poll_at (holding normal interval until the error wake fires, then
+// applying Backoff), and emits at most one kind:"error" event and outbox wake
+// per outage (on a permanent failure or upon reaching Threshold consecutive
+// failures). The error event carries the watch's last known snapshot state
+// when one exists. It reports whether an error wake was enqueued.
+func (s *Store) RecordPollFailure(ctx context.Context, f PollFailure) (bool, error) {
+	var emitted bool
+	err := s.tx(ctx, func(tx *sql.Tx) error {
+		var status string
+		var intervalMS int64
+		var failures, errorWoken int
+		err := tx.QueryRowContext(ctx, `SELECT status, interval_ms, consecutive_failures, error_woken FROM watches WHERE id = ?`, f.WatchID).
+			Scan(&status, &intervalMS, &failures, &errorWoken)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && status != Active) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		failures++
+		triggered := f.Permanent || (f.Threshold > 0 && failures >= f.Threshold)
+		shouldWake := errorWoken == 0 && len(f.Targets) > 0 && triggered
+		// error_woken stores 0 before an outage triggers, or the failure count
+		// at which it triggered so exponential backoff starts at step 1 when
+		// the error wake fires regardless of whether it was permanent or hit
+		// the transient threshold.
+		nextWoken := errorWoken
+		if errorWoken == 0 && triggered {
+			nextWoken = failures
+		}
+		var after time.Time
+		if f.Backoff != nil {
+			interval := time.Duration(intervalMS) * time.Millisecond
+			base := f.Now
+			if base.IsZero() {
+				base = f.Started
+			}
+			if nextWoken > 0 {
+				step := max(1, failures-nextWoken+1)
+				after = base.Add(f.Backoff(interval, step))
+			} else if interval > 0 {
+				after = base.Add(interval)
+			}
+		}
+		msg := truncate(f.ErrMsg)
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE watches
+			SET last_poll_at = ?, next_poll_at = MAX(next_poll_at, ?), last_error = ?, consecutive_failures = ?, error_woken = ?
+			WHERE id = ?`,
+			ms(f.Started), ms(after), msg, failures, nextWoken, f.WatchID); err != nil {
+			return err
+		}
+		if shouldWake {
+			state := map[string]any{}
+			var raw string
+			err := tx.QueryRowContext(ctx, `SELECT state FROM snapshots WHERE stream = ?`, WatchStream(f.WatchID)).Scan(&raw)
+			switch {
+			case errors.Is(err, sql.ErrNoRows):
+			case err != nil:
+				return err
+			default:
+				var snap transition.Snapshot
+				if err := transition.Decode([]byte(raw), &snap); err != nil {
+					return err
+				}
+				if snap.Fields != nil {
+					state = snap.Fields
+				}
+			}
+			tr := &transition.Transition{
+				Kind:  transition.Error,
+				State: state,
+				Error: msg,
+				At:    f.Started,
+			}
+			u := Update{
+				Stream:  WatchStream(f.WatchID),
+				Subject: f.Subject,
+				WatchID: f.WatchID,
+				Targets: f.Targets,
+				Args:    f.Args,
+			}
+			if err := insertEvent(ctx, tx, f.Started, u, tr); err != nil {
+				return err
+			}
+			emitted = true
+		}
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return emitted, nil
+}
+
+// InsertWatchWithBaseline adds an active watch and commits its initial
+// observation in one transaction, eliminating any window between inserting the
+// watch and recording its baseline snapshot (or initial/completed wake). It
+// reports inserted=false, and changes nothing, when w.ID is taken.
+func (s *Store) InsertWatchWithBaseline(ctx context.Context, w Watch, observedAt time.Time, initial *Update) (bool, Applied, error) {
+	var inserted bool
+	var out Applied
+	err := s.tx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `
+			INSERT INTO watches (id, subject, reset_key, spec, origin, status, interval_ms, next_poll_at, last_poll_at, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`,
+			w.ID, w.Subject, w.ResetKey, string(w.Spec), w.Origin, Active, w.Interval.Milliseconds(), ms(w.NextPollAt), ms(w.LastPollAt), ms(w.CreatedAt))
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return nil
+		}
+		inserted = true
+		if initial != nil {
+			if err := applyUpdate(ctx, tx, observedAt, *initial, &out); err != nil {
+				return err
+			}
+		}
+		status, err := watchStatus(ctx, tx, w.ID)
+		out.Active = status == Active
+		return err
+	})
+	if err != nil {
+		return false, Applied{}, err
+	}
+	return inserted, out, nil
 }
 
 func WatchStream(id string) string { return streamKey("watch", id) }

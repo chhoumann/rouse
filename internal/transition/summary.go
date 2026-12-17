@@ -25,6 +25,8 @@ func Summary(subject string, t Transition) string {
 	switch t.Kind {
 	case Initial:
 		line += "first observation"
+	case Error:
+		line += "poll error: " + t.Error
 	default:
 		line += strings.Join(parts, ", ")
 	}

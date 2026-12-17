@@ -530,9 +530,9 @@ func TestCursorPersistsAtomicallyWithSnapshot(t *testing.T) {
 	}
 }
 
-func TestUpgradeToV3PreservesWatchAndDefaultsCursor(t *testing.T) {
-	for _, fromVersion := range []int{1, 2} {
-		t.Run("v"+string(rune('0'+fromVersion))+"-to-v3", func(t *testing.T) {
+func TestUpgradeToV4PreservesWatchAndDefaultsCursorAndFailureState(t *testing.T) {
+	for _, fromVersion := range []int{1, 2, 3} {
+		t.Run("v"+string(rune('0'+fromVersion))+"-to-v4", func(t *testing.T) {
 			path := tempDB(t)
 			raw, err := sql.Open("sqlite", path)
 			if err != nil {
@@ -548,19 +548,36 @@ func TestUpgradeToV3PreservesWatchAndDefaultsCursor(t *testing.T) {
 				raw.Close()
 				t.Fatal(err)
 			}
-			if _, err := raw.Exec(`
-				INSERT INTO watches (id, subject, spec, origin, status, interval_ms, next_poll_at, created_at)
-				VALUES ('repo', 'github.repo:acme/app', '{"id":"repo","kind":"github.repo","ref":"acme/app"}', 'config', 'active', 60000, ?, ?)`,
-				ms(t0), ms(t0)); err != nil {
-				raw.Close()
-				t.Fatal(err)
-			}
-			if _, err := raw.Exec(`
-				INSERT INTO snapshots (stream, subject, state, updated_at)
-				VALUES (?, 'github.repo:acme/app', '{"fields":{"issues":{}},"fingerprint":"abc"}', ?)`,
-				WatchStream("repo"), ms(t0)); err != nil {
-				raw.Close()
-				t.Fatal(err)
+			if fromVersion >= 3 {
+				if _, err := raw.Exec(`
+					INSERT INTO watches (id, subject, reset_key, spec, origin, status, interval_ms, next_poll_at, created_at)
+					VALUES ('repo', 'github.repo:acme/app', 'acme/app', '{"id":"repo","kind":"github.repo","ref":"acme/app"}', 'config', 'active', 60000, ?, ?)`,
+					ms(t0), ms(t0)); err != nil {
+					raw.Close()
+					t.Fatal(err)
+				}
+				if _, err := raw.Exec(`
+					INSERT INTO snapshots (stream, subject, state, cursor, updated_at)
+					VALUES (?, 'github.repo:acme/app', '{"fields":{"issues":{}},"fingerprint":"abc"}', '{"polled":true}', ?)`,
+					WatchStream("repo"), ms(t0)); err != nil {
+					raw.Close()
+					t.Fatal(err)
+				}
+			} else {
+				if _, err := raw.Exec(`
+					INSERT INTO watches (id, subject, spec, origin, status, interval_ms, next_poll_at, created_at)
+					VALUES ('repo', 'github.repo:acme/app', '{"id":"repo","kind":"github.repo","ref":"acme/app"}', 'config', 'active', 60000, ?, ?)`,
+					ms(t0), ms(t0)); err != nil {
+					raw.Close()
+					t.Fatal(err)
+				}
+				if _, err := raw.Exec(`
+					INSERT INTO snapshots (stream, subject, state, updated_at)
+					VALUES (?, 'github.repo:acme/app', '{"fields":{"issues":{}},"fingerprint":"abc"}', ?)`,
+					WatchStream("repo"), ms(t0)); err != nil {
+					raw.Close()
+					t.Fatal(err)
+				}
 			}
 			raw.Close()
 
@@ -569,12 +586,23 @@ func TestUpgradeToV3PreservesWatchAndDefaultsCursor(t *testing.T) {
 			if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 				t.Fatal(err)
 			}
-			if version != 3 {
-				t.Fatalf("user_version = %d, want 3", version)
+			if version != len(migrations) {
+				t.Fatalf("user_version = %d, want %d", version, len(migrations))
+			}
+			w, err := s.Watch(ctx, "repo")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if w.ResetKey != "acme/app" || w.ConsecutiveFailures != 0 || w.ErrorWoken {
+				t.Fatalf("upgraded watch = %+v", w)
+			}
+			wantCursor := "{}"
+			if fromVersion >= 3 {
+				wantCursor = `{"polled":true}`
 			}
 			cur, err := s.Cursor(ctx, WatchStream("repo"))
-			if err != nil || string(cur) != "{}" {
-				t.Fatalf("upgraded snapshot cursor = %q, err %v; want {}", cur, err)
+			if err != nil || string(cur) != wantCursor {
+				t.Fatalf("upgraded snapshot cursor = %q, err %v; want %s", cur, err, wantCursor)
 			}
 
 			// Reconcile with the same Subject and ResetKey keeps the upgraded snapshot.
@@ -599,5 +627,166 @@ func TestUpgradeToV3PreservesWatchAndDefaultsCursor(t *testing.T) {
 				t.Fatalf("retarget via ResetKey kept stale snapshot: count=%d", count)
 			}
 		})
+	}
+}
+
+func TestInsertWatchWithBaseline(t *testing.T) {
+	s := open(t, tempDB(t))
+	emptyPolicy := mustCompilePolicy(transition.PolicyConfig{})
+	w := Watch{
+		ID: "w1", Subject: "github.repo:a/b", ResetKey: "a/b", Spec: json.RawMessage(`{}`), Origin: OriginAPI,
+		Interval: time.Minute, NextPollAt: t0.Add(time.Minute), LastPollAt: t0, CreatedAt: t0,
+	}
+	wantCursor := json.RawMessage(`{"polled":true,"comment_mark":"2026-01-01T00:00:00Z"}`)
+	initial := &Update{
+		Stream: WatchStream("w1"), Subject: w.Subject, WatchID: "w1", Targets: []string{"bot"}, Cursor: wantCursor,
+		Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
+			return transition.Evaluate(prev, transition.Observation{"state": "open"}, emptyPolicy, t0)
+		},
+	}
+	ok, applied, err := s.InsertWatchWithBaseline(ctx, w, t0, initial)
+	if err != nil || !ok || !applied.Active || applied.Transitions != 0 {
+		t.Fatalf("baseline insert: ok=%v applied=%+v err=%v", ok, applied, err)
+	}
+	if stored, err := s.Watch(ctx, "w1"); err != nil || stored.ResetKey != "a/b" {
+		t.Fatalf("stored watch = %+v, err %v", stored, err)
+	}
+	if cur, err := s.Cursor(ctx, WatchStream("w1")); err != nil || string(cur) != string(wantCursor) {
+		t.Fatalf("initial cursor = %q, err %v; want %q", cur, err, wantCursor)
+	}
+	// Colliding ID must be a no-op.
+	if ok, _, err := s.InsertWatchWithBaseline(ctx, w, t0, initial); err != nil || ok {
+		t.Fatalf("duplicate id insert: ok=%v err=%v", ok, err)
+	}
+	// A second watch already at a terminal state completes atomically and queues one initial wake.
+	w2 := w
+	w2.ID = "w2"
+	termPolicy := mustCompilePolicy(transition.PolicyConfig{AutoComplete: transition.Match{"state": {In: []string{"merged"}}}})
+	term := &Update{
+		Stream: WatchStream("w2"), Subject: w2.Subject, WatchID: "w2", Targets: []string{"bot"},
+		Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
+			return transition.Evaluate(prev, transition.Observation{"state": "merged"}, termPolicy, t0)
+		},
+	}
+	ok, applied, err = s.InsertWatchWithBaseline(ctx, w2, t0, term)
+	if err != nil || !ok || applied.Active || applied.Transitions != 1 {
+		t.Fatalf("terminal baseline insert: ok=%v applied=%+v err=%v", ok, applied, err)
+	}
+	stored, err := s.Watch(ctx, "w2")
+	if err != nil || stored.Status != Completed || !stored.LastPollAt.Equal(t0) {
+		t.Fatalf("stored terminal watch = %+v, err %v", stored, err)
+	}
+	if rows, _ := s.Outbox(ctx, "", 10); len(rows) != 1 {
+		t.Fatalf("outbox rows = %d, want 1", len(rows))
+	}
+}
+
+func TestRecordPollFailurePermanentTransientAndRecovery(t *testing.T) {
+	s := open(t, tempDB(t))
+	emptyPolicy := mustCompilePolicy(transition.PolicyConfig{})
+	backoff := func(interval time.Duration, failures int) time.Duration {
+		return interval << min(failures, 6)
+	}
+
+	// Permanent failure wakes once, backs off, preserves last known snapshot state,
+	// and resets after a healthy poll.
+	insert(t, s, Watch{ID: "perm", Subject: "github.pr:a/b#1", Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Minute, NextPollAt: t0, CreatedAt: t0})
+	if _, err := s.Apply(ctx, t0, Batch{
+		Poll: "perm",
+		Updates: []Update{{
+			Stream: WatchStream("perm"), Subject: "github.pr:a/b#1", WatchID: "perm", Targets: []string{"bot"},
+			Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
+				return transition.Evaluate(prev, transition.Observation{"state": "open"}, emptyPolicy, t0)
+			},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	emitted, err := s.RecordPollFailure(ctx, PollFailure{
+		WatchID: "perm", Subject: "github.pr:a/b#1", Started: t0, Now: t0, ErrMsg: "GET x: 404 Not Found",
+		Permanent: true, Threshold: 5, Backoff: backoff, Targets: []string{"bot"}, Args: map[string]string{"to": "me"},
+	})
+	if err != nil || !emitted {
+		t.Fatalf("first permanent failure: emitted=%v err=%v", emitted, err)
+	}
+	w, _ := s.Watch(ctx, "perm")
+	if w.ConsecutiveFailures != 1 || !w.ErrorWoken || !w.NextPollAt.Equal(t0.Add(2*time.Minute)) {
+		t.Fatalf("after first permanent failure: %+v", w)
+	}
+	// Error event carries the watch's last known snapshot fields.
+	evs, _ := s.Events(ctx, "github.pr:a/b#1", 10)
+	var errTr transition.Transition
+	if len(evs) != 1 || json.Unmarshal(evs[0].Transition, &errTr) != nil || errTr.State["state"] != "open" {
+		t.Fatalf("permanent error event did not preserve last snapshot state: events=%+v tr=%+v", evs, errTr)
+	}
+	// Second permanent failure does NOT wake again and doubles backoff.
+	t1 := t0.Add(2 * time.Minute)
+	emitted, err = s.RecordPollFailure(ctx, PollFailure{
+		WatchID: "perm", Subject: "github.pr:a/b#1", Started: t1, Now: t1, ErrMsg: "GET x: 404 Not Found",
+		Permanent: true, Threshold: 5, Backoff: backoff, Targets: []string{"bot"},
+	})
+	if err != nil || emitted {
+		t.Fatalf("second permanent failure: emitted=%v err=%v", emitted, err)
+	}
+	w, _ = s.Watch(ctx, "perm")
+	if w.ConsecutiveFailures != 2 || !w.ErrorWoken || !w.NextPollAt.Equal(t1.Add(4*time.Minute)) {
+		t.Fatalf("after second permanent failure: %+v", w)
+	}
+	// Successful poll resets failure state.
+	t2 := t1.Add(4 * time.Minute)
+	if _, err := s.Apply(ctx, t2, Batch{Poll: "perm"}); err != nil {
+		t.Fatal(err)
+	}
+	w, _ = s.Watch(ctx, "perm")
+	if w.ConsecutiveFailures != 0 || w.ErrorWoken || w.LastError != "" {
+		t.Fatalf("after recovery: %+v", w)
+	}
+	// A future distinct outage emits one error wake again.
+	t3 := t2.Add(time.Minute)
+	emitted, err = s.RecordPollFailure(ctx, PollFailure{
+		WatchID: "perm", Subject: "github.pr:a/b#1", Started: t3, Now: t3, ErrMsg: "GET x: 410 Gone",
+		Permanent: true, Threshold: 5, Backoff: backoff, Targets: []string{"bot"},
+	})
+	if err != nil || !emitted {
+		t.Fatalf("post-recovery permanent failure: emitted=%v err=%v", emitted, err)
+	}
+	evs, _ = s.Events(ctx, "github.pr:a/b#1", 10)
+	if len(evs) != 2 || evs[0].Kind != string(transition.Error) || evs[1].Kind != string(transition.Error) {
+		t.Fatalf("events = %+v, want 2 error events", evs)
+	}
+
+	// Transient failures hold normal 1x interval for attempts 1..4, wake on
+	// attempt 5 with 2x backoff, and double to 4x on attempt 6.
+	insert(t, s, Watch{ID: "trans", Subject: "http.json:http://x", Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Minute, NextPollAt: t0, CreatedAt: t0})
+	wantDelays := []time.Duration{
+		time.Minute,     // attempt 1: normal interval
+		time.Minute,     // attempt 2: normal interval
+		time.Minute,     // attempt 3: normal interval
+		time.Minute,     // attempt 4: normal interval
+		2 * time.Minute, // attempt 5: wake fires, backoff step 1
+		4 * time.Minute, // attempt 6: backoff step 2
+	}
+	at := t0
+	for i, wantDelay := range wantDelays {
+		attempt := i + 1
+		emitted, err := s.RecordPollFailure(ctx, PollFailure{
+			WatchID: "trans", Subject: "http.json:http://x", Started: at, Now: at, ErrMsg: "GET http://x: 500 error",
+			Permanent: false, Threshold: 5, Backoff: backoff, Targets: []string{"bot"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := (attempt == 5); emitted != want {
+			t.Fatalf("transient attempt %d: emitted=%v, want %v", attempt, emitted, want)
+		}
+		tw, _ := s.Watch(ctx, "trans")
+		if got := tw.NextPollAt.Sub(at); got != wantDelay {
+			t.Fatalf("transient attempt %d: next poll delay = %s, want %s", attempt, got, wantDelay)
+		}
+		at = tw.NextPollAt
+	}
+	evs, _ = s.Events(ctx, "http.json:http://x", 10)
+	if len(evs) != 1 || evs[0].Kind != string(transition.Error) {
+		t.Fatalf("transient events = %+v, want 1 error event", evs)
 	}
 }

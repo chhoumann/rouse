@@ -116,6 +116,11 @@ const (
 )
 
 func (d *Daemon) apiAddWatch(w http.ResponseWriter, r *http.Request) {
+	noVerify, err := boolParam(r, "no_verify")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
 	var spec api.WatchSpec
 	r.Body = http.MaxBytesReader(w, r.Body, maxAPIBody)
 	dec := json.NewDecoder(r.Body)
@@ -137,8 +142,13 @@ func (d *Daemon) apiAddWatch(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	watch, err := d.insertWatch(r.Context(), spec, prepared)
+	watch, err := d.addWatch(r.Context(), spec, prepared, noVerify)
 	if err != nil {
+		var ve *verifyError
+		if errors.As(err, &ve) {
+			writeError(w, ve.code, ve)
+			return
+		}
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
@@ -300,6 +310,18 @@ func (d *Daemon) toAPIWatch(w store.Watch) (api.Watch, error) {
 	}
 	return api.Watch{ID: w.ID, Subject: w.Subject, Status: w.Status, Origin: w.Origin, Spec: spec,
 		NextPollAt: w.NextPollAt, LastPollAt: w.LastPollAt, LastError: w.LastError, CreatedAt: w.CreatedAt}, nil
+}
+
+func boolParam(r *http.Request, name string) (bool, error) {
+	s := r.URL.Query().Get(name)
+	if s == "" {
+		return false, nil
+	}
+	v, err := strconv.ParseBool(s)
+	if err != nil {
+		return false, fmt.Errorf("%s must be a boolean", name)
+	}
+	return v, nil
 }
 
 func limitParam(r *http.Request, fallback int) (int, error) {

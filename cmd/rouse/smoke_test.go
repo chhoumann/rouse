@@ -214,6 +214,8 @@ targets:
 			t.Errorf("rouse %s: exit %d, want 2\n%s", strings.Join(args, " "), code, out)
 		}
 	}
+	gh.SetPR("acme/app#8", func(p *fakegithub.PR) { p.HeadSHA = "a8" })
+	gh.SetPR("acme/app#1", func(p *fakegithub.PR) { p.HeadSHA = "a1" })
 	var cleared api.Watch
 	json.Unmarshal([]byte(must("watch", "pr", "acme/app#8", "--target", "wake", "--noisy", "", "--complete-when", " state = merged , closed ", "--json")), &cleared)
 	if cleared.Spec.Policy.Noisy == nil || len(cleared.Spec.Policy.Noisy) != 0 || strings.Join(cleared.Spec.Policy.AutoComplete["state"].In, "|") != "merged|closed" {
@@ -225,6 +227,19 @@ targets:
 	if out := must("watch", "pr", "acme/app#1", "--target", "wake", "--noisy", "checks"); !strings.Contains(out, "watching github.pr:acme/app#1") {
 		t.Fatalf("watch pr --noisy checks output = %q", out)
 	}
+	// Missing PR fails fast at registration, and --no-verify registers immediately.
+	if out, code := rouse("watch", "pr", "acme/app#999", "--target", "wake"); code != 1 || !strings.Contains(out, "404") || !strings.Contains(out, "--no-verify") {
+		t.Fatalf("watch missing pr: exit %d %q, want exit 1 mentioning 404 and --no-verify", code, out)
+	}
+	if strings.Contains(must("list"), "acme/app#999") {
+		t.Fatal("failed watch registration persisted acme/app#999")
+	}
+	var unverified api.Watch
+	json.Unmarshal([]byte(must("watch", "pr", "acme/app#999", "--target", "wake", "--no-verify", "--interval", "1h", "--json")), &unverified)
+	if unverified.Subject != "github.pr:acme/app#999" {
+		t.Fatalf("--no-verify watch = %+v", unverified)
+	}
+	must("unwatch", unverified.ID)
 
 	watchJSON := func(args ...string) api.Watch {
 		t.Helper()
@@ -261,6 +276,7 @@ targets:
 	waitFor("one check finishing to wake", func() bool {
 		return strings.Contains(must("events", "--subject", "github.pr:acme/app#20"), "github.pr:acme/app#20: checks changed")
 	})
+	gh.SetPR("acme/app#21", func(p *fakegithub.PR) { p.HeadSHA = "c21" })
 	if p := watchJSON("watch", "pr", "acme/app#21", "--target", "wake", "--quiet", " checks , reviews ", "--noisy", "").Spec.Policy; strings.Join(p.Quiet, ",") != "checks,reviews" || p.Noisy == nil || len(p.Noisy) != 0 {
 		t.Fatalf(`--quiet " checks , reviews " --noisy "" gave quiet %#v, noisy %#v`, p.Quiet, p.Noisy)
 	}

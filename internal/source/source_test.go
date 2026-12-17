@@ -1163,3 +1163,56 @@ func TestRepoCancelledContextReturnsError(t *testing.T) {
 		}
 	})
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestTransportErrorRedactsSecrets(t *testing.T) {
+	sentinel := errors.New("boom")
+	f := &Fetcher{
+		Now: time.Now,
+		Client: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return nil, fmt.Errorf("%w: failed auth %s for %s", sentinel, r.Header.Get("Authorization"), r.URL.String())
+		})},
+	}
+	h := http.Header{"Authorization": {"Bearer secret-hdr-tok"}}
+	_, _, err := f.Get(ctx, &Cache{}, "https://user:pass@example.com/api?token=secret-q", h)
+	if err == nil {
+		t.Fatal("expected transport error")
+	}
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("errors.Is(%v, sentinel) = false", err)
+	}
+	for _, secret := range []string{"secret-hdr-tok", "secret-q", "user:pass", "pass"} {
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("transport error %q leaked %q", err, secret)
+		}
+	}
+}
+
+func TestTokenResetIfAndRefresh(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("GH_TOKEN", "")
+	t.Setenv("GITHUB_TOKEN", "tok-1")
+	tok := &Token{Now: time.Now}
+	if got := tok.Get(ctx); got != "tok-1" {
+		t.Fatalf("initial token = %q, want tok-1", got)
+	}
+	// Resetting with the same token still in env reports Refresh=false.
+	tok.ResetIf("tok-1")
+	if tok.Refresh(ctx) {
+		t.Fatal("Refresh reported true when the resolved token did not change")
+	}
+	// Rotating env to a new token reports Refresh=true.
+	tok.ResetIf("tok-1")
+	t.Setenv("GITHUB_TOKEN", "tok-2")
+	if !tok.Refresh(ctx) {
+		t.Fatal("Refresh reported false after token rotated to tok-2")
+	}
+	// A stale ResetIf("tok-1") must not wipe tok-2.
+	tok.ResetIf("tok-1")
+	if got := tok.Get(ctx); got != "tok-2" {
+		t.Fatalf("stale ResetIf wiped fresh token: got %q, want tok-2", got)
+	}
+}

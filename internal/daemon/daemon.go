@@ -17,16 +17,26 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/chhoumann/rouse/internal/api"
 	"github.com/chhoumann/rouse/internal/outbox"
+	"github.com/chhoumann/rouse/internal/redact"
 	"github.com/chhoumann/rouse/internal/source"
 	"github.com/chhoumann/rouse/internal/store"
 	"github.com/chhoumann/rouse/internal/target"
 	"github.com/chhoumann/rouse/internal/transition"
+)
+
+const (
+	// DefaultPollBackoffMax caps exponential backoff for failing watches.
+	DefaultPollBackoffMax = time.Hour
+	// DefaultTransientFailureThreshold is the number of consecutive transient
+	// poll failures before emitting one kind:"error" wake.
+	DefaultTransientFailureThreshold = 5
 )
 
 type Options struct {
@@ -35,6 +45,10 @@ type Options struct {
 	Now     func() time.Time
 	// Outbox retry backoff. Zero means the outbox defaults.
 	BackoffBase, BackoffMax time.Duration
+	// Poll failure backoff cap and consecutive transient failure threshold
+	// before emitting one kind:"error" wake. Zero uses the defaults (1h and 5).
+	PollBackoffMax            time.Duration
+	TransientFailureThreshold int
 }
 
 type Daemon struct {
@@ -59,6 +73,7 @@ type Daemon struct {
 
 	mu      sync.Mutex
 	pollers map[string]*poller
+	stopCtx context.Context
 	polls   sync.WaitGroup
 
 	httpLn, unixLn net.Listener
@@ -347,6 +362,107 @@ func (d *Daemon) prepareWatch(spec api.WatchSpec) (store.Watch, error) {
 	return store.Watch{ID: spec.ID, Subject: subject, ResetKey: k.ResetKey(spec), Spec: raw, Interval: interval}, nil
 }
 
+type verifyError struct {
+	code int
+	msg  string
+	err  error
+}
+
+func (e *verifyError) Error() string { return e.msg }
+func (e *verifyError) Unwrap() error { return e.err }
+
+func verifyErrorCode(err error) int {
+	var se *source.StatusError
+	if errors.As(err, &se) && se.Code >= 400 && se.Code < 500 {
+		return http.StatusUnprocessableEntity
+	}
+	return http.StatusBadGateway
+}
+
+func (d *Daemon) daemonCtx() context.Context {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.stopCtx
+}
+
+// addWatch stores w, prepared from spec, as an API watch under a fresh ID.
+// Unless noVerify is true, it performs the initial poll before persisting so
+// unreachable or unauthorized watches fail fast, and commits the watch and its
+// baseline snapshot in one transaction.
+func (d *Daemon) addWatch(ctx context.Context, spec api.WatchSpec, w store.Watch, noVerify bool) (api.Watch, error) {
+	if noVerify {
+		return d.insertWatch(ctx, spec, w)
+	}
+	k := d.kinds[spec.Kind]
+	policy, err := d.watchPolicy(spec)
+	if err != nil {
+		return api.Watch{}, err
+	}
+	pollCtx := ctx
+	if stopCtx := d.daemonCtx(); stopCtx != nil {
+		var cancelPoll context.CancelFunc
+		pollCtx, cancelPoll = context.WithCancel(ctx)
+		stop := context.AfterFunc(stopCtx, cancelPoll)
+		defer func() {
+			stop()
+			cancelPoll()
+		}()
+	}
+	started := d.now()
+	obs, nextCursor, changed, cache, err := d.pollWatch(pollCtx, k, nil, nil, spec)
+	if err != nil {
+		msg := fmt.Sprintf("verify watch %s: %s", w.Subject, redact.Secrets(err.Error()))
+		return api.Watch{}, &verifyError{code: verifyErrorCode(err), msg: msg, err: err}
+	}
+	now := d.now()
+	w.Origin, w.CreatedAt, w.LastPollAt, w.NextPollAt = store.OriginAPI, now, started, now.Add(w.Interval)
+	eval := func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
+		return evaluateWatch(k, prev, obs, policy, started)
+	}
+	// A second collision of 128 random bits is not a real event, so two tries
+	// are enough and a failure is loud.
+	for range 2 {
+		spec.ID = newID()
+		raw, err := json.Marshal(spec)
+		if err != nil {
+			return api.Watch{}, err
+		}
+		w.ID, w.Spec = spec.ID, raw
+		var initial *store.Update
+		if changed || len(nextCursor) > 0 {
+			initial = &store.Update{
+				Stream: store.WatchStream(w.ID), Subject: w.Subject, WatchID: w.ID,
+				Targets: []string{spec.Target}, Args: spec.Args, Cursor: nextCursor, Eval: eval,
+			}
+		}
+		ok, res, err := d.store.InsertWatchWithBaseline(ctx, w, started, initial)
+		if err != nil {
+			return api.Watch{}, err
+		}
+		if ok {
+			if res.Active {
+				cache.Seal()
+				d.mu.Lock()
+				if d.pollers[w.ID] == nil {
+					d.pollers[w.ID] = &poller{spec: spec, kind: k, policy: policy, ready: true, cache: cache}
+				}
+				d.mu.Unlock()
+				signal(d.pollWake)
+			}
+			if res.Transitions > 0 {
+				d.log.Info("transition", "watch", w.ID, "subject", w.Subject)
+				d.outbox.Notify()
+			}
+			stored, err := d.store.Watch(ctx, w.ID)
+			if err != nil {
+				return api.Watch{}, err
+			}
+			return d.toAPIWatch(stored)
+		}
+	}
+	return api.Watch{}, errors.New("watch id collision, try again")
+}
+
 // insertWatch stores w, prepared from spec, as an API watch under a fresh
 // ID, due now.
 func (d *Daemon) insertWatch(ctx context.Context, spec api.WatchSpec, w store.Watch) (api.Watch, error) {
@@ -455,6 +571,9 @@ func (d *Daemon) Serve(ctx context.Context) error {
 	d.started = d.now()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	d.mu.Lock()
+	d.stopCtx = ctx
+	d.mu.Unlock()
 
 	var servers []*http.Server
 	errc := make(chan error, 2)
@@ -557,24 +676,38 @@ func (d *Daemon) poll(ctx context.Context, w store.Watch, p *poller) {
 	}
 }
 
+// pollWatch runs one poll of spec against a fresh view of base. On a GitHub
+// 401 where a different non-empty token resolves after the reset, it retries
+// once before failing.
+func (d *Daemon) pollWatch(ctx context.Context, k Kind, base *source.Cache, cursor json.RawMessage, spec api.WatchSpec) (transition.Observation, json.RawMessage, bool, *source.Cache, error) {
+	cache := base.Next()
+	obs, nextCursor, changed, err := k.Poll(ctx, cache, cursor, spec)
+	var se *source.StatusError
+	if strings.HasPrefix(spec.Kind, "github.") && errors.As(err, &se) && se.Code == http.StatusUnauthorized && d.github.Token.Refresh(ctx) {
+		cache = base.Next()
+		obs, nextCursor, changed, err = k.Poll(ctx, cache, cursor, spec)
+	}
+	return obs, nextCursor, changed, cache, err
+}
+
 // pollOnce reports whether the watch may poll again now: it is still active
-// and not rate limited.
+// and succeeded.
 func (d *Daemon) pollOnce(ctx context.Context, w store.Watch, p *poller) bool {
 	started := d.now()
 	if !p.ready {
 		var spec api.WatchSpec
 		if err := json.Unmarshal(w.Spec, &spec); err != nil {
-			d.recordPoll(ctx, w, started, time.Time{}, err)
+			d.recordPollFailure(ctx, w, spec, started, err, true)
 			return false
 		}
 		k, ok := d.kinds[spec.Kind]
 		if !ok {
-			d.recordPoll(ctx, w, started, time.Time{}, errors.New("unknown kind "+spec.Kind))
+			d.recordPollFailure(ctx, w, spec, started, errors.New("unknown kind "+spec.Kind), true)
 			return false
 		}
 		policy, err := d.watchPolicy(spec)
 		if err != nil {
-			d.recordPoll(ctx, w, started, time.Time{}, err)
+			d.recordPollFailure(ctx, w, spec, started, err, true)
 			return false
 		}
 		if w.Origin == store.OriginConfig {
@@ -586,19 +719,18 @@ func (d *Daemon) pollOnce(ctx context.Context, w store.Watch, p *poller) bool {
 	stream := store.WatchStream(w.ID)
 	cursor, err := d.store.Cursor(ctx, stream)
 	if err != nil {
-		d.recordPoll(ctx, w, started, time.Time{}, err)
+		d.recordPollFailure(ctx, w, spec, started, err, false)
 		return false
 	}
-	cache := p.cache.Next()
-	obs, nextCursor, changed, err := k.Poll(ctx, cache, cursor, spec)
+	obs, nextCursor, changed, cache, err := d.pollWatch(ctx, k, p.cache, cursor, spec)
 	if err != nil {
 		var limited *source.RateLimitError
-		var after time.Time
 		if errors.As(err, &limited) {
-			after = limited.Until
+			d.recordRateLimit(ctx, w, started, limited.Until, err)
+			return false
 		}
-		d.recordPoll(ctx, w, started, after, err)
-		return after.IsZero()
+		d.recordPollFailure(ctx, w, spec, started, err, isPermanentPollError(err))
+		return false
 	}
 	batch := store.Batch{Poll: w.ID}
 	if changed {
@@ -632,13 +764,73 @@ func (d *Daemon) pollOnce(ctx context.Context, w store.Watch, p *poller) bool {
 	return res.Active
 }
 
-func (d *Daemon) recordPoll(ctx context.Context, w store.Watch, started, after time.Time, pollErr error) {
+func isPermanentPollError(err error) bool {
+	var se *source.StatusError
+	if !errors.As(err, &se) {
+		return false
+	}
+	switch se.Code {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusGone:
+		return true
+	}
+	return false
+}
+
+func (d *Daemon) pollBackoff(interval time.Duration, failures int) time.Duration {
+	if interval <= 0 {
+		interval = api.DefaultInterval
+	}
+	capDur := max(interval, cmp.Or(d.opts.PollBackoffMax, DefaultPollBackoffMax))
+	delay := interval
+	for i := 0; i < failures && delay < capDur; i++ {
+		if delay > capDur/2 {
+			delay = capDur
+			break
+		}
+		delay *= 2
+	}
+	return min(delay, capDur)
+}
+
+func (d *Daemon) recordRateLimit(ctx context.Context, w store.Watch, started, after time.Time, pollErr error) {
 	if ctx.Err() != nil {
 		return
 	}
 	d.log.Warn("poll failed", "watch", w.ID, "subject", w.Subject, "err", pollErr)
 	if err := d.store.RecordPoll(ctx, w.ID, started, after, pollErr.Error()); err != nil && ctx.Err() == nil {
 		d.log.Error("record poll", "watch", w.ID, "err", err)
+	}
+}
+
+func (d *Daemon) recordPollFailure(ctx context.Context, w store.Watch, spec api.WatchSpec, started time.Time, pollErr error, permanent bool) {
+	if ctx.Err() != nil {
+		return
+	}
+	msg := redact.Secrets(pollErr.Error())
+	d.log.Warn("poll failed", "watch", w.ID, "subject", w.Subject, "err", msg)
+	var targets []string
+	if spec.Target != "" {
+		targets = []string{spec.Target}
+	}
+	emitted, err := d.store.RecordPollFailure(ctx, store.PollFailure{
+		WatchID:   w.ID,
+		Subject:   w.Subject,
+		Started:   started,
+		Now:       d.now(),
+		ErrMsg:    msg,
+		Permanent: permanent,
+		Threshold: cmp.Or(d.opts.TransientFailureThreshold, DefaultTransientFailureThreshold),
+		Backoff:   d.pollBackoff,
+		Targets:   targets,
+		Args:      spec.Args,
+	})
+	if err != nil && ctx.Err() == nil {
+		d.log.Error("record poll", "watch", w.ID, "err", err)
+		return
+	}
+	if emitted {
+		d.log.Warn("poll error wake", "watch", w.ID, "subject", w.Subject, "err", msg)
+		d.outbox.Notify()
 	}
 }
 

@@ -104,7 +104,7 @@ rouse outbox retry <id> [--json]
 rouse version | help
 ```
 
-Watch options: `--arg k=v`, `--interval 60s`, `--max-noisy-wakes N`, `--noisy f1,f2` and `--quiet f1,f2` (`""` for none), `--ignore 'field.path~regex'` or `'field.path=value'`, `--cooldown 10m`, `--emit-initial`, `--once-done`, `--complete-when 'field=a,b'`, and `--json`. `watch http` also takes `--field name=path` and `--header 'K: V'`. A watch fails when its target's command reads an `--arg` it was not given. Headers are sent as written: only watches in the config file expand `${ENV}`, so an API client cannot send the daemon's secrets to a URL it picks. Every command takes `-h` or `--help`.
+Watch options: `--arg k=v`, `--interval 60s`, `--max-noisy-wakes N`, `--noisy f1,f2` and `--quiet f1,f2` (`""` for none), `--ignore 'field.path~regex'` or `'field.path=value'`, `--cooldown 10m`, `--emit-initial`, `--once-done`, `--complete-when 'field=a,b'`, `--no-verify`, and `--json`. `watch http` also takes `--field name=path` and `--header 'K: V'`. By default, `rouse watch` runs an initial poll to verify the source and record the baseline, failing fast if the source cannot be read; pass `--no-verify` to skip that check and register immediately (for example when offline or targeting a not-yet-live endpoint). A watch fails when its target's command reads an `--arg` it was not given. Headers are sent as written: only watches in the config file expand `${ENV}`, so an API client cannot send the daemon's secrets to a URL it picks. Every command takes `-h` or `--help`.
 
 Client commands talk to the daemon over a Unix socket (`$ROUSE_SOCKET`, default `~/.rouse/rouse.sock`). To reach a remote daemon, set `ROUSE_URL` and `ROUSE_TOKEN`. The daemon serves the API over HTTP only when the env var named by `api_token_env` (default `ROUSE_TOKEN`) is set, and every request needs `Authorization: Bearer <token>`. Exit code 2 means bad usage. Exit code 1 means the command failed.
 
@@ -200,6 +200,8 @@ The summary names up to four keys of a changed map: `+` added, `-` removed, `~` 
 ```
 
 Delivery is at least once. A crash between a target accepting a wake and rouse recording it re-delivers that wake when rouse restarts. Use `event_id` to dedupe.
+
+When a live watch fails permanently (HTTP 404, 410, 401 after token refresh, or non-rate-limit 403) or hits 5 consecutive transient poll failures, rouse emits one wake with `"kind": "error"`, an `"error"` field carrying the redacted poll error, and summary `"<subject>: poll error: <redacted error>"`. Polling backs off exponentially (capped at `max(interval, 1h)`) without sending further error wakes until a subsequent poll succeeds, which resets the failure count and restores normal polling. Rate-limit responses (`429` or rate-limit `403`) defer polling without triggering an error wake.
 
 ## Examples
 

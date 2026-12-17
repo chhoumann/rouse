@@ -32,6 +32,7 @@ const (
 	Initial     Kind = "initial"
 	Substantive Kind = "substantive"
 	Noisy       Kind = "noisy"
+	Error       Kind = "error"
 )
 
 type Transition struct {
@@ -39,7 +40,8 @@ type Transition struct {
 	Changed     []string       `json:"changed,omitempty"`
 	Before      map[string]any `json:"before,omitempty"`
 	State       map[string]any `json:"state"`
-	Fingerprint string         `json:"fingerprint"`
+	Error       string         `json:"error,omitempty"`
+	Fingerprint string         `json:"fingerprint,omitempty"`
 	NoisyWakes  int            `json:"noisy_wakes"`
 	Completed   bool           `json:"completed,omitempty"`
 	At          time.Time      `json:"at"`

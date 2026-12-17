@@ -244,8 +244,10 @@ func TestClientTypedMethods(t *testing.T) {
 		}
 	}
 
+	var gotAddWatchQuery string
 	mux.HandleFunc("POST /api/v1/watches", func(w http.ResponseWriter, r *http.Request) {
 		checkAuth(r)
+		gotAddWatchQuery = r.URL.RawQuery
 		var spec WatchSpec
 		if err := json.NewDecoder(r.Body).Decode(&spec); err != nil {
 			t.Errorf("decode AddWatch: %v", err)
@@ -311,8 +313,12 @@ func TestClientTypedMethods(t *testing.T) {
 	ctx := context.Background()
 
 	added, err := c.AddWatch(ctx, WatchSpec{Kind: "github.pr", Ref: "acme/app#1", Target: "bot"})
-	if err != nil || added.ID != "w_abc" || added.Subject != "github.pr:acme/app#1" {
-		t.Fatalf("AddWatch = %+v, %v", added, err)
+	if err != nil || added.ID != "w_abc" || added.Subject != "github.pr:acme/app#1" || gotAddWatchQuery != "" {
+		t.Fatalf("AddWatch = %+v (query %q), %v", added, gotAddWatchQuery, err)
+	}
+	addedNoVerify, err := c.AddWatchWithOptions(ctx, WatchSpec{Kind: "github.pr", Ref: "acme/app#2", Target: "bot"}, AddWatchOptions{NoVerify: true})
+	if err != nil || addedNoVerify.ID != "w_abc" || gotAddWatchQuery != "no_verify=true" {
+		t.Fatalf("AddWatchWithOptions(NoVerify) = %+v (query %q), %v", addedNoVerify, gotAddWatchQuery, err)
 	}
 
 	ws, err := c.Watches(ctx)

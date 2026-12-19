@@ -71,11 +71,12 @@ func (s *Store) InsertWatch(ctx context.Context, w Watch) (bool, error) {
 
 // Reconcile makes the database match the config in one transaction. The route
 // table holds exactly routes, keeping the counters of routes that stay. The
-// config watches are exactly watches: a single new or retargeted one is due at
-// now (multiple fresh ones are staggered evenly across their interval to avoid
-// lockstep polling bursts), a kept one keeps its status, schedule and snapshot,
-// and one whose subject or reset key changed starts over. The subject names the
-// kind, but can hide part of the target, such as an http.json URL's query.
+// config watches are exactly watches: a new or retargeted one is due at now,
+// and multiple fresh watches sharing the same interval are staggered evenly
+// across that interval to avoid lockstep polling bursts. A kept watch keeps its
+// status, schedule and snapshot, and one whose subject or reset key changed
+// starts over. The subject names the kind, but can hide part of the target,
+// such as an http.json URL's query.
 func (s *Store) Reconcile(ctx context.Context, routes []string, watches []Watch, now time.Time) error {
 	return s.tx(ctx, func(tx *sql.Tx) error {
 		keep, err := json.Marshal(append([]string{}, routes...))
@@ -104,8 +105,15 @@ func (s *Store) Reconcile(ctx context.Context, routes []string, watches []Watch,
 			}
 		}
 		if len(fresh) > 1 {
-			for i, w := range fresh {
-				if off := staggerOffset(i, len(fresh), w.Interval); off > 0 {
+			counts := map[time.Duration]int{}
+			for _, w := range fresh {
+				counts[w.Interval]++
+			}
+			seen := map[time.Duration]int{}
+			for _, w := range fresh {
+				off := staggerOffset(seen[w.Interval], counts[w.Interval], w.Interval)
+				seen[w.Interval]++
+				if off > 0 {
 					if _, err := tx.ExecContext(ctx, `UPDATE watches SET next_poll_at = ? WHERE id = ?`, ms(now.Add(off)), w.ID); err != nil {
 						return err
 					}
@@ -216,8 +224,10 @@ func deleteWatch(ctx context.Context, tx *sql.Tx, id string) error {
 
 // ClaimDuePolls returns active watches due at now and pushes each one's next
 // poll a full interval out, so a crash mid-poll only delays it. When multiple
-// watches are due on the same tick, it adds a deterministic stagger across
-// [0, interval) so lockstep batches self-heal into evenly spaced polls.
+// watches share the same (next_poll_at, interval) cohort, it adds a
+// deterministic stagger across [0, interval) so lockstep batches self-heal into
+// evenly spaced polls without stretching mixed-interval or differently
+// scheduled watches.
 func (s *Store) ClaimDuePolls(ctx context.Context, now time.Time) ([]Watch, error) {
 	var due []Watch
 	err := s.tx(ctx, func(tx *sql.Tx) error {
@@ -237,8 +247,20 @@ func (s *Store) ClaimDuePolls(ctx context.Context, now time.Time) ([]Watch, erro
 		if err := rows.Err(); err != nil {
 			return err
 		}
-		for i, w := range due {
-			next := now.Add(w.Interval + staggerOffset(i, len(due), w.Interval))
+		type pollCohort struct {
+			nextPollMS int64
+			interval   time.Duration
+		}
+		counts := make(map[pollCohort]int, len(due))
+		for _, w := range due {
+			counts[pollCohort{ms(w.NextPollAt), w.Interval}]++
+		}
+		seen := make(map[pollCohort]int, len(counts))
+		for _, w := range due {
+			key := pollCohort{ms(w.NextPollAt), w.Interval}
+			off := staggerOffset(seen[key], counts[key], w.Interval)
+			seen[key]++
+			next := now.Add(w.Interval).Add(off)
 			if _, err := tx.ExecContext(ctx, `UPDATE watches SET next_poll_at = ? WHERE id = ?`, ms(next), w.ID); err != nil {
 				return err
 			}

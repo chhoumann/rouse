@@ -1,6 +1,8 @@
 module github.com/chhoumann/rouse
 
-go 1.27.5
+go 1.26.0
+
+toolchain go1.27.5
 
 require (
 	go.yaml.in/yaml/v3 v3.0.6

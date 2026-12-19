@@ -22,9 +22,6 @@ type Batch struct {
 	// Poll records a successful poll of this watch. Its next poll stays where
 	// claiming it put it, or where a fold nudged it since.
 	Poll string
-	// CommitAt is the wall clock time at commit for checking watch expires_at.
-	// When zero, Apply's now argument is used.
-	CommitAt time.Time
 }
 
 type Update struct {
@@ -57,15 +54,13 @@ type Applied struct {
 // Apply commits a batch in one transaction: the dedupe record, every
 // snapshot, audit event and outbox row, and the poll bookkeeping. For a
 // delivery seen before, it only counts the duplicate and returns ErrDuplicate.
-// Its now is the batch's observation time, and for a poll, when it started.
+// Its now is the batch's observation time (for a poll, when it started);
+// expiry checks sample s.now() inside the serialized transaction after BeginTx.
 func (s *Store) Apply(ctx context.Context, now time.Time, b Batch) (Applied, error) {
-	commitAt := b.CommitAt
-	if commitAt.IsZero() {
-		commitAt = now
-	}
 	var out Applied
 	duplicate := false
 	err := s.tx(ctx, func(tx *sql.Tx) error {
+		commitAt := s.now()
 		if b.DeliveryID != "" {
 			res, err := tx.ExecContext(ctx, `INSERT INTO seen_deliveries (route, delivery_id, seen_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING`,
 				b.Route, b.DeliveryID, ms(now))

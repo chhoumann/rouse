@@ -340,3 +340,53 @@ func TestUnwatchByRefAndIfExists(t *testing.T) {
 		}
 	}
 }
+
+func TestShowOmitsInheritedWebhookTargetMethod(t *testing.T) {
+	watches := map[string]api.Watch{
+		"w_inherited": {
+			ID: "w_inherited", Status: "active", Subject: "http.json:https://src.example.com", Origin: "api",
+			Spec:      api.WatchSpec{Kind: "http.json", Webhook: &target.WebhookSpec{Target: "api_sink", URL: "https://cb.example.com/1"}},
+			CreatedAt: time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC),
+		},
+		"w_override": {
+			ID: "w_override", Status: "active", Subject: "http.json:https://src.example.com", Origin: "api",
+			Spec:      api.WatchSpec{Kind: "http.json", Webhook: &target.WebhookSpec{Target: "api_sink", URL: "https://cb.example.com/1", Method: "PUT"}},
+			CreatedAt: time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC),
+		},
+		"w_standalone": {
+			ID: "w_standalone", Status: "active", Subject: "http.json:https://src.example.com", Origin: "api",
+			Spec:      api.WatchSpec{Kind: "http.json", Webhook: &target.WebhookSpec{URL: "https://cb.example.com/1"}},
+			CreatedAt: time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC),
+		},
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimPrefix(r.URL.Path, "/api/v1/watches/")
+		json.NewEncoder(w).Encode(watches[id])
+	}))
+	defer srv.Close()
+	c := api.NewClient(srv.URL, "", "")
+
+	var out bytes.Buffer
+	if err := show(context.Background(), c, []string{"w_inherited"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "webhook     api_sink https://cb.example.com/1\n") || strings.Contains(out.String(), "POST") {
+		t.Fatalf("show w_inherited:\n%s", out.String())
+	}
+
+	out.Reset()
+	if err := show(context.Background(), c, []string{"w_override"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "webhook     api_sink PUT https://cb.example.com/1\n") {
+		t.Fatalf("show w_override:\n%s", out.String())
+	}
+
+	out.Reset()
+	if err := show(context.Background(), c, []string{"w_standalone"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "webhook     POST https://cb.example.com/1\n") {
+		t.Fatalf("show w_standalone:\n%s", out.String())
+	}
+}

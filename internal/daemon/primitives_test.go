@@ -625,6 +625,65 @@ targets:
 		}
 	})
 
+	t.Run("relative ttl derives from created_at after slow nonterminal verification", func(t *testing.T) {
+		src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			time.Sleep(200 * time.Millisecond)
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"status":"pending"}`)
+		}))
+		defer src.Close()
+
+		rec := newWakeRecorder(t)
+		h := start(t, fmt.Sprintf(`
+targets:
+  bot: {type: webhook, url: %s}
+`, rec.srv.URL))
+		ctx := context.Background()
+
+		// Nonterminal verification takes 200ms while --ttl is 100ms.
+		// Watch must register active with expires_at == created_at + 100ms,
+		// NOT already expired with expires_at < created_at.
+		w, err := h.client.AddWatch(ctx, api.WatchSpec{
+			Kind:     "http.json",
+			Ref:      src.URL,
+			Target:   "bot",
+			Fields:   map[string]string{"status": "status"},
+			Interval: "1h",
+			TTL:      "100ms",
+		})
+		if err != nil {
+			t.Fatalf("AddWatch slow verify + short ttl: %v", err)
+		}
+		if w.Status != store.Active {
+			t.Fatalf("slow-verify relative TTL watch status = %q, want active", w.Status)
+		}
+		if got := w.ExpiresAt.Sub(w.CreatedAt); got != 100*time.Millisecond {
+			t.Fatalf("expires_at - created_at = %s, want 100ms (created=%v expires=%v)", got, w.CreatedAt, w.ExpiresAt)
+		}
+
+		// Also verify --no-verify relative TTL sets expires_at == created_at + ttl.
+		wNV, err := h.client.AddWatchWithOptions(ctx, api.WatchSpec{
+			Kind:     "http.json",
+			Ref:      src.URL,
+			Target:   "bot",
+			Fields:   map[string]string{"status": "status"},
+			Interval: "1h",
+			TTL:      "250ms",
+		}, api.AddWatchOptions{NoVerify: true})
+		if err != nil {
+			t.Fatalf("AddWatch --no-verify + ttl: %v", err)
+		}
+		if wNV.Status != store.Active || wNV.ExpiresAt.Sub(wNV.CreatedAt) != 250*time.Millisecond {
+			t.Fatalf("--no-verify watch = %+v, want active with expires_at - created_at == 250ms", wNV)
+		}
+
+		// The verified watch expires cleanly ~100ms after creation.
+		eventually(t, "relative ttl watch expired", func() bool {
+			got, err := h.client.Watch(ctx, w.ID)
+			return err == nil && got.Status == store.Expired
+		})
+	})
+
 	t.Run("blocked poll overlaps with unwatch --ref", func(t *testing.T) {
 		pollEntered := make(chan struct{})
 		releasePoll := make(chan struct{})

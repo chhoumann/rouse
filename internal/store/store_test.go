@@ -306,7 +306,7 @@ func TestPollKeepsANudgeButHonorsRateLimits(t *testing.T) {
 	}
 
 	until := t0.Add(30 * time.Minute)
-	if err := s.RecordPoll(ctx, "w1", t0, t0, until, "rate limited"); err != nil {
+	if err := s.RecordPoll(ctx, "w1", t0, until, "rate limited"); err != nil {
 		t.Fatal(err)
 	}
 	if w, _ := s.Watch(ctx, "w1"); !w.NextPollAt.Equal(until) || w.LastError != "rate limited" {
@@ -657,7 +657,7 @@ func TestInsertWatchWithBaseline(t *testing.T) {
 			return transition.Evaluate(prev, transition.Observation{"state": "open"}, emptyPolicy, t0)
 		},
 	}
-	ok, applied, err := s.InsertWatchWithBaseline(ctx, w, t0, t0, initial)
+	ok, applied, err := s.InsertWatchWithBaseline(ctx, w, t0, initial)
 	if err != nil || !ok || !applied.Active || applied.Transitions != 0 {
 		t.Fatalf("baseline insert: ok=%v applied=%+v err=%v", ok, applied, err)
 	}
@@ -668,7 +668,7 @@ func TestInsertWatchWithBaseline(t *testing.T) {
 		t.Fatalf("initial cursor = %q, err %v; want %q", cur, err, wantCursor)
 	}
 	// Colliding ID must be a no-op.
-	if ok, _, err := s.InsertWatchWithBaseline(ctx, w, t0, t0, initial); err != nil || ok {
+	if ok, _, err := s.InsertWatchWithBaseline(ctx, w, t0, initial); err != nil || ok {
 		t.Fatalf("duplicate id insert: ok=%v err=%v", ok, err)
 	}
 	// A second watch already at a terminal state completes atomically and queues one initial wake.
@@ -681,7 +681,7 @@ func TestInsertWatchWithBaseline(t *testing.T) {
 			return transition.Evaluate(prev, transition.Observation{"state": "merged"}, termPolicy, t0)
 		},
 	}
-	ok, applied, err = s.InsertWatchWithBaseline(ctx, w2, t0, t0, term)
+	ok, applied, err = s.InsertWatchWithBaseline(ctx, w2, t0, term)
 	if err != nil || !ok || applied.Active || applied.Transitions != 1 {
 		t.Fatalf("terminal baseline insert: ok=%v applied=%+v err=%v", ok, applied, err)
 	}
@@ -696,6 +696,8 @@ func TestInsertWatchWithBaseline(t *testing.T) {
 
 func TestRecordPollFailurePermanentTransientAndRecovery(t *testing.T) {
 	s := open(t, tempDB(t))
+	clock := t0
+	s.SetNow(func() time.Time { return clock })
 	emptyPolicy := mustCompilePolicy(transition.PolicyConfig{})
 	backoff := func(interval time.Duration, failures int) time.Duration {
 		return interval << min(failures, 6)
@@ -716,7 +718,7 @@ func TestRecordPollFailurePermanentTransientAndRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	emitted, err := s.RecordPollFailure(ctx, PollFailure{
-		WatchID: "perm", Subject: "github.pr:a/b#1", Started: t0, Now: t0, ErrMsg: "GET x: 404 Not Found",
+		WatchID: "perm", Subject: "github.pr:a/b#1", Started: t0, ErrMsg: "GET x: 404 Not Found",
 		Permanent: true, Threshold: 5, Backoff: backoff, Targets: []string{"bot"}, Args: map[string]string{"to": "me"},
 	})
 	if err != nil || !emitted {
@@ -734,8 +736,9 @@ func TestRecordPollFailurePermanentTransientAndRecovery(t *testing.T) {
 	}
 	// Second permanent failure does NOT wake again and doubles backoff.
 	t1 := t0.Add(2 * time.Minute)
+	clock = t1
 	emitted, err = s.RecordPollFailure(ctx, PollFailure{
-		WatchID: "perm", Subject: "github.pr:a/b#1", Started: t1, Now: t1, ErrMsg: "GET x: 404 Not Found",
+		WatchID: "perm", Subject: "github.pr:a/b#1", Started: t1, ErrMsg: "GET x: 404 Not Found",
 		Permanent: true, Threshold: 5, Backoff: backoff, Targets: []string{"bot"},
 	})
 	if err != nil || emitted {
@@ -747,6 +750,7 @@ func TestRecordPollFailurePermanentTransientAndRecovery(t *testing.T) {
 	}
 	// Successful poll resets failure state.
 	t2 := t1.Add(4 * time.Minute)
+	clock = t2
 	if _, err := s.Apply(ctx, t2, Batch{Poll: "perm"}); err != nil {
 		t.Fatal(err)
 	}
@@ -756,8 +760,9 @@ func TestRecordPollFailurePermanentTransientAndRecovery(t *testing.T) {
 	}
 	// A future distinct outage emits one error wake again.
 	t3 := t2.Add(time.Minute)
+	clock = t3
 	emitted, err = s.RecordPollFailure(ctx, PollFailure{
-		WatchID: "perm", Subject: "github.pr:a/b#1", Started: t3, Now: t3, ErrMsg: "GET x: 410 Gone",
+		WatchID: "perm", Subject: "github.pr:a/b#1", Started: t3, ErrMsg: "GET x: 410 Gone",
 		Permanent: true, Threshold: 5, Backoff: backoff, Targets: []string{"bot"},
 	})
 	if err != nil || !emitted {
@@ -782,8 +787,9 @@ func TestRecordPollFailurePermanentTransientAndRecovery(t *testing.T) {
 	at := t0
 	for i, wantDelay := range wantDelays {
 		attempt := i + 1
+		clock = at
 		emitted, err := s.RecordPollFailure(ctx, PollFailure{
-			WatchID: "trans", Subject: "http.json:http://x", Started: at, Now: at, ErrMsg: "GET http://x: 500 error",
+			WatchID: "trans", Subject: "http.json:http://x", Started: at, ErrMsg: "GET http://x: 500 error",
 			Permanent: false, Threshold: 5, Backoff: backoff, Targets: []string{"bot"},
 		})
 		if err != nil {
@@ -1523,6 +1529,8 @@ func TestUpgradeFromV5ToV6PreservesRowsAndAddsRefExpiryWebhook(t *testing.T) {
 
 func TestWatchExpiryRetiresAtomicallyAndStopsPolling(t *testing.T) {
 	s := open(t, tempDB(t))
+	clock := t0
+	s.SetNow(func() time.Time { return clock })
 	expAt := t0.Add(5 * time.Minute)
 	insert(t, s, Watch{
 		ID: "w_exp", Subject: "http.json:https://example.com/a", Ref: "job-exp",
@@ -1558,6 +1566,7 @@ func TestWatchExpiryRetiresAtomicallyAndStopsPolling(t *testing.T) {
 	}
 
 	// At expAt, ClaimDuePolls must NOT claim the expired watch even before ExpireWatches runs.
+	clock = expAt
 	if due, err := s.ClaimDuePolls(ctx, expAt); err != nil || len(due) != 0 {
 		t.Fatalf("ClaimDuePolls at expAt = %+v (err %v), want 0", due, err)
 	}
@@ -1699,24 +1708,24 @@ func TestPartialIndexQueryPlans(t *testing.T) {
 	}{
 		{
 			name:      "WatchesByRef",
-			query:     `SELECT ` + watchColumns + ` FROM watches WHERE ref = ? AND ref != '' ORDER BY created_at, id`,
+			query:     watchesByRefQuery,
 			args:      []any{"ref-1"},
 			wantIndex: "watches_ref",
 		},
 		{
 			name:      "DeleteWatchesByRef",
-			query:     `SELECT id FROM watches WHERE ref = ? AND ref != '' AND status = '` + Active + `' ORDER BY created_at, id`,
+			query:     deleteWatchesByRefQuery,
 			args:      []any{"ref-1"},
 			wantIndex: "watches_ref",
 		},
 		{
 			name:      "NextExpiryAt",
-			query:     `SELECT MIN(expires_at) FROM watches INDEXED BY watches_expires WHERE status = '` + Active + `' AND expires_at > 0`,
+			query:     nextExpiryAtQuery,
 			wantIndex: "watches_expires",
 		},
 		{
 			name:      "ExpireWatches",
-			query:     `SELECT ` + watchColumns + ` FROM watches INDEXED BY watches_expires WHERE status = '` + Active + `' AND expires_at > 0 AND expires_at <= ? ORDER BY expires_at, id`,
+			query:     expireDueWatchesQuery,
 			args:      []any{ms(t0.Add(10 * time.Minute))},
 			wantIndex: "watches_expires",
 		},
@@ -1762,6 +1771,7 @@ func TestLateWritesAfterExpiryAreDropped(t *testing.T) {
 	s := open(t, tempDB(t))
 	expAt := t0.Add(350 * time.Millisecond)
 	lateAt := t0.Add(650 * time.Millisecond)
+	s.SetNow(func() time.Time { return lateAt })
 
 	// 1. Late Apply (observed before expiry, committed at or after expiry) must not complete or update snapshot/bookkeeping.
 	insert(t, s, Watch{
@@ -1771,8 +1781,7 @@ func TestLateWritesAfterExpiryAreDropped(t *testing.T) {
 	})
 	completePolicy := mustCompilePolicy(transition.PolicyConfig{EmitInitial: true, AutoComplete: transition.Match{"status": {In: []string{"done"}}}})
 	got, err := s.Apply(ctx, t0.Add(100*time.Millisecond), Batch{
-		Poll:     "w_late_apply",
-		CommitAt: lateAt,
+		Poll: "w_late_apply",
 		Updates: []Update{{
 			Stream: WatchStream("w_late_apply"), Subject: "http.json:https://example.com/1", WatchID: "w_late_apply", Targets: []string{"bot"},
 			Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
@@ -1796,28 +1805,28 @@ func TestLateWritesAfterExpiryAreDropped(t *testing.T) {
 	// 2. Late RecordPollFailure and RecordPoll at or after expiry are no-ops.
 	emitted, err := s.RecordPollFailure(ctx, PollFailure{
 		WatchID: "w_late_apply", Subject: "http.json:https://example.com/1",
-		Started: t0.Add(100 * time.Millisecond), Now: lateAt, ErrMsg: "404", Permanent: true, Targets: []string{"bot"},
+		Started: t0.Add(100 * time.Millisecond), ErrMsg: "404", Permanent: true, Targets: []string{"bot"},
 	})
 	if err != nil || emitted {
 		t.Fatalf("late RecordPollFailure: emitted=%v err=%v", emitted, err)
 	}
-	if err := s.RecordPoll(ctx, "w_late_apply", t0.Add(100*time.Millisecond), lateAt, lateAt.Add(time.Hour), "429"); err != nil {
+	if err := s.RecordPoll(ctx, "w_late_apply", t0.Add(100*time.Millisecond), lateAt.Add(time.Hour), "429"); err != nil {
 		t.Fatal(err)
 	}
 	if w, _ := s.Watch(ctx, "w_late_apply"); w.ConsecutiveFailures != 0 || w.LastError != "" || !w.LastPollAt.IsZero() {
 		t.Fatalf("late error/rate-limit mutated watch: %+v", w)
 	}
 
-	// 3. InsertWatchWithBaseline whose commitAt >= expires_at inserts directly as expired with one expired event and zero baseline/completion.
+	// 3. InsertWatchWithBaseline whose commit time >= expires_at inserts directly as expired with one expired event and zero baseline/completion.
 	wInit := Watch{
 		ID: "w_late_init", Subject: "http.json:https://example.com/2", Ref: "late-2",
 		Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Minute,
-		ExpiresAt: expAt, NextPollAt: lateAt.Add(time.Minute), LastPollAt: t0, CreatedAt: lateAt,
+		ExpiresAt: expAt, LastPollAt: t0,
 	}
-	ok, applied, err := s.InsertWatchWithBaseline(ctx, wInit, t0, lateAt, &Update{
+	ok, applied, err := s.InsertWatchWithBaseline(ctx, wInit, t0, &Update{
 		Stream: WatchStream("w_late_init"), Subject: wInit.Subject, WatchID: "w_late_init", WatchRef: "late-2", Targets: []string{"bot"},
 		Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
-			t.Fatal("initial Eval must not run when watch already expired at commitAt")
+			t.Fatal("initial Eval must not run when watch already expired at commit time")
 			return prev, nil, nil
 		},
 	})
@@ -1830,6 +1839,128 @@ func TestLateWritesAfterExpiryAreDropped(t *testing.T) {
 	evs, _ := s.Events(ctx, wInit.Subject, 10)
 	if len(evs) != 1 || evs[0].Kind != string(transition.Expired) || evs[0].WatchRef != "late-2" {
 		t.Fatalf("late init events = %+v, want 1 expired event", evs)
+	}
+}
+
+func TestSQLiteWriteLockContentionAcrossDeadline(t *testing.T) {
+	path := tempDB(t)
+	s := open(t, path)
+
+	blockerDB, err := sql.Open("sqlite", sqliteDSN(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blockerDB.Close()
+
+	holdImmediate := func(t *testing.T) func() {
+		t.Helper()
+		tx, err := blockerDB.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("blocker BeginTx: %v", err)
+		}
+		return func() {
+			if err := tx.Rollback(); err != nil {
+				t.Errorf("blocker rollback: %v", err)
+			}
+		}
+	}
+
+	completePolicy := mustCompilePolicy(transition.PolicyConfig{
+		EmitInitial:  true,
+		AutoComplete: transition.Match{"status": {In: []string{"done"}}},
+	})
+
+	// 1. Scheduled poll started BEFORE expires_at blocks on BEGIN IMMEDIATE across
+	// expires_at; once released, s.now() sampled AFTER BeginTx is past expires_at,
+	// so the late completion is dropped and ExpireWatches emits one expired event.
+	pollExp := time.Now().UTC().Add(120 * time.Millisecond)
+	insert(t, s, Watch{
+		ID: "w_lock_poll", Subject: "http.json:https://example.com/lock-poll", Ref: "lock-poll",
+		Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Minute,
+		ExpiresAt: pollExp, NextPollAt: time.Now().UTC(), CreatedAt: time.Now().UTC(),
+	})
+
+	release := holdImmediate(t)
+	type applyRes struct {
+		got Applied
+		err error
+	}
+	applyCh := make(chan applyRes, 1)
+	startedBefore := time.Now().UTC()
+	go func() {
+		got, err := s.Apply(ctx, startedBefore, Batch{
+			Poll: "w_lock_poll",
+			Updates: []Update{{
+				Stream: WatchStream("w_lock_poll"), Subject: "http.json:https://example.com/lock-poll", WatchID: "w_lock_poll", WatchRef: "lock-poll", Targets: []string{"bot"},
+				Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
+					return transition.Evaluate(prev, transition.Observation{"status": "done"}, completePolicy, startedBefore)
+				},
+			}},
+		})
+		applyCh <- applyRes{got, err}
+	}()
+	// Give the goroutine time to enter BeginTx and block on SQLite's write lock,
+	// then wait past pollExp before releasing the blocker transaction.
+	time.Sleep(time.Until(pollExp) + 60*time.Millisecond)
+	release()
+
+	ar := <-applyCh
+	if ar.err != nil {
+		t.Fatalf("blocked Apply: %v", ar.err)
+	}
+	if ar.got.Active || ar.got.Transitions != 0 {
+		t.Fatalf("blocked Apply completed after lock crossed expires_at: %+v", ar.got)
+	}
+	expired, err := s.ExpireWatches(ctx, time.Time{}, func(w Watch) (ExpireResolution, error) {
+		return ExpireResolution{Targets: []string{"bot"}}, nil
+	})
+	if err != nil || len(expired) != 1 || expired[0].ID != "w_lock_poll" {
+		t.Fatalf("ExpireWatches after blocked Apply = %+v (err %v)", expired, err)
+	}
+	evs, _ := s.Events(ctx, "http.json:https://example.com/lock-poll", 10)
+	if len(evs) != 1 || evs[0].Kind != string(transition.Expired) {
+		t.Fatalf("lock-poll events = %+v, want exactly 1 expired event", evs)
+	}
+
+	// 2. Initial registration with absolute expires_at started BEFORE expires_at
+	// blocks on BEGIN IMMEDIATE across expires_at; once released, it inserts
+	// directly as expired with one expired event and zero late completion.
+	initExp := time.Now().UTC().Add(120 * time.Millisecond)
+	release2 := holdImmediate(t)
+	type initRes struct {
+		ok  bool
+		got Applied
+		err error
+	}
+	initCh := make(chan initRes, 1)
+	initStarted := time.Now().UTC()
+	go func() {
+		w := Watch{
+			ID: "w_lock_init", Subject: "http.json:https://example.com/lock-init", Ref: "lock-init",
+			Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Minute,
+			ExpiresAt: initExp, LastPollAt: initStarted,
+		}
+		ok, got, err := s.InsertWatchWithBaseline(ctx, w, initStarted, &Update{
+			Stream: WatchStream("w_lock_init"), Subject: w.Subject, WatchID: "w_lock_init", WatchRef: "lock-init", Targets: []string{"bot"},
+			Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
+				return transition.Evaluate(prev, transition.Observation{"status": "done"}, completePolicy, initStarted)
+			},
+		})
+		initCh <- initRes{ok, got, err}
+	}()
+	time.Sleep(time.Until(initExp) + 60*time.Millisecond)
+	release2()
+
+	ir := <-initCh
+	if ir.err != nil || !ir.ok || ir.got.Active || ir.got.Transitions != 1 {
+		t.Fatalf("blocked InsertWatchWithBaseline = ok:%v got:%+v err:%v", ir.ok, ir.got, ir.err)
+	}
+	if w, _ := s.Watch(ctx, "w_lock_init"); w.Status != Expired || !w.LastPollAt.IsZero() {
+		t.Fatalf("lock-init watch = %+v, want expired with zero LastPollAt", w)
+	}
+	evs2, _ := s.Events(ctx, "http.json:https://example.com/lock-init", 10)
+	if len(evs2) != 1 || evs2[0].Kind != string(transition.Expired) {
+		t.Fatalf("lock-init events = %+v, want exactly 1 expired event", evs2)
 	}
 }
 

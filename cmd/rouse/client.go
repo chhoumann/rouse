@@ -352,16 +352,24 @@ func show(ctx context.Context, c *api.Client, args []string, out io.Writer) erro
 		fmt.Fprintf(out, "target      %s\n", w.Spec.Target)
 	}
 	if w.Spec.Webhook != nil {
-		method := w.Spec.Webhook.Method
-		if method == "" {
-			method = http.MethodPost
-		}
 		switch {
 		case w.Spec.Webhook.Target != "" && w.Spec.Webhook.URL != "":
-			fmt.Fprintf(out, "webhook     %s %s %s\n", w.Spec.Webhook.Target, method, w.Spec.Webhook.URL)
+			if w.Spec.Webhook.Method != "" {
+				fmt.Fprintf(out, "webhook     %s %s %s\n", w.Spec.Webhook.Target, w.Spec.Webhook.Method, w.Spec.Webhook.URL)
+			} else {
+				fmt.Fprintf(out, "webhook     %s %s\n", w.Spec.Webhook.Target, w.Spec.Webhook.URL)
+			}
 		case w.Spec.Webhook.Target != "":
-			fmt.Fprintf(out, "webhook     %s %s\n", w.Spec.Webhook.Target, method)
+			if w.Spec.Webhook.Method != "" {
+				fmt.Fprintf(out, "webhook     %s %s\n", w.Spec.Webhook.Target, w.Spec.Webhook.Method)
+			} else {
+				fmt.Fprintf(out, "webhook     %s\n", w.Spec.Webhook.Target)
+			}
 		default:
+			method := w.Spec.Webhook.Method
+			if method == "" {
+				method = http.MethodPost
+			}
 			fmt.Fprintf(out, "webhook     %s %s\n", method, w.Spec.Webhook.URL)
 		}
 	}

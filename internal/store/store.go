@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -26,6 +27,8 @@ type Store struct {
 	// concurrent writes (Apply, Claim, PruneHistory) do not starve each other
 	// under SQLite's non-fair busy_timeout backoff. WAL readers do not acquire it.
 	writeSem chan struct{}
+	nowMu    sync.RWMutex
+	nowFn    func() time.Time
 }
 
 const sqliteDSNQuery = "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_txlock=immediate"
@@ -73,6 +76,24 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("migrate %s: %w", path, err)
 	}
 	return s, nil
+}
+
+// SetNow configures the clock sampled inside serialized write transactions
+// after BeginTx. Passing nil restores the default time.Now().UTC() clock.
+func (s *Store) SetNow(fn func() time.Time) {
+	s.nowMu.Lock()
+	s.nowFn = fn
+	s.nowMu.Unlock()
+}
+
+func (s *Store) now() time.Time {
+	s.nowMu.RLock()
+	fn := s.nowFn
+	s.nowMu.RUnlock()
+	if fn != nil {
+		return fn().UTC()
+	}
+	return time.Now().UTC()
 }
 
 func (s *Store) Close() error { return s.db.Close() }

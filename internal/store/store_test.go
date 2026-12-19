@@ -696,6 +696,8 @@ func TestInsertWatchWithBaseline(t *testing.T) {
 
 func TestRecordPollFailurePermanentTransientAndRecovery(t *testing.T) {
 	s := open(t, tempDB(t))
+	clock := t0
+	s.SetNow(func() time.Time { return clock })
 	emptyPolicy := mustCompilePolicy(transition.PolicyConfig{})
 	backoff := func(interval time.Duration, failures int) time.Duration {
 		return interval << min(failures, 6)
@@ -716,7 +718,7 @@ func TestRecordPollFailurePermanentTransientAndRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	emitted, err := s.RecordPollFailure(ctx, PollFailure{
-		WatchID: "perm", Subject: "github.pr:a/b#1", Started: t0, Now: t0, ErrMsg: "GET x: 404 Not Found",
+		WatchID: "perm", Subject: "github.pr:a/b#1", Started: t0, ErrMsg: "GET x: 404 Not Found",
 		Permanent: true, Threshold: 5, Backoff: backoff, Targets: []string{"bot"}, Args: map[string]string{"to": "me"},
 	})
 	if err != nil || !emitted {
@@ -734,8 +736,9 @@ func TestRecordPollFailurePermanentTransientAndRecovery(t *testing.T) {
 	}
 	// Second permanent failure does NOT wake again and doubles backoff.
 	t1 := t0.Add(2 * time.Minute)
+	clock = t1
 	emitted, err = s.RecordPollFailure(ctx, PollFailure{
-		WatchID: "perm", Subject: "github.pr:a/b#1", Started: t1, Now: t1, ErrMsg: "GET x: 404 Not Found",
+		WatchID: "perm", Subject: "github.pr:a/b#1", Started: t1, ErrMsg: "GET x: 404 Not Found",
 		Permanent: true, Threshold: 5, Backoff: backoff, Targets: []string{"bot"},
 	})
 	if err != nil || emitted {
@@ -747,6 +750,7 @@ func TestRecordPollFailurePermanentTransientAndRecovery(t *testing.T) {
 	}
 	// Successful poll resets failure state.
 	t2 := t1.Add(4 * time.Minute)
+	clock = t2
 	if _, err := s.Apply(ctx, t2, Batch{Poll: "perm"}); err != nil {
 		t.Fatal(err)
 	}
@@ -756,8 +760,9 @@ func TestRecordPollFailurePermanentTransientAndRecovery(t *testing.T) {
 	}
 	// A future distinct outage emits one error wake again.
 	t3 := t2.Add(time.Minute)
+	clock = t3
 	emitted, err = s.RecordPollFailure(ctx, PollFailure{
-		WatchID: "perm", Subject: "github.pr:a/b#1", Started: t3, Now: t3, ErrMsg: "GET x: 410 Gone",
+		WatchID: "perm", Subject: "github.pr:a/b#1", Started: t3, ErrMsg: "GET x: 410 Gone",
 		Permanent: true, Threshold: 5, Backoff: backoff, Targets: []string{"bot"},
 	})
 	if err != nil || !emitted {
@@ -782,8 +787,9 @@ func TestRecordPollFailurePermanentTransientAndRecovery(t *testing.T) {
 	at := t0
 	for i, wantDelay := range wantDelays {
 		attempt := i + 1
+		clock = at
 		emitted, err := s.RecordPollFailure(ctx, PollFailure{
-			WatchID: "trans", Subject: "http.json:http://x", Started: at, Now: at, ErrMsg: "GET http://x: 500 error",
+			WatchID: "trans", Subject: "http.json:http://x", Started: at, ErrMsg: "GET http://x: 500 error",
 			Permanent: false, Threshold: 5, Backoff: backoff, Targets: []string{"bot"},
 		})
 		if err != nil {
@@ -862,8 +868,8 @@ func TestOpenMigratesV4ToV5PreservingRows(t *testing.T) {
 	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 5 {
-		t.Fatalf("user_version = %d, want 5", version)
+	if version != len(migrations) {
+		t.Fatalf("user_version = %d, want %d", version, len(migrations))
 	}
 	if err := s.db.QueryRow(`PRAGMA foreign_keys`).Scan(&fk); err != nil || fk != 1 {
 		t.Fatalf("foreign_keys = %d (err %v), want 1", fk, err)
@@ -1445,5 +1451,590 @@ func TestClaimDuePollsLargeIntervalNoOverflow(t *testing.T) {
 	want := t0.Add(huge).Add(huge / 2)
 	if !wb.NextPollAt.Equal(want) {
 		t.Fatalf("huge-b NextPollAt = %v, want %v (overflowed?)", wb.NextPollAt, want)
+	}
+}
+
+func TestUpgradeFromV5ToV6PreservesRowsAndAddsRefExpiryWebhook(t *testing.T) {
+	path := tempDB(t)
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 5 {
+		if _, err := raw.Exec(migrations[i]); err != nil {
+			raw.Close()
+			t.Fatalf("migration %d: %v", i+1, err)
+		}
+	}
+	if _, err := raw.Exec(`PRAGMA user_version = 5`); err != nil {
+		raw.Close()
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`
+		INSERT INTO watches (id, subject, reset_key, spec, origin, status, interval_ms, next_poll_at, created_at)
+		VALUES ('w_old', 'github.pr:acme/app#1', 'acme/app#1', '{"id":"w_old","kind":"github.pr","ref":"acme/app#1","target":"bot"}', 'api', 'active', 60000, ?, ?)`,
+		ms(t0), ms(t0)); err != nil {
+		raw.Close()
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`
+		INSERT INTO events (stream, subject, watch_id, route, kind, summary, transition, created_at)
+		VALUES (?, 'github.pr:acme/app#1', 'w_old', '', 'substantive', 'changed', '{"kind":"substantive","state":{"s":"a"}}', ?)`,
+		WatchStream("w_old"), ms(t0)); err != nil {
+		raw.Close()
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`
+		INSERT INTO outbox (event_id, stream, target, args, status, attempts, next_attempt_at, created_at)
+		VALUES (1, ?, 'bot', '{}', 'pending', 0, ?, ?)`,
+		WatchStream("w_old"), ms(t0), ms(t0)); err != nil {
+		raw.Close()
+		t.Fatal(err)
+	}
+	raw.Close()
+
+	s := open(t, path)
+	var version int
+	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != 6 || version != len(migrations) {
+		t.Fatalf("user_version = %d, want 6", version)
+	}
+	for _, idx := range []string{"watches_ref", "watches_expires"} {
+		var n int
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?`, idx).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != 1 {
+			t.Fatalf("index %s missing after migration 6", idx)
+		}
+	}
+	w, err := s.Watch(ctx, "w_old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.Ref != "" || !w.ExpiresAt.IsZero() || w.Status != Active {
+		t.Fatalf("upgraded watch = %+v", w)
+	}
+	evs, err := s.Events(ctx, "github.pr:acme/app#1", 10)
+	if err != nil || len(evs) != 1 || evs[0].WatchRef != "" {
+		t.Fatalf("upgraded events = %+v (err %v)", evs, err)
+	}
+	rows, err := s.Outbox(ctx, Pending, 10)
+	if err != nil || len(rows) != 1 || len(rows[0].Webhook) != 0 || rows[0].WatchRef != "" {
+		t.Fatalf("upgraded outbox = %+v (err %v)", rows, err)
+	}
+}
+
+func TestWatchExpiryRetiresAtomicallyAndStopsPolling(t *testing.T) {
+	s := open(t, tempDB(t))
+	clock := t0
+	s.SetNow(func() time.Time { return clock })
+	expAt := t0.Add(5 * time.Minute)
+	insert(t, s, Watch{
+		ID: "w_exp", Subject: "http.json:https://example.com/a", Ref: "job-exp",
+		Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Hour,
+		ExpiresAt: expAt, NextPollAt: t0, CreatedAt: t0,
+	})
+	insert(t, s, Watch{
+		ID: "w_done", Subject: "http.json:https://example.com/b", Ref: "job-done",
+		Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Hour,
+		ExpiresAt: expAt, NextPollAt: t0, CreatedAt: t0,
+	})
+
+	// Seed baseline snapshot for w_exp and complete w_done before expiry.
+	uExp := Update{
+		Stream: WatchStream("w_exp"), Subject: "http.json:https://example.com/a", WatchID: "w_exp", WatchRef: "job-exp", Targets: []string{"bot"},
+		Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
+			return transition.Snapshot{Fields: map[string]any{"status": "waiting"}, Fingerprint: "fp1"}, nil, nil
+		},
+	}
+	uDone := Update{
+		Stream: WatchStream("w_done"), Subject: "http.json:https://example.com/b", WatchID: "w_done", WatchRef: "job-done", Targets: []string{"bot"},
+		Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
+			return transition.Snapshot{Fields: map[string]any{"status": "done"}, Fingerprint: "fp2", Completed: true}, nil, nil
+		},
+	}
+	if _, err := s.Apply(ctx, t0, Batch{Updates: []Update{uExp, uDone}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// NextExpiryAt reports expAt for the active watch.
+	if nextExp, ok, err := s.NextExpiryAt(ctx); err != nil || !ok || !nextExp.Equal(expAt) {
+		t.Fatalf("NextExpiryAt = %v, %v, %v; want %v", nextExp, ok, err, expAt)
+	}
+
+	// At expAt, ClaimDuePolls must NOT claim the expired watch even before ExpireWatches runs.
+	clock = expAt
+	if due, err := s.ClaimDuePolls(ctx, expAt); err != nil || len(due) != 0 {
+		t.Fatalf("ClaimDuePolls at expAt = %+v (err %v), want 0", due, err)
+	}
+	// Fold must NOT nudge an expired watch.
+	fold := observe("route:r:x", transition.Observation{"v": 1}, "bot")
+	fold.Subject, fold.Fold = "http.json:https://example.com/a", true
+	if res, err := s.Apply(ctx, expAt, Batch{Updates: []Update{fold}}); err != nil || res.Nudged != 0 {
+		t.Fatalf("Fold at expAt nudged expired watch: %+v %v", res, err)
+	}
+
+	webhookSpec := json.RawMessage(`{"url":"https://cb.example.com/exp"}`)
+	expired, err := s.ExpireWatches(ctx, expAt, func(w Watch) (ExpireResolution, error) {
+		return ExpireResolution{Targets: []string{"bot", "@webhook"}, Args: map[string]string{"k": "v"}, WebhookTarget: "@webhook", Webhook: webhookSpec}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(expired) != 1 || expired[0].ID != "w_exp" || expired[0].Status != Expired {
+		t.Fatalf("expired = %+v, want only w_exp", expired)
+	}
+	if got, _ := s.Watch(ctx, "w_exp"); got.Status != Expired {
+		t.Fatalf("w_exp status = %s, want expired", got.Status)
+	}
+	if got, _ := s.Watch(ctx, "w_done"); got.Status != Completed {
+		t.Fatalf("w_done status = %s, want completed", got.Status)
+	}
+	if _, ok, _ := s.NextExpiryAt(ctx); ok {
+		t.Fatal("NextExpiryAt still reported an expiry after all watches retired")
+	}
+
+	// Verify atomic expired event and outbox rows (both named target and @webhook).
+	// Note: the non-nudged fold route fell through and emitted an event on the
+	// same subject, so the newest event (evs[0]) is w_exp's expired event.
+	evs, err := s.Events(ctx, "http.json:https://example.com/a", 10)
+	if err != nil || len(evs) < 1 || evs[0].WatchID != "w_exp" || evs[0].Kind != string(transition.Expired) || evs[0].WatchRef != "job-exp" {
+		t.Fatalf("expired events = %+v (err %v)", evs, err)
+	}
+	var tr transition.Transition
+	if err := transition.Decode(evs[0].Transition, &tr); err != nil || tr.State["status"] != "waiting" {
+		t.Fatalf("expired transition = %+v (err %v), want last snapshot state preserved", tr, err)
+	}
+	rows, err := s.Outbox(ctx, Pending, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var expRows []OutboxRow
+	for _, r := range rows {
+		if r.EventID == evs[0].ID {
+			expRows = append(expRows, r)
+		}
+	}
+	if len(expRows) != 2 {
+		t.Fatalf("outbox rows for expired event = %+v, want 2", expRows)
+	}
+	sawWebhook := false
+	for _, r := range expRows {
+		if r.WatchRef != "job-exp" {
+			t.Fatalf("outbox row missing WatchRef: %+v", r)
+		}
+		if r.Target == "@webhook" {
+			sawWebhook = string(r.Webhook) == string(webhookSpec)
+		}
+	}
+	if !sawWebhook {
+		t.Fatalf("inline webhook row missing webhook spec: %+v", expRows)
+	}
+}
+
+func TestWatchesByRefAndIdempotentDeleteByRef(t *testing.T) {
+	s := open(t, tempDB(t))
+	for _, w := range []Watch{
+		{ID: "w1", Subject: "x:1", Ref: "corr-a", Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Minute, NextPollAt: t0, CreatedAt: t0},
+		{ID: "w2", Subject: "x:2", Ref: "corr-a", Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Minute, NextPollAt: t0, CreatedAt: t0.Add(time.Second)},
+		{ID: "w3", Subject: "x:3", Ref: "corr-a", Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Minute, NextPollAt: t0, CreatedAt: t0.Add(2 * time.Second)},
+		{ID: "w4", Subject: "x:4", Ref: "corr-b", Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Minute, NextPollAt: t0, CreatedAt: t0},
+	} {
+		insert(t, s, w)
+	}
+	// Mark w3 completed so DeleteWatchesByRef leaves retired watches untouched.
+	complete := Update{
+		Stream: WatchStream("w3"), Subject: "x:3", WatchID: "w3",
+		Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
+			return transition.Snapshot{Fields: map[string]any{"done": true}, Fingerprint: "done", Completed: true}, nil, nil
+		},
+	}
+	if _, err := s.Apply(ctx, t0, Batch{Updates: []Update{complete}}); err != nil {
+		t.Fatal(err)
+	}
+
+	byRef, err := s.WatchesByRef(ctx, "corr-a")
+	if err != nil || len(byRef) != 3 {
+		t.Fatalf("WatchesByRef(corr-a) = %d, err %v; want 3", len(byRef), err)
+	}
+
+	ids, err := s.DeleteWatchesByRef(ctx, "corr-a")
+	if err != nil || len(ids) != 2 || ids[0] != "w1" || ids[1] != "w2" {
+		t.Fatalf("DeleteWatchesByRef(corr-a) = %v, err %v; want [w1 w2]", ids, err)
+	}
+	// Second cancel on the same ref (with completed w3 still present) is a clean idempotent no-op.
+	ids2, err := s.DeleteWatchesByRef(ctx, "corr-a")
+	if err != nil || len(ids2) != 0 {
+		t.Fatalf("second DeleteWatchesByRef(corr-a) = %v, err %v; want []", ids2, err)
+	}
+	// Unknown ref is also a clean idempotent no-op.
+	idsUnknown, err := s.DeleteWatchesByRef(ctx, "does-not-exist")
+	if err != nil || len(idsUnknown) != 0 {
+		t.Fatalf("DeleteWatchesByRef(unknown) = %v, err %v; want []", idsUnknown, err)
+	}
+	// Completed w3 and unrelated w4 remain untouched.
+	if w3, err := s.Watch(ctx, "w3"); err != nil || w3.Status != Completed {
+		t.Fatalf("w3 after ref cancel = %+v, err %v", w3, err)
+	}
+	if w4, err := s.Watch(ctx, "w4"); err != nil || w4.Status != Active {
+		t.Fatalf("w4 after corr-a cancel = %+v, err %v", w4, err)
+	}
+}
+
+func TestPartialIndexQueryPlans(t *testing.T) {
+	s := open(t, tempDB(t))
+	for i := range 50 {
+		insert(t, s, Watch{
+			ID:         fmt.Sprintf("w-%02d", i),
+			Subject:    fmt.Sprintf("http.json:https://example.com/%d", i),
+			Ref:        fmt.Sprintf("ref-%d", i%5),
+			Spec:       json.RawMessage(`{}`),
+			Origin:     OriginAPI,
+			Interval:   time.Minute,
+			ExpiresAt:  t0.Add(time.Duration(i+1) * time.Minute),
+			NextPollAt: t0,
+			CreatedAt:  t0,
+		})
+	}
+
+	cases := []struct {
+		name      string
+		query     string
+		args      []any
+		wantIndex string
+	}{
+		{
+			name:      "WatchesByRef",
+			query:     watchesByRefQuery,
+			args:      []any{"ref-1"},
+			wantIndex: "watches_ref",
+		},
+		{
+			name:      "DeleteWatchesByRef",
+			query:     deleteWatchesByRefQuery,
+			args:      []any{"ref-1"},
+			wantIndex: "watches_ref",
+		},
+		{
+			name:      "NextExpiryAt",
+			query:     nextExpiryAtQuery,
+			wantIndex: "watches_expires",
+		},
+		{
+			name:      "ExpireWatches",
+			query:     expireDueWatchesQuery,
+			args:      []any{ms(t0.Add(10 * time.Minute))},
+			wantIndex: "watches_expires",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rows, err := s.db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+tc.query, tc.args...)
+			if err != nil {
+				t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
+			}
+			defer rows.Close()
+			var plan []string
+			for rows.Next() {
+				var id, parent, notused int
+				var detail string
+				if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+					t.Fatal(err)
+				}
+				plan = append(plan, detail)
+			}
+			joined := fmt.Sprint(plan)
+			if !containsString(joined, "USING INDEX "+tc.wantIndex) && !containsString(joined, "USING COVERING INDEX "+tc.wantIndex) {
+				t.Fatalf("plan %q does not use index %s", joined, tc.wantIndex)
+			}
+			if containsString(joined, "SCAN watches") {
+				t.Fatalf("plan %q fell back to full table SCAN watches", joined)
+			}
+		})
+	}
+}
+
+func containsString(s, sub string) bool {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return true
+		}
+	}
+	return false
+}
+
+func TestLateWritesAfterExpiryAreDropped(t *testing.T) {
+	s := open(t, tempDB(t))
+	expAt := t0.Add(350 * time.Millisecond)
+	lateAt := t0.Add(650 * time.Millisecond)
+	s.SetNow(func() time.Time { return lateAt })
+
+	// 1. Late Apply (observed before expiry, committed at or after expiry) must not complete or update snapshot/bookkeeping.
+	insert(t, s, Watch{
+		ID: "w_late_apply", Subject: "http.json:https://example.com/1", Ref: "late-1",
+		Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Minute,
+		ExpiresAt: expAt, NextPollAt: t0, CreatedAt: t0,
+	})
+	completePolicy := mustCompilePolicy(transition.PolicyConfig{EmitInitial: true, AutoComplete: transition.Match{"status": {In: []string{"done"}}}})
+	got, err := s.Apply(ctx, t0.Add(100*time.Millisecond), Batch{
+		Poll: "w_late_apply",
+		Updates: []Update{{
+			Stream: WatchStream("w_late_apply"), Subject: "http.json:https://example.com/1", WatchID: "w_late_apply", Targets: []string{"bot"},
+			Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
+				return transition.Evaluate(prev, transition.Observation{"status": "done"}, completePolicy, t0.Add(100*time.Millisecond))
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Active || got.Transitions != 0 {
+		t.Fatalf("late Apply committed after expiry: %+v", got)
+	}
+	if w, _ := s.Watch(ctx, "w_late_apply"); w.Status != Active || !w.LastPollAt.IsZero() {
+		t.Fatalf("late Apply mutated watch: %+v", w)
+	}
+	if evs, _ := s.Events(ctx, "http.json:https://example.com/1", 10); len(evs) != 0 {
+		t.Fatalf("late Apply wrote %d events, want 0", len(evs))
+	}
+
+	// 2. Late RecordPollFailure and RecordPoll at or after expiry are no-ops.
+	emitted, err := s.RecordPollFailure(ctx, PollFailure{
+		WatchID: "w_late_apply", Subject: "http.json:https://example.com/1",
+		Started: t0.Add(100 * time.Millisecond), ErrMsg: "404", Permanent: true, Targets: []string{"bot"},
+	})
+	if err != nil || emitted {
+		t.Fatalf("late RecordPollFailure: emitted=%v err=%v", emitted, err)
+	}
+	if err := s.RecordPoll(ctx, "w_late_apply", t0.Add(100*time.Millisecond), lateAt.Add(time.Hour), "429"); err != nil {
+		t.Fatal(err)
+	}
+	if w, _ := s.Watch(ctx, "w_late_apply"); w.ConsecutiveFailures != 0 || w.LastError != "" || !w.LastPollAt.IsZero() {
+		t.Fatalf("late error/rate-limit mutated watch: %+v", w)
+	}
+
+	// 3. InsertWatchWithBaseline whose commit time >= expires_at inserts directly as expired with one expired event and zero baseline/completion.
+	wInit := Watch{
+		ID: "w_late_init", Subject: "http.json:https://example.com/2", Ref: "late-2",
+		Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Minute,
+		ExpiresAt: expAt, LastPollAt: t0,
+	}
+	ok, applied, err := s.InsertWatchWithBaseline(ctx, wInit, t0, &Update{
+		Stream: WatchStream("w_late_init"), Subject: wInit.Subject, WatchID: "w_late_init", WatchRef: "late-2", Targets: []string{"bot"},
+		Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
+			t.Fatal("initial Eval must not run when watch already expired at commit time")
+			return prev, nil, nil
+		},
+	})
+	if err != nil || !ok || applied.Active || applied.Transitions != 1 {
+		t.Fatalf("late InsertWatchWithBaseline: ok=%v applied=%+v err=%v", ok, applied, err)
+	}
+	if w, _ := s.Watch(ctx, "w_late_init"); w.Status != Expired || !w.LastPollAt.IsZero() {
+		t.Fatalf("late init watch = %+v, want expired with zero LastPollAt", w)
+	}
+	evs, _ := s.Events(ctx, wInit.Subject, 10)
+	if len(evs) != 1 || evs[0].Kind != string(transition.Expired) || evs[0].WatchRef != "late-2" {
+		t.Fatalf("late init events = %+v, want 1 expired event", evs)
+	}
+}
+
+func TestSQLiteWriteLockContentionAcrossDeadline(t *testing.T) {
+	path := tempDB(t)
+	s := open(t, path)
+
+	blockerDB, err := sql.Open("sqlite", sqliteDSN(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blockerDB.Close()
+
+	holdImmediate := func(t *testing.T) func() {
+		t.Helper()
+		tx, err := blockerDB.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("blocker BeginTx: %v", err)
+		}
+		return func() {
+			if err := tx.Rollback(); err != nil {
+				t.Errorf("blocker rollback: %v", err)
+			}
+		}
+	}
+
+	completePolicy := mustCompilePolicy(transition.PolicyConfig{
+		EmitInitial:  true,
+		AutoComplete: transition.Match{"status": {In: []string{"done"}}},
+	})
+
+	// 1. Scheduled poll started BEFORE expires_at blocks on BEGIN IMMEDIATE across
+	// expires_at; once released, s.now() sampled AFTER BeginTx is past expires_at,
+	// so the late completion is dropped and ExpireWatches emits one expired event.
+	pollExp := time.Now().UTC().Add(120 * time.Millisecond)
+	insert(t, s, Watch{
+		ID: "w_lock_poll", Subject: "http.json:https://example.com/lock-poll", Ref: "lock-poll",
+		Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Minute,
+		ExpiresAt: pollExp, NextPollAt: time.Now().UTC(), CreatedAt: time.Now().UTC(),
+	})
+
+	release := holdImmediate(t)
+	type applyRes struct {
+		got Applied
+		err error
+	}
+	applyCh := make(chan applyRes, 1)
+	startedBefore := time.Now().UTC()
+	go func() {
+		got, err := s.Apply(ctx, startedBefore, Batch{
+			Poll: "w_lock_poll",
+			Updates: []Update{{
+				Stream: WatchStream("w_lock_poll"), Subject: "http.json:https://example.com/lock-poll", WatchID: "w_lock_poll", WatchRef: "lock-poll", Targets: []string{"bot"},
+				Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
+					return transition.Evaluate(prev, transition.Observation{"status": "done"}, completePolicy, startedBefore)
+				},
+			}},
+		})
+		applyCh <- applyRes{got, err}
+	}()
+	// Give the goroutine time to enter BeginTx and block on SQLite's write lock,
+	// then wait past pollExp before releasing the blocker transaction.
+	time.Sleep(time.Until(pollExp) + 60*time.Millisecond)
+	release()
+
+	ar := <-applyCh
+	if ar.err != nil {
+		t.Fatalf("blocked Apply: %v", ar.err)
+	}
+	if ar.got.Active || ar.got.Transitions != 0 {
+		t.Fatalf("blocked Apply completed after lock crossed expires_at: %+v", ar.got)
+	}
+	expired, err := s.ExpireWatches(ctx, time.Time{}, func(w Watch) (ExpireResolution, error) {
+		return ExpireResolution{Targets: []string{"bot"}}, nil
+	})
+	if err != nil || len(expired) != 1 || expired[0].ID != "w_lock_poll" {
+		t.Fatalf("ExpireWatches after blocked Apply = %+v (err %v)", expired, err)
+	}
+	evs, _ := s.Events(ctx, "http.json:https://example.com/lock-poll", 10)
+	if len(evs) != 1 || evs[0].Kind != string(transition.Expired) {
+		t.Fatalf("lock-poll events = %+v, want exactly 1 expired event", evs)
+	}
+
+	// 2. Initial registration with absolute expires_at started BEFORE expires_at
+	// blocks on BEGIN IMMEDIATE across expires_at; once released, it inserts
+	// directly as expired with one expired event and zero late completion.
+	initExp := time.Now().UTC().Add(120 * time.Millisecond)
+	release2 := holdImmediate(t)
+	type initRes struct {
+		ok  bool
+		got Applied
+		err error
+	}
+	initCh := make(chan initRes, 1)
+	initStarted := time.Now().UTC()
+	go func() {
+		w := Watch{
+			ID: "w_lock_init", Subject: "http.json:https://example.com/lock-init", Ref: "lock-init",
+			Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Minute,
+			ExpiresAt: initExp, LastPollAt: initStarted,
+		}
+		ok, got, err := s.InsertWatchWithBaseline(ctx, w, initStarted, &Update{
+			Stream: WatchStream("w_lock_init"), Subject: w.Subject, WatchID: "w_lock_init", WatchRef: "lock-init", Targets: []string{"bot"},
+			Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
+				return transition.Evaluate(prev, transition.Observation{"status": "done"}, completePolicy, initStarted)
+			},
+		})
+		initCh <- initRes{ok, got, err}
+	}()
+	time.Sleep(time.Until(initExp) + 60*time.Millisecond)
+	release2()
+
+	ir := <-initCh
+	if ir.err != nil || !ir.ok || ir.got.Active || ir.got.Transitions != 1 {
+		t.Fatalf("blocked InsertWatchWithBaseline = ok:%v got:%+v err:%v", ir.ok, ir.got, ir.err)
+	}
+	if w, _ := s.Watch(ctx, "w_lock_init"); w.Status != Expired || !w.LastPollAt.IsZero() {
+		t.Fatalf("lock-init watch = %+v, want expired with zero LastPollAt", w)
+	}
+	evs2, _ := s.Events(ctx, "http.json:https://example.com/lock-init", 10)
+	if len(evs2) != 1 || evs2[0].Kind != string(transition.Expired) {
+		t.Fatalf("lock-init events = %+v, want exactly 1 expired event", evs2)
+	}
+}
+
+func TestReconcileConfigTTLUpdates(t *testing.T) {
+	s := open(t, tempDB(t))
+	mk := func(ttl time.Duration, abs time.Time) Watch {
+		return Watch{
+			ID: "cfg-w", Subject: "http.json:https://example.com/cfg", ResetKey: "https://example.com/cfg",
+			Spec: json.RawMessage(`{}`), Interval: time.Minute, TTL: ttl, ExpiresAt: abs,
+		}
+	}
+
+	// Initial insert with relative ttl=1h -> expires at t0+1h.
+	if err := s.Reconcile(ctx, nil, []Watch{mk(time.Hour, t0.Add(time.Hour))}, t0); err != nil {
+		t.Fatal(err)
+	}
+	w, _ := s.Watch(ctx, "cfg-w")
+	if !w.ExpiresAt.Equal(t0.Add(time.Hour)) {
+		t.Fatalf("initial expires_at = %v, want %v", w.ExpiresAt, t0.Add(time.Hour))
+	}
+
+	// Unchanged TTL on restart at t0+10m preserves exact deadline t0+1h (created_at + 1h).
+	t1 := t0.Add(10 * time.Minute)
+	if err := s.Reconcile(ctx, nil, []Watch{mk(time.Hour, t1.Add(time.Hour))}, t1); err != nil {
+		t.Fatal(err)
+	}
+	w, _ = s.Watch(ctx, "cfg-w")
+	if !w.ExpiresAt.Equal(t0.Add(time.Hour)) {
+		t.Fatalf("unchanged TTL drifted: got %v, want %v", w.ExpiresAt, t0.Add(time.Hour))
+	}
+
+	// Shortened TTL (1h -> 5s) updates deadline immediately to created_at + 5s (<= t1, ready to expire).
+	if err := s.Reconcile(ctx, nil, []Watch{mk(5*time.Second, t1.Add(5*time.Second))}, t1); err != nil {
+		t.Fatal(err)
+	}
+	w, _ = s.Watch(ctx, "cfg-w")
+	if !w.ExpiresAt.Equal(t0.Add(5 * time.Second)) {
+		t.Fatalf("shortened TTL: got %v, want %v", w.ExpiresAt, t0.Add(5*time.Second))
+	}
+
+	// Lengthened TTL (5s -> 2h) extends deadline to created_at + 2h.
+	if err := s.Reconcile(ctx, nil, []Watch{mk(2*time.Hour, t1.Add(2*time.Hour))}, t1); err != nil {
+		t.Fatal(err)
+	}
+	w, _ = s.Watch(ctx, "cfg-w")
+	if !w.ExpiresAt.Equal(t0.Add(2 * time.Hour)) {
+		t.Fatalf("lengthened TTL: got %v, want %v", w.ExpiresAt, t0.Add(2*time.Hour))
+	}
+
+	// Relative-to-absolute switches to configured absolute expires_at.
+	absDeadline := t0.Add(6 * time.Hour)
+	if err := s.Reconcile(ctx, nil, []Watch{mk(0, absDeadline)}, t1); err != nil {
+		t.Fatal(err)
+	}
+	w, _ = s.Watch(ctx, "cfg-w")
+	if !w.ExpiresAt.Equal(absDeadline) {
+		t.Fatalf("relative-to-absolute: got %v, want %v", w.ExpiresAt, absDeadline)
+	}
+
+	// Absolute-to-relative switches back to created_at + ttl.
+	if err := s.Reconcile(ctx, nil, []Watch{mk(30*time.Minute, t1.Add(30*time.Minute))}, t1); err != nil {
+		t.Fatal(err)
+	}
+	w, _ = s.Watch(ctx, "cfg-w")
+	if !w.ExpiresAt.Equal(t0.Add(30 * time.Minute)) {
+		t.Fatalf("absolute-to-relative: got %v, want %v", w.ExpiresAt, t0.Add(30*time.Minute))
+	}
+
+	// Clearing TTL clears expires_at to zero.
+	if err := s.Reconcile(ctx, nil, []Watch{mk(0, time.Time{})}, t1); err != nil {
+		t.Fatal(err)
+	}
+	w, _ = s.Watch(ctx, "cfg-w")
+	if !w.ExpiresAt.IsZero() {
+		t.Fatalf("cleared TTL: got %v, want zero", w.ExpiresAt)
 	}
 }

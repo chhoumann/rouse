@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/chhoumann/rouse/internal/target"
 	"github.com/chhoumann/rouse/internal/transition"
 )
 
@@ -131,11 +132,21 @@ type WatchSpec struct {
 	Kind string `json:"kind"`
 	// Ref is owner/repo#number for GitHub kinds, owner/repo for github.repo,
 	// a URL for http.json.
-	Ref    string            `json:"ref"`
-	Target string            `json:"target"`
-	Args   map[string]string `json:"args,omitempty"`
+	Ref string `json:"ref"`
+	// ExternalRef is an optional external correlation key (--ref) indexed for
+	// lookup and idempotent cancellation, and included in outbound envelopes.
+	ExternalRef string `json:"external_ref,omitempty"`
+	// Target names a configured target. At least one of Target or Webhook is required.
+	Target string `json:"target,omitempty"`
+	// Webhook configures an optional inline per-watch HTTP webhook callback sink.
+	Webhook *target.WebhookSpec `json:"webhook,omitempty"`
+	Args    map[string]string   `json:"args,omitempty"`
 	// Interval between polls, such as "60s". Default 60s.
 	Interval string `json:"interval,omitempty"`
+	// TTL bounds the watch's lifetime from creation (mutually exclusive with ExpiresAt).
+	TTL string `json:"ttl,omitempty"`
+	// ExpiresAt bounds the watch's lifetime to an RFC3339 timestamp (mutually exclusive with TTL).
+	ExpiresAt string `json:"expires_at,omitempty"`
 	// Fields (http.json) maps field names to dot paths in the response.
 	Fields map[string]string `json:"fields,omitempty"`
 	// Headers (http.json) are sent with each poll. Values expand ${ENV} only
@@ -152,19 +163,28 @@ type WatchSpec struct {
 type Watch struct {
 	ID         string    `json:"id"`
 	Subject    string    `json:"subject"`
+	Ref        string    `json:"ref,omitempty"`
 	Status     string    `json:"status"`
 	Origin     string    `json:"origin"`
 	Spec       WatchSpec `json:"spec"`
+	ExpiresAt  time.Time `json:"expires_at,omitzero"`
 	NextPollAt time.Time `json:"next_poll_at,omitzero"`
 	LastPollAt time.Time `json:"last_poll_at,omitzero"`
 	LastError  string    `json:"last_error,omitempty"`
 	CreatedAt  time.Time `json:"created_at"`
 }
 
+type CancelByRefResult struct {
+	Ref       string   `json:"ref"`
+	Cancelled int      `json:"cancelled"`
+	IDs       []string `json:"ids"`
+}
+
 type Event struct {
 	ID         int64           `json:"id"`
 	Subject    string          `json:"subject"`
 	WatchID    string          `json:"watch_id,omitempty"`
+	Ref        string          `json:"ref,omitempty"`
 	Route      string          `json:"route,omitempty"`
 	Kind       string          `json:"kind"`
 	Summary    string          `json:"summary"`
@@ -284,6 +304,16 @@ func (c *Client) Watches(ctx context.Context) ([]Watch, error) {
 	return out, err
 }
 
+func (c *Client) WatchesByRef(ctx context.Context, ref string) ([]Watch, error) {
+	q := url.Values{}
+	if ref != "" {
+		q.Set("ref", ref)
+	}
+	var out []Watch
+	err := c.do(ctx, http.MethodGet, "/api/v1/watches", q, nil, &out)
+	return out, err
+}
+
 func (c *Client) Watch(ctx context.Context, id string) (Watch, error) {
 	var out Watch
 	err := c.do(ctx, http.MethodGet, "/api/v1/watches/"+url.PathEscape(id), nil, nil, &out)
@@ -292,6 +322,13 @@ func (c *Client) Watch(ctx context.Context, id string) (Watch, error) {
 
 func (c *Client) DeleteWatch(ctx context.Context, id string) error {
 	return c.do(ctx, http.MethodDelete, "/api/v1/watches/"+url.PathEscape(id), nil, nil, nil)
+}
+
+func (c *Client) DeleteWatchByRef(ctx context.Context, ref string) (CancelByRefResult, error) {
+	q := url.Values{"ref": {ref}}
+	var out CancelByRefResult
+	err := c.do(ctx, http.MethodDelete, "/api/v1/watches", q, nil, &out)
+	return out, err
 }
 
 func (c *Client) Events(ctx context.Context, subject string, limit int) ([]Event, error) {

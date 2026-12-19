@@ -54,22 +54,23 @@ type Options struct {
 }
 
 type Daemon struct {
-	cfg           Config
-	opts          Options
-	log           *slog.Logger
-	now           func() time.Time
-	store         *store.Store
-	lock          *os.File
-	targets       map[string]*target.Target
-	routes        map[string]*route
-	configHeaders map[string]map[string]string
-	fetcher       *source.Fetcher
-	github        *source.GitHub
-	kinds         map[string]Kind
-	token         string
-	dedupeTTL     time.Duration
-	retention     time.Duration
-	started       time.Time
+	cfg                   Config
+	opts                  Options
+	log                   *slog.Logger
+	now                   func() time.Time
+	store                 *store.Store
+	lock                  *os.File
+	targets               map[string]*target.Target
+	inlineWebhookPrefixes []string
+	routes                map[string]*route
+	configHeaders         map[string]map[string]string
+	fetcher               *source.Fetcher
+	github                *source.GitHub
+	kinds                 map[string]Kind
+	token                 string
+	dedupeTTL             time.Duration
+	retention             time.Duration
+	started               time.Time
 
 	pollWake chan struct{}
 	outbox   *outbox.Worker
@@ -178,11 +179,25 @@ func New(cfg Config, opts Options) (*Daemon, error) {
 	}
 	d.retention = retention
 	for name, tc := range cfg.Targets {
+		if name == target.InlineWebhookName {
+			return nil, fmt.Errorf("target %s: target name %q is reserved", name, target.InlineWebhookName)
+		}
 		t, err := target.New(name, tc)
 		if err != nil {
 			return nil, fmt.Errorf("target %s: %w", name, err)
 		}
 		d.targets[name] = t
+	}
+	for i, rawPrefix := range cfg.InlineWebhooks.AllowedURLPrefixes {
+		expanded, err := target.ExpandEnv(rawPrefix)
+		if err != nil {
+			return nil, fmt.Errorf("inline_webhooks.allowed_url_prefixes[%d]: %w", i, err)
+		}
+		norm, err := target.ValidateURLPrefix(expanded)
+		if err != nil {
+			return nil, fmt.Errorf("inline_webhooks.allowed_url_prefixes[%d]: %w", i, err)
+		}
+		d.inlineWebhookPrefixes = append(d.inlineWebhookPrefixes, norm)
 	}
 	for name, ps := range cfg.Defaults {
 		k, ok := d.kinds[name]
@@ -212,6 +227,7 @@ func New(cfg Config, opts Options) (*Daemon, error) {
 		d.lock.Close()
 		return nil, err
 	}
+	d.store.SetNow(d.now)
 	if err := d.store.Reconcile(context.Background(), routeNames, watches, d.now()); err != nil {
 		d.Close()
 		return nil, err
@@ -303,6 +319,9 @@ func (d *Daemon) addRoute(rc RouteConfig) error {
 		if t == nil {
 			return fmt.Errorf("no target named %q", name)
 		}
+		if t.HasURLPrefix() {
+			return fmt.Errorf("target %q uses url_prefix and requires a per-watch webhook.url", name)
+		}
 		if err := t.ValidateArgs(rc.Args); err != nil {
 			return fmt.Errorf("args: %w", err)
 		}
@@ -339,6 +358,7 @@ func loopback(addr string) bool {
 func (d *Daemon) configWatches() ([]store.Watch, error) {
 	var out []store.Watch
 	seen := map[string]bool{}
+	now := d.now()
 	for _, spec := range d.cfg.Watches {
 		if spec.ID == "" {
 			return nil, errors.New("config watches need an id")
@@ -347,7 +367,7 @@ func (d *Daemon) configWatches() ([]store.Watch, error) {
 			return nil, fmt.Errorf("watch %s: duplicate id", spec.ID)
 		}
 		seen[spec.ID] = true
-		w, err := d.prepareWatch(spec)
+		w, err := d.prepareWatch(&spec, now, false)
 		if err != nil {
 			return nil, fmt.Errorf("watch %s: %w", spec.ID, err)
 		}
@@ -367,23 +387,143 @@ func (d *Daemon) configWatches() ([]store.Watch, error) {
 	return out, nil
 }
 
-func (d *Daemon) prepareWatch(spec api.WatchSpec) (store.Watch, error) {
+type policyError struct {
+	code int
+	msg  string
+}
+
+func (e *policyError) Error() string { return e.msg }
+
+func watchDelivery(spec api.WatchSpec) (targets []string, webhookTarget string, webhook json.RawMessage, err error) {
+	if spec.Target != "" {
+		targets = append(targets, spec.Target)
+	}
+	if spec.Webhook != nil {
+		webhookTarget = spec.Webhook.Target
+		if webhookTarget == "" {
+			webhookTarget = target.InlineWebhookName
+		}
+		raw, err := json.Marshal(spec.Webhook)
+		if err != nil {
+			return nil, "", nil, err
+		}
+		webhook = raw
+		targets = append(targets, webhookTarget)
+	}
+	return targets, webhookTarget, webhook, nil
+}
+
+func parseWatchLifetime(spec api.WatchSpec, now time.Time, requireFuture bool) (expiresAt time.Time, ttl time.Duration, err error) {
+	if spec.TTL != "" && spec.ExpiresAt != "" {
+		return time.Time{}, 0, errors.New("set ttl or expires_at, not both")
+	}
+	if spec.TTL != "" {
+		d, err := time.ParseDuration(spec.TTL)
+		if err != nil || d <= 0 {
+			return time.Time{}, 0, fmt.Errorf("ttl: want a positive duration, got %q", spec.TTL)
+		}
+		return time.Time{}, d, nil
+	}
+	if spec.ExpiresAt != "" {
+		t, err := time.Parse(time.RFC3339Nano, spec.ExpiresAt)
+		if err != nil {
+			return time.Time{}, 0, fmt.Errorf("expires_at: want an RFC3339 timestamp, got %q", spec.ExpiresAt)
+		}
+		t = t.UTC()
+		if requireFuture && !t.After(now) {
+			return time.Time{}, 0, errors.New("expires_at must be in the future")
+		}
+		return t, 0, nil
+	}
+	return time.Time{}, 0, nil
+}
+
+func (d *Daemon) matchesInlineWebhookAllowlist(rawURL string) bool {
+	for _, prefix := range d.inlineWebhookPrefixes {
+		if target.MatchURLPrefix(rawURL, prefix) == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *Daemon) prepareWatch(spec *api.WatchSpec, now time.Time, isAPI bool) (store.Watch, error) {
 	k, ok := d.kinds[spec.Kind]
 	if !ok {
 		return store.Watch{}, fmt.Errorf("unknown kind %q (want %s)", spec.Kind, d.kindNames())
 	}
-	subject, err := k.Subject(spec)
+	subject, err := k.Subject(*spec)
 	if err != nil {
 		return store.Watch{}, err
 	}
-	t := d.targets[spec.Target]
-	if t == nil {
-		return store.Watch{}, fmt.Errorf("no target named %q in config", spec.Target)
+	if spec.Target == "" && spec.Webhook == nil {
+		return store.Watch{}, errors.New("watch requires target or webhook")
 	}
-	if err := t.ValidateArgs(spec.Args); err != nil {
+	if spec.Target != "" {
+		t := d.targets[spec.Target]
+		if t == nil {
+			return store.Watch{}, fmt.Errorf("no target named %q in config", spec.Target)
+		}
+		if t.HasURLPrefix() {
+			return store.Watch{}, fmt.Errorf("target %q uses url_prefix; reference it with webhook.target and webhook.url", spec.Target)
+		}
+		if err := t.ValidateArgs(spec.Args); err != nil {
+			return store.Watch{}, err
+		}
+	}
+	if spec.Webhook != nil {
+		if isAPI && (spec.Webhook.Bearer != "" || spec.Webhook.Secret != "" || len(spec.Webhook.SecretHeaders) > 0) {
+			return store.Watch{}, &policyError{
+				code: http.StatusForbidden,
+				msg:  "API watches cannot supply webhook credential refs (bearer, secret, secret_headers); configure a webhook target in rouse.yaml and reference it with webhook.target",
+			}
+		}
+		if spec.Webhook.Target != "" {
+			if spec.Target == spec.Webhook.Target {
+				return store.Watch{}, fmt.Errorf("target and webhook.target cannot both be %q", spec.Target)
+			}
+			wt := d.targets[spec.Webhook.Target]
+			if wt == nil {
+				return store.Watch{}, fmt.Errorf("no target named %q in config", spec.Webhook.Target)
+			}
+			if !wt.IsWebhook() {
+				return store.Watch{}, fmt.Errorf("webhook.target %q is not a webhook target", spec.Webhook.Target)
+			}
+			if err := wt.ValidateWatchWebhook(spec.Webhook); err != nil {
+				return store.Watch{}, err
+			}
+		} else {
+			if isAPI {
+				if len(d.inlineWebhookPrefixes) == 0 {
+					return store.Watch{}, &policyError{
+						code: http.StatusForbidden,
+						msg:  "inline webhooks without webhook.target are disabled; configure a webhook target or inline_webhooks.allowed_url_prefixes in rouse.yaml",
+					}
+				}
+				if err := target.NormalizeAndValidateWebhookSpec(spec.Webhook, false); err != nil {
+					return store.Watch{}, err
+				}
+				if !d.matchesInlineWebhookAllowlist(spec.Webhook.URL) {
+					return store.Watch{}, &policyError{
+						code: http.StatusForbidden,
+						msg:  fmt.Sprintf("inline webhook url %q does not match any inline_webhooks.allowed_url_prefixes", redact.URL(spec.Webhook.URL)),
+					}
+				}
+			} else {
+				if err := target.NormalizeAndValidateWebhookSpec(spec.Webhook, true); err != nil {
+					return store.Watch{}, err
+				}
+			}
+		}
+	}
+	if strings.ContainsFunc(spec.ExternalRef, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+		return store.Watch{}, errors.New("external_ref must not contain control characters")
+	}
+	expiresAt, ttl, err := parseWatchLifetime(*spec, now, isAPI)
+	if err != nil {
 		return store.Watch{}, err
 	}
-	if _, err := d.watchPolicy(spec); err != nil {
+	if _, err := d.watchPolicy(*spec); err != nil {
 		return store.Watch{}, fmt.Errorf("policy: %w", err)
 	}
 	interval := api.DefaultInterval
@@ -398,7 +538,16 @@ func (d *Daemon) prepareWatch(spec api.WatchSpec) (store.Watch, error) {
 			return store.Watch{}, err
 		}
 	}
-	return store.Watch{ID: spec.ID, Subject: subject, ResetKey: k.ResetKey(spec), Spec: raw, Interval: interval}, nil
+	return store.Watch{
+		ID:        spec.ID,
+		Subject:   subject,
+		ResetKey:  k.ResetKey(*spec),
+		Ref:       spec.ExternalRef,
+		Spec:      raw,
+		Interval:  interval,
+		TTL:       ttl,
+		ExpiresAt: expiresAt,
+	}, nil
 }
 
 type verifyError struct {
@@ -427,37 +576,47 @@ func (d *Daemon) daemonCtx() context.Context {
 // addWatch stores w, prepared from spec, as an API watch under a fresh ID.
 // Unless noVerify is true, it performs the initial poll before persisting so
 // unreachable or unauthorized watches fail fast, and commits the watch and its
-// baseline snapshot in one transaction.
+// baseline snapshot in one transaction. Both paths stamp created_at (and
+// derive relative ttl from created_at, or check absolute expires_at) inside
+// the serialized SQLite write transaction after BeginTx.
 func (d *Daemon) addWatch(ctx context.Context, spec api.WatchSpec, w store.Watch, noVerify bool) (api.Watch, error) {
-	if noVerify {
-		return d.insertWatch(ctx, spec, w)
-	}
-	k := d.kinds[spec.Kind]
-	policy, err := d.watchPolicy(spec)
+	targets, webhookTarget, webhook, err := watchDelivery(spec)
 	if err != nil {
 		return api.Watch{}, err
 	}
-	pollCtx := ctx
-	if stopCtx := d.daemonCtx(); stopCtx != nil {
-		var cancelPoll context.CancelFunc
-		pollCtx, cancelPoll = context.WithCancel(ctx)
-		stop := context.AfterFunc(stopCtx, cancelPoll)
-		defer func() {
-			stop()
-			cancelPoll()
-		}()
+	var (
+		k          Kind
+		policy     transition.Policy
+		started    time.Time
+		obs        transition.Observation
+		nextCursor json.RawMessage
+		changed    bool
+		cache      *source.Cache
+	)
+	if !noVerify {
+		k = d.kinds[spec.Kind]
+		if policy, err = d.watchPolicy(spec); err != nil {
+			return api.Watch{}, err
+		}
+		pollCtx := ctx
+		if stopCtx := d.daemonCtx(); stopCtx != nil {
+			var cancelPoll context.CancelFunc
+			pollCtx, cancelPoll = context.WithCancel(ctx)
+			stop := context.AfterFunc(stopCtx, cancelPoll)
+			defer func() {
+				stop()
+				cancelPoll()
+			}()
+		}
+		started = d.now()
+		obs, nextCursor, changed, cache, err = d.pollWatch(pollCtx, k, nil, nil, spec)
+		if err != nil {
+			msg := fmt.Sprintf("verify watch %s: %s", w.Subject, redact.Secrets(err.Error()))
+			return api.Watch{}, &verifyError{code: verifyErrorCode(err), msg: msg, err: err}
+		}
+		w.LastPollAt = started
 	}
-	started := d.now()
-	obs, nextCursor, changed, cache, err := d.pollWatch(pollCtx, k, nil, nil, spec)
-	if err != nil {
-		msg := fmt.Sprintf("verify watch %s: %s", w.Subject, redact.Secrets(err.Error()))
-		return api.Watch{}, &verifyError{code: verifyErrorCode(err), msg: msg, err: err}
-	}
-	now := d.now()
-	w.Origin, w.CreatedAt, w.LastPollAt, w.NextPollAt = store.OriginAPI, now, started, now.Add(w.Interval)
-	eval := func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
-		return evaluateWatch(k, prev, obs, policy, started)
-	}
+	w.Origin = store.OriginAPI
 	// A second collision of 128 random bits is not a real event, so two tries
 	// are enough and a failure is loud.
 	for range 2 {
@@ -467,11 +626,13 @@ func (d *Daemon) addWatch(ctx context.Context, spec api.WatchSpec, w store.Watch
 			return api.Watch{}, err
 		}
 		w.ID, w.Spec = spec.ID, raw
-		var initial *store.Update
-		if changed || len(nextCursor) > 0 {
-			initial = &store.Update{
-				Stream: store.WatchStream(w.ID), Subject: w.Subject, WatchID: w.ID,
-				Targets: []string{spec.Target}, Args: spec.Args, Cursor: nextCursor, Eval: eval,
+		initial := &store.Update{
+			Stream: store.WatchStream(w.ID), Subject: w.Subject, WatchID: w.ID, WatchRef: w.Ref,
+			Targets: targets, Args: spec.Args, WebhookTarget: webhookTarget, Webhook: webhook, Cursor: nextCursor,
+		}
+		if !noVerify && (changed || len(nextCursor) > 0) {
+			initial.Eval = func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
+				return evaluateWatch(k, prev, obs, policy, started)
 			}
 		}
 		ok, res, err := d.store.InsertWatchWithBaseline(ctx, w, started, initial)
@@ -480,48 +641,20 @@ func (d *Daemon) addWatch(ctx context.Context, spec api.WatchSpec, w store.Watch
 		}
 		if ok {
 			if res.Active {
-				cache.Seal()
-				d.mu.Lock()
-				if d.pollers[w.ID] == nil {
-					d.pollers[w.ID] = &poller{spec: spec, kind: k, policy: policy, ready: true, cache: cache}
+				if !noVerify {
+					cache.Seal()
+					d.mu.Lock()
+					if d.pollers[w.ID] == nil {
+						d.pollers[w.ID] = &poller{spec: spec, kind: k, policy: policy, ready: true, cache: cache}
+					}
+					d.mu.Unlock()
 				}
-				d.mu.Unlock()
 				signal(d.pollWake)
 			}
 			if res.Transitions > 0 {
 				d.log.Info("transition", "watch", w.ID, "subject", w.Subject)
 				d.outbox.Notify()
 			}
-			stored, err := d.store.Watch(ctx, w.ID)
-			if err != nil {
-				return api.Watch{}, err
-			}
-			return d.toAPIWatch(stored)
-		}
-	}
-	return api.Watch{}, errors.New("watch id collision, try again")
-}
-
-// insertWatch stores w, prepared from spec, as an API watch under a fresh
-// ID, due now.
-func (d *Daemon) insertWatch(ctx context.Context, spec api.WatchSpec, w store.Watch) (api.Watch, error) {
-	now := d.now()
-	w.Origin, w.NextPollAt, w.CreatedAt = store.OriginAPI, now, now
-	// A second collision of 128 random bits is not a real event, so two tries
-	// are enough and a failure is loud.
-	for range 2 {
-		spec.ID = newID()
-		raw, err := json.Marshal(spec)
-		if err != nil {
-			return api.Watch{}, err
-		}
-		w.ID, w.Spec = spec.ID, raw
-		ok, err := d.store.InsertWatch(ctx, w)
-		if err != nil {
-			return api.Watch{}, err
-		}
-		if ok {
-			signal(d.pollWake)
 			stored, err := d.store.Watch(ctx, w.ID)
 			if err != nil {
 				return api.Watch{}, err
@@ -664,6 +797,7 @@ func (d *Daemon) Serve(ctx context.Context) error {
 
 func (d *Daemon) pollLoop(ctx context.Context) {
 	for {
+		d.expireDueWatches(ctx)
 		due, err := d.store.ClaimDuePolls(ctx, d.now())
 		if err != nil && ctx.Err() == nil {
 			d.log.Error("claim polls", "err", err)
@@ -684,8 +818,12 @@ func (d *Daemon) pollLoop(ctx context.Context) {
 			}
 		}
 		wait := time.Hour
+		now := d.now()
 		if at, ok, err := d.store.NextPollAt(ctx); err == nil && ok {
-			wait = max(at.Sub(d.now()), 0) + time.Millisecond
+			wait = min(wait, max(at.Sub(now), 0)+time.Millisecond)
+		}
+		if at, ok, err := d.store.NextExpiryAt(ctx); err == nil && ok {
+			wait = min(wait, max(at.Sub(now), 0)+time.Millisecond)
 		}
 		timer := time.NewTimer(wait)
 		select {
@@ -697,6 +835,38 @@ func (d *Daemon) pollLoop(ctx context.Context) {
 		}
 		timer.Stop()
 	}
+}
+
+func (d *Daemon) expireDueWatches(ctx context.Context) {
+	expired, err := d.store.ExpireWatches(ctx, time.Time{}, func(w store.Watch) (store.ExpireResolution, error) {
+		var spec api.WatchSpec
+		if err := json.Unmarshal(w.Spec, &spec); err != nil {
+			return store.ExpireResolution{}, err
+		}
+		targets, webhookTarget, webhook, err := watchDelivery(spec)
+		if err != nil {
+			return store.ExpireResolution{}, err
+		}
+		return store.ExpireResolution{Targets: targets, Args: spec.Args, WebhookTarget: webhookTarget, Webhook: webhook}, nil
+	})
+	if err != nil {
+		if ctx.Err() == nil {
+			d.log.Error("expire watches", "err", err)
+		}
+		return
+	}
+	if len(expired) == 0 {
+		return
+	}
+	d.mu.Lock()
+	for _, w := range expired {
+		delete(d.pollers, w.ID)
+	}
+	d.mu.Unlock()
+	for _, w := range expired {
+		d.log.Info("watch expired", "watch", w.ID, "subject", w.Subject, "ref", w.Ref)
+	}
+	d.outbox.Notify()
 }
 
 // poll polls w, and again right away if it came due while polling (a fold
@@ -733,6 +903,10 @@ func (d *Daemon) pollWatch(ctx context.Context, k Kind, base *source.Cache, curs
 // and succeeded.
 func (d *Daemon) pollOnce(ctx context.Context, w store.Watch, p *poller) bool {
 	started := d.now()
+	if !w.ExpiresAt.IsZero() && !started.Before(w.ExpiresAt) {
+		signal(d.pollWake)
+		return false
+	}
 	if !p.ready {
 		var spec api.WatchSpec
 		if err := json.Unmarshal(w.Spec, &spec); err != nil {
@@ -773,9 +947,14 @@ func (d *Daemon) pollOnce(ctx context.Context, w store.Watch, p *poller) bool {
 	}
 	batch := store.Batch{Poll: w.ID}
 	if changed {
+		targets, webhookTarget, webhook, err := watchDelivery(spec)
+		if err != nil {
+			d.recordPollFailure(ctx, w, spec, started, err, true)
+			return false
+		}
 		batch.Updates = []store.Update{{
-			Stream: stream, Subject: w.Subject, WatchID: w.ID,
-			Targets: []string{spec.Target}, Args: spec.Args, Cursor: nextCursor,
+			Stream: stream, Subject: w.Subject, WatchID: w.ID, WatchRef: w.Ref,
+			Targets: targets, Args: spec.Args, WebhookTarget: webhookTarget, Webhook: webhook, Cursor: nextCursor,
 			Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
 				return evaluateWatch(k, prev, obs, policy, started)
 			},
@@ -796,6 +975,9 @@ func (d *Daemon) pollOnce(ctx context.Context, w store.Watch, p *poller) bool {
 		delete(d.pollers, w.ID)
 	}
 	d.mu.Unlock()
+	if !res.Active && !w.ExpiresAt.IsZero() && !d.now().Before(w.ExpiresAt) {
+		signal(d.pollWake)
+	}
 	if res.Transitions > 0 {
 		d.log.Info("transition", "watch", w.ID, "subject", w.Subject)
 		d.outbox.Notify()
@@ -839,6 +1021,9 @@ func (d *Daemon) recordRateLimit(ctx context.Context, w store.Watch, started, af
 	if err := d.store.RecordPoll(ctx, w.ID, started, after, pollErr.Error()); err != nil && ctx.Err() == nil {
 		d.log.Error("record poll", "watch", w.ID, "err", err)
 	}
+	if !w.ExpiresAt.IsZero() && !d.now().Before(w.ExpiresAt) {
+		signal(d.pollWake)
+	}
 }
 
 func (d *Daemon) recordPollFailure(ctx context.Context, w store.Watch, spec api.WatchSpec, started time.Time, pollErr error, permanent bool) {
@@ -847,25 +1032,27 @@ func (d *Daemon) recordPollFailure(ctx context.Context, w store.Watch, spec api.
 	}
 	msg := redact.Secrets(pollErr.Error())
 	d.log.Warn("poll failed", "watch", w.ID, "subject", w.Subject, "err", msg)
-	var targets []string
-	if spec.Target != "" {
-		targets = []string{spec.Target}
-	}
+	targets, webhookTarget, webhook, _ := watchDelivery(spec)
 	emitted, err := d.store.RecordPollFailure(ctx, store.PollFailure{
-		WatchID:   w.ID,
-		Subject:   w.Subject,
-		Started:   started,
-		Now:       d.now(),
-		ErrMsg:    msg,
-		Permanent: permanent,
-		Threshold: cmp.Or(d.opts.TransientFailureThreshold, DefaultTransientFailureThreshold),
-		Backoff:   d.pollBackoff,
-		Targets:   targets,
-		Args:      spec.Args,
+		WatchID:       w.ID,
+		WatchRef:      w.Ref,
+		Subject:       w.Subject,
+		Started:       started,
+		ErrMsg:        msg,
+		Permanent:     permanent,
+		Threshold:     cmp.Or(d.opts.TransientFailureThreshold, DefaultTransientFailureThreshold),
+		Backoff:       d.pollBackoff,
+		Targets:       targets,
+		Args:          spec.Args,
+		WebhookTarget: webhookTarget,
+		Webhook:       webhook,
 	})
 	if err != nil && ctx.Err() == nil {
 		d.log.Error("record poll", "watch", w.ID, "err", err)
 		return
+	}
+	if !w.ExpiresAt.IsZero() && !d.now().Before(w.ExpiresAt) {
+		signal(d.pollWake)
 	}
 	if emitted {
 		d.log.Warn("poll error wake", "watch", w.ID, "subject", w.Subject, "err", msg)

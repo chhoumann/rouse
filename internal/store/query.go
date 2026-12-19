@@ -12,6 +12,7 @@ type Event struct {
 	Stream     string
 	Subject    string
 	WatchID    string
+	WatchRef   string
 	Route      string
 	Kind       string
 	Summary    string
@@ -21,7 +22,7 @@ type Event struct {
 
 // Events lists events newest first, optionally only those for subject.
 func (s *Store) Events(ctx context.Context, subject string, limit int) ([]Event, error) {
-	query, args := `SELECT id, stream, subject, watch_id, route, kind, summary, transition, created_at FROM events`, []any{}
+	query, args := `SELECT id, stream, subject, watch_id, watch_ref, route, kind, summary, transition, created_at FROM events`, []any{}
 	if subject != "" {
 		query, args = query+` WHERE subject = ?`, append(args, subject)
 	}
@@ -35,7 +36,7 @@ func (s *Store) Events(ctx context.Context, subject string, limit int) ([]Event,
 		var e Event
 		var tr string
 		var created int64
-		if err := rows.Scan(&e.ID, &e.Stream, &e.Subject, &e.WatchID, &e.Route, &e.Kind, &e.Summary, &tr, &created); err != nil {
+		if err := rows.Scan(&e.ID, &e.Stream, &e.Subject, &e.WatchID, &e.WatchRef, &e.Route, &e.Kind, &e.Summary, &tr, &created); err != nil {
 			return nil, err
 		}
 		e.Transition, e.CreatedAt = json.RawMessage(tr), fromMS(created)

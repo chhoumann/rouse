@@ -257,7 +257,16 @@ func TestClientTypedMethods(t *testing.T) {
 	})
 	mux.HandleFunc("GET /api/v1/watches", func(w http.ResponseWriter, r *http.Request) {
 		checkAuth(r)
+		if ref := r.URL.Query().Get("ref"); ref != "" {
+			json.NewEncoder(w).Encode([]Watch{{ID: "w_ref", Ref: ref}})
+			return
+		}
 		json.NewEncoder(w).Encode([]Watch{{ID: "w_1"}, {ID: "w_2"}})
+	})
+	mux.HandleFunc("DELETE /api/v1/watches", func(w http.ResponseWriter, r *http.Request) {
+		checkAuth(r)
+		ref := r.URL.Query().Get("ref")
+		json.NewEncoder(w).Encode(CancelByRefResult{Ref: ref, Cancelled: 2, IDs: []string{"w_a", "w_b"}})
 	})
 	var gotWatchEscapedPath string
 	mux.HandleFunc("GET /api/v1/watches/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -324,6 +333,14 @@ func TestClientTypedMethods(t *testing.T) {
 	ws, err := c.Watches(ctx)
 	if err != nil || len(ws) != 2 || ws[0].ID != "w_1" {
 		t.Fatalf("Watches = %+v, %v", ws, err)
+	}
+	byRef, err := c.WatchesByRef(ctx, "job-9")
+	if err != nil || len(byRef) != 1 || byRef[0].Ref != "job-9" {
+		t.Fatalf("WatchesByRef = %+v, %v", byRef, err)
+	}
+	cancelled, err := c.DeleteWatchByRef(ctx, "job-9")
+	if err != nil || cancelled.Ref != "job-9" || cancelled.Cancelled != 2 || len(cancelled.IDs) != 2 {
+		t.Fatalf("DeleteWatchByRef = %+v, %v", cancelled, err)
 	}
 
 	got, err := c.Watch(ctx, "w/special")

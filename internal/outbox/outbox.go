@@ -4,6 +4,8 @@ package outbox
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
@@ -51,9 +53,16 @@ func (w *Worker) log() *slog.Logger {
 }
 
 func (w *Worker) targetNames() []string {
-	names := make([]string, 0, len(w.Targets))
+	names := make([]string, 0, len(w.Targets)+1)
+	hasInline := false
 	for name := range w.Targets {
+		if name == target.InlineWebhookName {
+			hasInline = true
+		}
 		names = append(names, name)
+	}
+	if !hasInline {
+		names = append(names, target.InlineWebhookName)
 	}
 	slices.Sort(names)
 	return names
@@ -61,12 +70,15 @@ func (w *Worker) targetNames() []string {
 
 func (w *Worker) initChansLocked() {
 	if w.wakeCh == nil {
-		w.wakeCh = make(map[string]chan struct{}, len(w.Targets))
+		w.wakeCh = make(map[string]chan struct{}, len(w.Targets)+1)
 	}
 	for name := range w.Targets {
 		if w.wakeCh[name] == nil {
 			w.wakeCh[name] = make(chan struct{}, 1)
 		}
+	}
+	if w.wakeCh[target.InlineWebhookName] == nil {
+		w.wakeCh[target.InlineWebhookName] = make(chan struct{}, 1)
 	}
 	if w.unknownCh == nil {
 		w.unknownCh = make(chan struct{}, 1)
@@ -167,11 +179,18 @@ func (w *Worker) runTarget(ctx context.Context, name string, wake <-chan struct{
 // DeliverOne claims and delivers one group of rows for targetName. It reports
 // whether anything was claimed.
 func (w *Worker) DeliverOne(ctx context.Context, targetName string) (bool, error) {
+	isInline := targetName == target.InlineWebhookName
 	t := w.Targets[targetName]
-	if t == nil {
+	if t == nil && !isInline {
 		return false, nil
 	}
-	claim, err := w.Store.Claim(ctx, targetName, w.now(), t.Coalesce)
+	coalesce := false
+	maxAttempts := target.DefaultMaxAttempts
+	if t != nil {
+		coalesce = t.Coalesce && !isInline
+		maxAttempts = t.MaxAttempts
+	}
+	claim, err := w.Store.Claim(ctx, targetName, w.now(), coalesce)
 	if err != nil || claim == nil {
 		return false, err
 	}
@@ -179,7 +198,23 @@ func (w *Worker) DeliverOne(ctx context.Context, targetName string) (bool, error
 	last := claim.Rows[len(claim.Rows)-1]
 	env, err := envelope(claim.Rows)
 	if err == nil {
-		err = t.Deliver(ctx, env)
+		if isInline {
+			if len(last.Webhook) == 0 {
+				err = errors.New("inline webhook row missing webhook spec")
+			} else {
+				var spec target.WebhookSpec
+				if err = json.Unmarshal(last.Webhook, &spec); err == nil {
+					err = target.DeliverWebhook(ctx, spec, env)
+				}
+			}
+		} else if len(last.Webhook) > 0 {
+			var spec target.WebhookSpec
+			if err = json.Unmarshal(last.Webhook, &spec); err == nil {
+				err = t.DeliverWithSpec(ctx, spec, env)
+			}
+		} else {
+			err = t.Deliver(ctx, env)
+		}
 	}
 	if err != nil {
 		if ctx.Err() != nil {
@@ -190,10 +225,10 @@ func (w *Worker) DeliverOne(ctx context.Context, targetName string) (bool, error
 		for _, r := range claim.Rows {
 			attempts = max(attempts, r.Attempts)
 		}
-		w.log().Warn("delivery failed", "target", t.Name, "subject", last.Subject, "event", last.EventID, "attempt", attempts, "err", err)
-		return true, w.Store.Failed(recordCtx, claim, w.now().Add(w.backoff(attempts)), t.MaxAttempts, err.Error())
+		w.log().Warn("delivery failed", "target", targetName, "subject", last.Subject, "event", last.EventID, "attempt", attempts, "err", err)
+		return true, w.Store.Failed(recordCtx, claim, w.now().Add(w.backoff(attempts)), maxAttempts, err.Error())
 	}
-	w.log().Info("delivered", "target", t.Name, "subject", last.Subject, "event", last.EventID, "count", len(claim.Rows))
+	w.log().Info("delivered", "target", targetName, "subject", last.Subject, "event", last.EventID, "count", len(claim.Rows))
 	return true, w.Store.Delivered(recordCtx, claim, w.now())
 }
 
@@ -220,7 +255,7 @@ func (w *Worker) backoff(attempt int) time.Duration {
 func envelope(rows []store.OutboxRow) (target.Envelope, error) {
 	last := rows[len(rows)-1]
 	env := target.Envelope{
-		EventID: last.EventID, Subject: last.Subject, WatchID: last.WatchID, Route: last.Route,
+		EventID: last.EventID, Subject: last.Subject, WatchID: last.WatchID, Ref: last.WatchRef, Route: last.Route,
 		Target: last.Target, Args: last.Args, Summary: last.Summary, Count: len(rows),
 	}
 	if err := transition.Decode(last.Transition, &env.Transition); err != nil {

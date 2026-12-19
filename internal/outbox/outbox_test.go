@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -423,5 +424,120 @@ func TestZeroValueWorkerIsSafe(t *testing.T) {
 	}
 	if rec.count() != 1 {
 		t.Fatalf("got %d deliveries, want 1", rec.count())
+	}
+}
+
+func TestInlineWebhookRetriesWithDeterministicIdempotencyAndRuntimeSecretResolution(t *testing.T) {
+	secFile := filepath.Join(t.TempDir(), "token.txt")
+	if err := os.WriteFile(secFile, []byte("initial-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var attempts []struct {
+		auth   string
+		idem   string
+		bodyID string
+	}
+	failFirst := true
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var doc map[string]any
+		json.Unmarshal(body, &doc)
+		mu.Lock()
+		attempts = append(attempts, struct {
+			auth   string
+			idem   string
+			bodyID string
+		}{
+			auth:   r.Header.Get("Authorization"),
+			idem:   r.Header.Get("Idempotency-Key"),
+			bodyID: doc["delivery_id"].(string),
+		})
+		fail := failFirst
+		failFirst = false
+		mu.Unlock()
+		if fail {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	s, err := store.Open(filepath.Join(t.TempDir(), "rouse.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	specBytes, err := json.Marshal(target.WebhookSpec{
+		URL:    srv.URL + "/callback",
+		Bearer: "file:" + secFile,
+		Body:   json.RawMessage(`{"delivery_id":"{{delivery_id}}","ref":"{{ref}}","kind":"{{kind}}"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	if ok, err := s.InsertWatch(ctx, store.Watch{
+		ID: "w_cb", Subject: "http.json:https://example.com/item", Ref: "corr-77",
+		Spec: json.RawMessage(`{}`), Origin: store.OriginAPI, Interval: time.Minute, NextPollAt: now, CreatedAt: now,
+	}); err != nil || !ok {
+		t.Fatalf("InsertWatch: ok=%v err=%v", ok, err)
+	}
+	if _, err := s.Apply(ctx, now, store.Batch{Updates: []store.Update{{
+		Stream:        store.WatchStream("w_cb"),
+		Subject:       "http.json:https://example.com/item",
+		WatchID:       "w_cb",
+		WatchRef:      "corr-77",
+		Targets:       []string{target.InlineWebhookName},
+		WebhookTarget: target.InlineWebhookName,
+		Webhook:       specBytes,
+		Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
+			return transition.Evaluate(prev, transition.Observation{"status": "done"}, emitInitialPolicy, now)
+		},
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+
+	w := &Worker{
+		Store: s, Targets: map[string]*target.Target{},
+		Now: func() time.Time { return now }, BackoffBase: time.Second, BackoffMax: time.Minute,
+		Log: slog.New(slog.DiscardHandler),
+	}
+	// First attempt gets 503.
+	if ok, err := w.DeliverOne(ctx, target.InlineWebhookName); !ok || err != nil {
+		t.Fatalf("attempt 1: ok=%v err=%v", ok, err)
+	}
+	// Rotate secret on disk before retry to prove secret is resolved at delivery time.
+	if err := os.WriteFile(secFile, []byte("rotated-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	next, ok, err := s.NextAttemptAt(ctx, target.InlineWebhookName)
+	if err != nil || !ok {
+		t.Fatalf("NextAttemptAt = %v, %v, %v", next, ok, err)
+	}
+	now = next
+	if ok, err := w.DeliverOne(ctx, target.InlineWebhookName); !ok || err != nil {
+		t.Fatalf("attempt 2: ok=%v err=%v", ok, err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(attempts) != 2 {
+		t.Fatalf("got %d attempts, want 2", len(attempts))
+	}
+	if attempts[0].idem == "" || attempts[0].idem != attempts[1].idem {
+		t.Fatalf("idempotency key drifted across retries: %+v", attempts)
+	}
+	if attempts[0].bodyID != attempts[0].idem || attempts[1].bodyID != attempts[1].idem {
+		t.Fatalf("body delivery_id != Idempotency-Key header: %+v", attempts)
+	}
+	if attempts[0].auth != "Bearer initial-token" || attempts[1].auth != "Bearer rotated-token" {
+		t.Fatalf("secret not resolved at delivery time: %+v", attempts)
+	}
+	if rows, _ := s.Outbox(ctx, store.Delivered, 10); len(rows) != 1 {
+		t.Fatalf("delivered rows = %d, want 1", len(rows))
 	}
 }

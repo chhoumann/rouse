@@ -33,6 +33,7 @@ const (
 	Substantive Kind = "substantive"
 	Noisy       Kind = "noisy"
 	Error       Kind = "error"
+	Expired     Kind = "expired"
 )
 
 type Transition struct {

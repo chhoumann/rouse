@@ -27,6 +27,8 @@ func Summary(subject string, t Transition) string {
 		line += "first observation"
 	case Error:
 		line += "poll error: " + t.Error
+	case Expired:
+		line += "watch expired"
 	default:
 		line += strings.Join(parts, ", ")
 	}

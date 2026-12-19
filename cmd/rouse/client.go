@@ -16,6 +16,7 @@ import (
 
 	"github.com/chhoumann/rouse/internal/api"
 	"github.com/chhoumann/rouse/internal/daemon"
+	"github.com/chhoumann/rouse/internal/target"
 	"github.com/chhoumann/rouse/internal/transition"
 )
 
@@ -24,6 +25,7 @@ type clientCommand func(ctx context.Context, c *api.Client, args []string, out i
 var clientCommands = map[string]clientCommand{
 	"watch":   watch,
 	"list":    list,
+	"show":    show,
 	"unwatch": unwatch,
 	"status":  status,
 	"events":  events,
@@ -70,14 +72,22 @@ func watch(ctx context.Context, c *api.Client, args []string, out io.Writer) err
 	}
 	fs := flag.NewFlagSet("watch "+args[0], flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	var argFlags, noisy, quiet, ignore, completeWhen, fields, headers stringSliceFlag
+	var argFlags, noisy, quiet, ignore, completeWhen, fields, headers, webhookHeaders stringSliceFlag
 	targetName := fs.String("target", "", "")
+	extRef := fs.String("ref", "", "")
+	ttl := fs.String("ttl", "", "")
+	expiresAt := fs.String("expires-at", "", "")
 	interval := fs.String("interval", "", "")
 	maxNoisy := fs.Int("max-noisy-wakes", 0, "")
 	cooldown := fs.String("cooldown", "", "")
 	emitInitial := fs.Bool("emit-initial", false, "")
 	onceDone := fs.Bool("once-done", false, "")
 	noVerify := fs.Bool("no-verify", false, "")
+	webhookTarget := fs.String("webhook-target", "", "")
+	webhookURL := fs.String("webhook-url", "", "")
+	webhookMethod := fs.String("webhook-method", "", "")
+	webhookBody := fs.String("webhook-body", "", "")
+	webhookExpireBody := fs.String("webhook-expire-body", "", "")
 	asJSON := fs.Bool("json", false, "")
 	fs.Var(&argFlags, "arg", "")
 	fs.Var(&noisy, "noisy", "")
@@ -86,18 +96,72 @@ func watch(ctx context.Context, c *api.Client, args []string, out io.Writer) err
 	fs.Var(&completeWhen, "complete-when", "")
 	fs.Var(&fields, "field", "")
 	fs.Var(&headers, "header", "")
+	fs.Var(&webhookHeaders, "webhook-header", "")
 	pos, err := parseFlags(fs, args[1:], 1)
 	if err != nil {
 		return err
 	}
-	if *targetName == "" {
-		return usagef("watch: --target is required")
+	hasWebhookSink := *webhookTarget != "" || *webhookURL != ""
+	if *targetName == "" && !hasWebhookSink {
+		return usagef("watch: --target, --webhook-target, or --webhook-url is required")
+	}
+	hasWebhookOpt := *webhookMethod != "" || len(webhookHeaders) > 0 || *webhookBody != "" || *webhookExpireBody != ""
+	if !hasWebhookSink && hasWebhookOpt {
+		return usagef("watch: --webhook-* options require --webhook-target or --webhook-url")
+	}
+	if *targetName != "" && *targetName == *webhookTarget {
+		return usagef("watch: --target and --webhook-target cannot both be %q", *targetName)
+	}
+	if *ttl != "" && *expiresAt != "" {
+		return usagef("watch: set --ttl or --expires-at, not both")
+	}
+	if *ttl != "" {
+		if d, err := time.ParseDuration(*ttl); err != nil || d <= 0 {
+			return usagef("--ttl: want a positive duration, got %q", *ttl)
+		}
+	}
+	if *expiresAt != "" {
+		if _, err := time.Parse(time.RFC3339Nano, *expiresAt); err != nil {
+			return usagef("--expires-at: want an RFC3339 timestamp, got %q", *expiresAt)
+		}
 	}
 	if kind != "http.json" && (len(fields) > 0 || len(headers) > 0) {
 		return usagef("watch %s: --field and --header apply only to watch http", args[0])
 	}
 
-	spec := api.WatchSpec{Kind: kind, Ref: pos[0], Target: *targetName, Interval: *interval, OnceDone: *onceDone}
+	spec := api.WatchSpec{
+		Kind:        kind,
+		Ref:         pos[0],
+		ExternalRef: *extRef,
+		Target:      *targetName,
+		Interval:    *interval,
+		TTL:         *ttl,
+		ExpiresAt:   *expiresAt,
+		OnceDone:    *onceDone,
+	}
+	if hasWebhookSink {
+		wb := &target.WebhookSpec{
+			Target: *webhookTarget,
+			URL:    *webhookURL,
+			Method: *webhookMethod,
+		}
+		if wb.Headers, err = pairs(webhookHeaders, ":"); err != nil {
+			return usagef("--webhook-header: %v", err)
+		}
+		if *webhookBody != "" {
+			if !json.Valid([]byte(*webhookBody)) {
+				return usagef("--webhook-body: must be valid JSON")
+			}
+			wb.Body = json.RawMessage(*webhookBody)
+		}
+		if *webhookExpireBody != "" {
+			if !json.Valid([]byte(*webhookExpireBody)) {
+				return usagef("--webhook-expire-body: must be valid JSON")
+			}
+			wb.ExpireBody = json.RawMessage(*webhookExpireBody)
+		}
+		spec.Webhook = wb
+	}
 	if spec.Args, err = pairs(argFlags, "="); err != nil {
 		return usagef("--arg: %v", err)
 	}
@@ -167,8 +231,36 @@ func watch(ctx context.Context, c *api.Client, args []string, out io.Writer) err
 	if every == "" {
 		every = formatInterval(api.DefaultInterval)
 	}
-	fmt.Fprintf(out, "%s watching %s -> %s every %s\n", w.ID, w.Subject, w.Spec.Target, every)
+	fmt.Fprintf(out, "%s watching %s -> %s every %s", w.ID, w.Subject, watchTargetLabel(w.Spec), every)
+	if w.Ref != "" {
+		fmt.Fprintf(out, " ref=%s", w.Ref)
+	}
+	if !w.ExpiresAt.IsZero() {
+		fmt.Fprintf(out, " expires=%s", w.ExpiresAt.UTC().Format(time.RFC3339))
+	}
+	fmt.Fprintln(out)
 	return nil
+}
+
+func watchTargetLabel(spec api.WatchSpec) string {
+	var parts []string
+	if spec.Target != "" {
+		parts = append(parts, spec.Target)
+	}
+	if spec.Webhook != nil {
+		switch {
+		case spec.Webhook.Target != "" && spec.Webhook.URL != "":
+			parts = append(parts, spec.Webhook.Target+"("+spec.Webhook.URL+")")
+		case spec.Webhook.Target != "":
+			parts = append(parts, spec.Webhook.Target)
+		default:
+			parts = append(parts, "webhook("+spec.Webhook.URL+")")
+		}
+	}
+	if len(parts) == 0 {
+		return "-"
+	}
+	return strings.Join(parts, ",")
 }
 
 func pairs(list []string, sep string) (map[string]string, error) {
@@ -194,10 +286,19 @@ func jsonFlag(name string) (*flag.FlagSet, *bool) {
 
 func list(ctx context.Context, c *api.Client, args []string, out io.Writer) error {
 	fs, asJSON := jsonFlag("list")
+	ref := fs.String("ref", "", "")
 	if _, err := parseFlags(fs, args, 0); err != nil {
 		return err
 	}
-	watches, err := c.Watches(ctx)
+	var (
+		watches []api.Watch
+		err     error
+	)
+	if *ref != "" {
+		watches, err = c.WatchesByRef(ctx, *ref)
+	} else {
+		watches, err = c.Watches(ctx)
+	}
 	if err != nil {
 		return err
 	}
@@ -208,11 +309,84 @@ func list(ctx context.Context, c *api.Client, args []string, out io.Writer) erro
 		fmt.Fprintln(out, "no watches")
 		return nil
 	}
-	tw := table(out, "ID", "STATUS", "SUBJECT", "TARGET", "LAST POLL", "ERROR")
+	tw := table(out, "ID", "STATUS", "SUBJECT", "TARGET", "REF", "EXPIRES", "LAST POLL", "ERROR")
 	for _, w := range watches {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", w.ID, w.Status, w.Subject, w.Spec.Target, ago(w.LastPollAt), w.LastError)
+		refCell := w.Ref
+		if refCell == "" {
+			refCell = "-"
+		}
+		expCell := "-"
+		if !w.ExpiresAt.IsZero() {
+			expCell = w.ExpiresAt.UTC().Format(time.RFC3339)
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			w.ID, w.Status, w.Subject, watchTargetLabel(w.Spec), refCell, expCell, ago(w.LastPollAt), w.LastError)
 	}
 	return tw.Flush()
+}
+
+func show(ctx context.Context, c *api.Client, args []string, out io.Writer) error {
+	fs, asJSON := jsonFlag("show")
+	pos, err := parseFlags(fs, args, 1)
+	if err != nil {
+		return err
+	}
+	w, err := c.Watch(ctx, pos[0])
+	if err != nil {
+		if api.IsNotFound(err) {
+			return fmt.Errorf("no watch %s", pos[0])
+		}
+		return err
+	}
+	if *asJSON {
+		return printJSON(out, w)
+	}
+	fmt.Fprintf(out, "id          %s\n", w.ID)
+	fmt.Fprintf(out, "status      %s\n", w.Status)
+	fmt.Fprintf(out, "subject     %s\n", w.Subject)
+	fmt.Fprintf(out, "origin      %s\n", w.Origin)
+	if w.Ref != "" {
+		fmt.Fprintf(out, "ref         %s\n", w.Ref)
+	}
+	if w.Spec.Target != "" {
+		fmt.Fprintf(out, "target      %s\n", w.Spec.Target)
+	}
+	if w.Spec.Webhook != nil {
+		switch {
+		case w.Spec.Webhook.Target != "" && w.Spec.Webhook.URL != "":
+			if w.Spec.Webhook.Method != "" {
+				fmt.Fprintf(out, "webhook     %s %s %s\n", w.Spec.Webhook.Target, w.Spec.Webhook.Method, w.Spec.Webhook.URL)
+			} else {
+				fmt.Fprintf(out, "webhook     %s %s\n", w.Spec.Webhook.Target, w.Spec.Webhook.URL)
+			}
+		case w.Spec.Webhook.Target != "":
+			if w.Spec.Webhook.Method != "" {
+				fmt.Fprintf(out, "webhook     %s %s\n", w.Spec.Webhook.Target, w.Spec.Webhook.Method)
+			} else {
+				fmt.Fprintf(out, "webhook     %s\n", w.Spec.Webhook.Target)
+			}
+		default:
+			method := w.Spec.Webhook.Method
+			if method == "" {
+				method = http.MethodPost
+			}
+			fmt.Fprintf(out, "webhook     %s %s\n", method, w.Spec.Webhook.URL)
+		}
+	}
+	if !w.ExpiresAt.IsZero() {
+		fmt.Fprintf(out, "expires_at  %s\n", w.ExpiresAt.UTC().Format(time.RFC3339))
+	}
+	every := w.Spec.Interval
+	if every == "" {
+		every = formatInterval(api.DefaultInterval)
+	}
+	fmt.Fprintf(out, "interval    %s\n", every)
+	fmt.Fprintf(out, "last_poll   %s\n", ago(w.LastPollAt))
+	if w.LastError != "" {
+		fmt.Fprintf(out, "last_error  %s\n", w.LastError)
+	}
+	fmt.Fprintf(out, "created_at  %s\n", w.CreatedAt.UTC().Format(time.RFC3339))
+	return nil
 }
 
 type deleteWatchResult struct {
@@ -227,12 +401,50 @@ type retryOutboxResult struct {
 
 func unwatch(ctx context.Context, c *api.Client, args []string, out io.Writer) error {
 	fs, asJSON := jsonFlag("unwatch")
-	pos, err := parseFlags(fs, args, 1)
+	ref := fs.String("ref", "", "")
+	ifExists := fs.Bool("if-exists", false, "")
+	pos, err := parseFlagsRange(fs, args, 0, 1)
 	if err != nil {
 		return err
 	}
+	visited := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+	if visited["ref"] {
+		if len(pos) > 0 {
+			return usagef("unwatch: cannot combine --ref with a watch id")
+		}
+		if *ref == "" {
+			return usagef("unwatch: --ref must not be empty")
+		}
+		res, err := c.DeleteWatchByRef(ctx, *ref)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return printJSON(out, res)
+		}
+		switch res.Cancelled {
+		case 0:
+			fmt.Fprintf(out, "no active watches for ref %s\n", res.Ref)
+		case 1:
+			fmt.Fprintf(out, "cancelled 1 watch for ref %s (%s)\n", res.Ref, res.IDs[0])
+		default:
+			fmt.Fprintf(out, "cancelled %d watches for ref %s (%s)\n", res.Cancelled, res.Ref, strings.Join(res.IDs, ", "))
+		}
+		return nil
+	}
+	if len(pos) != 1 {
+		return usagef("unwatch: want <id> or --ref <key>")
+	}
 	if err := c.DeleteWatch(ctx, pos[0]); err != nil {
 		if api.IsNotFound(err) {
+			if *ifExists {
+				if *asJSON {
+					return printJSON(out, deleteWatchResult{ID: pos[0], Removed: false})
+				}
+				fmt.Fprintf(out, "already absent %s\n", pos[0])
+				return nil
+			}
 			return fmt.Errorf("no watch %s", pos[0])
 		}
 		return err
@@ -266,7 +478,7 @@ func status(ctx context.Context, c *api.Client, args []string, out io.Writer) er
 	}
 	fmt.Fprintf(out, "targets  %s\n", strings.Join(s.Targets, ", "))
 	fmt.Fprintf(out, "routes   %d\n", s.Routes)
-	fmt.Fprintf(out, "watches  %d active, %d completed\n", s.Watches["active"], s.Watches["completed"])
+	fmt.Fprintf(out, "watches  %d active, %d completed, %d expired\n", s.Watches["active"], s.Watches["completed"], s.Watches["expired"])
 	fmt.Fprintf(out, "outbox   %d pending, %d delivering, %d delivered, %d dead\n",
 		s.Outbox["pending"], s.Outbox["delivering"], s.Outbox["delivered"], s.Outbox["dead"])
 	fmt.Fprintf(out, "events   %d\n", s.Events)

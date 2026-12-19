@@ -25,15 +25,18 @@ type Batch struct {
 }
 
 type Update struct {
-	Stream  string
-	Subject string
-	WatchID string // set for watches; the update is dropped if the watch is no longer active
-	Route   string
+	Stream   string
+	Subject  string
+	WatchID  string // set for watches; the update is dropped if the watch is no longer active or has expired
+	WatchRef string // external correlation key (--ref) carried into events and outbound envelopes
+	Route    string
 	// Fold makes active watches on Subject poll now in place of evaluating
 	// this update. With no such watch, the update evaluates as usual.
-	Fold    bool
-	Targets []string
-	Args    map[string]string
+	Fold          bool
+	Targets       []string
+	Args          map[string]string
+	WebhookTarget string          // target name in Targets that receives Webhook JSON
+	Webhook       json.RawMessage // serialized WebhookSpec for WebhookTarget
 	// Cursor, when non-empty, replaces the stream's persisted cursor atomically
 	// alongside the snapshot update. Empty preserves the prior cursor (or "{}"
 	// for a new snapshot row).
@@ -51,11 +54,13 @@ type Applied struct {
 // Apply commits a batch in one transaction: the dedupe record, every
 // snapshot, audit event and outbox row, and the poll bookkeeping. For a
 // delivery seen before, it only counts the duplicate and returns ErrDuplicate.
-// Its now is the batch's observation time, and for a poll, when it started.
+// Its now is the batch's observation time (for a poll, when it started);
+// expiry checks sample s.now() inside the serialized transaction after BeginTx.
 func (s *Store) Apply(ctx context.Context, now time.Time, b Batch) (Applied, error) {
 	var out Applied
 	duplicate := false
 	err := s.tx(ctx, func(tx *sql.Tx) error {
+		commitAt := s.now()
 		if b.DeliveryID != "" {
 			res, err := tx.ExecContext(ctx, `INSERT INTO seen_deliveries (route, delivery_id, seen_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING`,
 				b.Route, b.DeliveryID, ms(now))
@@ -73,8 +78,14 @@ func (s *Store) Apply(ctx context.Context, now time.Time, b Batch) (Applied, err
 				return err
 			}
 		}
+		if b.Poll != "" {
+			active, err := watchActiveAndUnexpired(ctx, tx, b.Poll, commitAt)
+			if err != nil || !active {
+				return err
+			}
+		}
 		for _, u := range b.Updates {
-			if err := applyUpdate(ctx, tx, now, u, &out); err != nil {
+			if err := applyUpdate(ctx, tx, now, commitAt, u, &out); err != nil {
 				return err
 			}
 		}
@@ -124,9 +135,31 @@ func watchStatus(ctx context.Context, tx *sql.Tx, id string) (string, error) {
 	return status, err
 }
 
-func applyUpdate(ctx context.Context, tx *sql.Tx, now time.Time, u Update, out *Applied) error {
+// watchActiveAndUnexpired reports whether watch id exists, is active, and has
+// not reached its expires_at deadline at now.
+func watchActiveAndUnexpired(ctx context.Context, tx *sql.Tx, id string, now time.Time) (bool, error) {
+	var status string
+	var expiresMS int64
+	err := tx.QueryRowContext(ctx, `SELECT status, expires_at FROM watches WHERE id = ?`, id).Scan(&status, &expiresMS)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if status != Active {
+		return false, nil
+	}
+	if expiresMS > 0 && ms(now) >= expiresMS {
+		return false, nil
+	}
+	return true, nil
+}
+
+func applyUpdate(ctx context.Context, tx *sql.Tx, now, commitAt time.Time, u Update, out *Applied) error {
 	if u.Fold {
-		res, err := tx.ExecContext(ctx, `UPDATE watches SET next_poll_at = ? WHERE subject = ? AND status = ?`, ms(now), u.Subject, Active)
+		commitMS := ms(commitAt)
+		res, err := tx.ExecContext(ctx, `UPDATE watches SET next_poll_at = ? WHERE subject = ? AND status = '`+Active+`' AND (expires_at = 0 OR expires_at > ?)`, ms(now), u.Subject, commitMS)
 		if err != nil {
 			return err
 		}
@@ -136,8 +169,8 @@ func applyUpdate(ctx context.Context, tx *sql.Tx, now time.Time, u Update, out *
 		}
 	}
 	if u.WatchID != "" {
-		status, err := watchStatus(ctx, tx, u.WatchID)
-		if err != nil || status != Active {
+		active, err := watchActiveAndUnexpired(ctx, tx, u.WatchID, commitAt)
+		if err != nil || !active {
 			return err
 		}
 	}
@@ -203,9 +236,9 @@ func insertEvent(ctx context.Context, tx *sql.Tx, now time.Time, u Update, t *tr
 		return err
 	}
 	res, err := tx.ExecContext(ctx, `
-		INSERT INTO events (stream, subject, watch_id, route, kind, summary, transition, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		u.Stream, u.Subject, u.WatchID, u.Route, string(t.Kind), transition.Summary(u.Subject, *t), string(body), ms(now))
+		INSERT INTO events (stream, subject, watch_id, watch_ref, route, kind, summary, transition, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		u.Stream, u.Subject, u.WatchID, u.WatchRef, u.Route, string(t.Kind), transition.Summary(u.Subject, *t), string(body), ms(now))
 	if err != nil {
 		return err
 	}
@@ -220,10 +253,14 @@ func insertEvent(ctx context.Context, tx *sql.Tx, now time.Time, u Update, t *tr
 		}
 	}
 	for _, target := range u.Targets {
+		webhook := ""
+		if target == u.WebhookTarget && len(u.Webhook) > 0 {
+			webhook = string(u.Webhook)
+		}
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO outbox (event_id, stream, target, args, status, next_attempt_at, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			eventID, u.Stream, target, string(args), Pending, ms(now), ms(now)); err != nil {
+			INSERT INTO outbox (event_id, stream, target, args, webhook, status, next_attempt_at, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			eventID, u.Stream, target, string(args), webhook, Pending, ms(now), ms(now)); err != nil {
 			return err
 		}
 	}

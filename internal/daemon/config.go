@@ -31,10 +31,19 @@ type Config struct {
 	// are kept. Default 30d (720h). Set to "0", "0s", or "off" to disable.
 	Retention string `json:"retention"`
 	// Defaults layer under every watch's policy, by kind.
-	Defaults map[string]api.PolicySpec `json:"defaults"`
-	Targets  map[string]target.Config  `json:"targets"`
-	Routes   []RouteConfig             `json:"routes"`
-	Watches  []api.WatchSpec           `json:"watches"`
+	Defaults       map[string]api.PolicySpec `json:"defaults"`
+	Targets        map[string]target.Config  `json:"targets"`
+	InlineWebhooks InlineWebhooksConfig      `json:"inline_webhooks"`
+	Routes         []RouteConfig             `json:"routes"`
+	Watches        []api.WatchSpec           `json:"watches"`
+}
+
+// InlineWebhooksConfig controls whether API watches without a named webhook
+// target may post unauthenticated callbacks to inline URLs. When
+// AllowedURLPrefixes is empty (the default), standalone inline webhooks over
+// the API are rejected.
+type InlineWebhooksConfig struct {
+	AllowedURLPrefixes []string `json:"allowed_url_prefixes"`
 }
 
 // RouteConfig is a webhook route served at POST /hooks/{name}.

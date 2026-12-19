@@ -22,9 +22,11 @@ type OutboxRow struct {
 	Stream        string
 	Subject       string
 	WatchID       string
+	WatchRef      string
 	Route         string
 	Target        string
 	Args          map[string]string
+	Webhook       json.RawMessage
 	Status        string
 	Attempts      int
 	NextAttemptAt time.Time
@@ -35,19 +37,22 @@ type OutboxRow struct {
 	Transition    json.RawMessage
 }
 
-const outboxColumns = `o.id, o.event_id, o.stream, e.subject, e.watch_id, e.route, o.target, o.args, o.status,
+const outboxColumns = `o.id, o.event_id, o.stream, e.subject, e.watch_id, e.watch_ref, e.route, o.target, o.args, o.webhook, o.status,
 	o.attempts, o.next_attempt_at, o.last_error, o.created_at, o.delivered_at, e.summary, e.transition`
 
 func scanOutbox(rows *sql.Rows) (OutboxRow, error) {
 	var r OutboxRow
-	var args, tr string
+	var args, webhook, tr string
 	var next, created, delivered int64
-	err := rows.Scan(&r.ID, &r.EventID, &r.Stream, &r.Subject, &r.WatchID, &r.Route, &r.Target, &args, &r.Status,
+	err := rows.Scan(&r.ID, &r.EventID, &r.Stream, &r.Subject, &r.WatchID, &r.WatchRef, &r.Route, &r.Target, &args, &webhook, &r.Status,
 		&r.Attempts, &next, &r.LastError, &created, &delivered, &r.Summary, &tr)
 	if err != nil {
 		return r, err
 	}
 	r.NextAttemptAt, r.CreatedAt, r.DeliveredAt = fromMS(next), fromMS(created), fromMS(delivered)
+	if webhook != "" {
+		r.Webhook = json.RawMessage(webhook)
+	}
 	r.Transition = json.RawMessage(tr)
 	return r, json.Unmarshal([]byte(args), &r.Args)
 }

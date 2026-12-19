@@ -2889,3 +2889,51 @@ func TestRegistrationVerificationCancelsOnDaemonShutdown(t *testing.T) {
 		t.Fatal("registration succeeded despite daemon shutdown during verification")
 	}
 }
+
+func TestConfigWatchesStaggerOnStartup(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"s":"ok"}`))
+	}))
+	defer srv.Close()
+
+	base := time.Date(2026, 12, 19, 8, 0, 0, 0, time.UTC)
+	opts := quiet()
+	opts.Now = func() time.Time { return base }
+	cfgPath := filepath.Join(t.TempDir(), "rouse.yaml")
+	if err := os.WriteFile(cfgPath, []byte(fmt.Sprintf(`
+targets:
+  a: {type: exec, command: ["true"]}
+watches:
+  - {id: w1, kind: http.json, ref: %s/1, fields: {s: s}, target: a, interval: 5m}
+  - {id: w2, kind: http.json, ref: %s/2, fields: {s: s}, target: a, interval: 5m}
+  - {id: w3, kind: http.json, ref: %s/3, fields: {s: s}, target: a, interval: 5m}
+  - {id: w4, kind: http.json, ref: %s/4, fields: {s: s}, target: a, interval: 5m}
+`, srv.URL, srv.URL, srv.URL, srv.URL)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DB = filepath.Join(t.TempDir(), "rouse.db")
+	d, err := New(cfg, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	seen := map[time.Time]string{}
+	for _, id := range []string{"w1", "w2", "w3", "w4"} {
+		w, err := d.store.Watch(context.Background(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if prev, dup := seen[w.NextPollAt]; dup {
+			t.Fatalf("config watches %s and %s scheduled in lockstep at %v", prev, id, w.NextPollAt)
+		}
+		if d := w.NextPollAt.Sub(base); d < 0 || d >= 5*time.Minute {
+			t.Fatalf("watch %s offset %s outside [0, 5m)", id, d)
+		}
+		seen[w.NextPollAt] = id
+	}
+}

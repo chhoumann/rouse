@@ -1239,3 +1239,211 @@ func TestPruneHistoryDoesNotStarveConcurrentWriters(t *testing.T) {
 		t.Fatalf("counts = %+v, want 0 delivered, %d pending, %d events", counts, wantLive, wantLive)
 	}
 }
+
+func TestReconcileStaggersFreshWatches(t *testing.T) {
+	s := open(t, tempDB(t))
+	const interval = 5 * time.Minute
+	watches := make([]Watch, 4)
+	for i := range watches {
+		watches[i] = Watch{
+			ID:       fmt.Sprintf("repo-%d", i),
+			Subject:  fmt.Sprintf("github.repo:acme/r%d", i),
+			ResetKey: fmt.Sprintf("acme/r%d", i),
+			Spec:     json.RawMessage(`{}`),
+			Interval: interval,
+		}
+	}
+	if err := s.Reconcile(ctx, nil, watches, t0); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []time.Duration{0, 75 * time.Second, 150 * time.Second, 225 * time.Second} {
+		w, err := s.Watch(ctx, watches[i].ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := w.NextPollAt.Sub(t0); got != want {
+			t.Fatalf("watch %s lockstep on reconcile: next_poll_at offset = %s, want %s", w.ID, got, want)
+		}
+	}
+
+	// Re-reconciling unchanged watches preserves their staggered schedules, and
+	// a single newly added watch starts immediately at now.
+	extra := Watch{ID: "repo-4", Subject: "github.repo:acme/r4", ResetKey: "acme/r4", Spec: json.RawMessage(`{}`), Interval: interval}
+	later := t0.Add(10 * time.Second)
+	if err := s.Reconcile(ctx, nil, append(watches, extra), later); err != nil {
+		t.Fatal(err)
+	}
+	if w, _ := s.Watch(ctx, "repo-1"); !w.NextPollAt.Equal(t0.Add(75 * time.Second)) {
+		t.Fatalf("reconcile reset existing watch schedule: got %v, want %v", w.NextPollAt, t0.Add(75*time.Second))
+	}
+	if w, _ := s.Watch(ctx, "repo-4"); !w.NextPollAt.Equal(later) {
+		t.Fatalf("single new watch delayed: got %v, want %v", w.NextPollAt, later)
+	}
+}
+
+func TestClaimDuePollsBreaksLockstep(t *testing.T) {
+	s := open(t, tempDB(t))
+	const interval = 5 * time.Minute
+	for _, id := range []string{"w-d", "w-b", "w-a", "w-c"} {
+		insert(t, s, Watch{
+			ID:         id,
+			Subject:    "github.repo:acme/" + id,
+			Spec:       json.RawMessage(`{}`),
+			Origin:     OriginConfig,
+			Interval:   interval,
+			NextPollAt: t0,
+			CreatedAt:  t0,
+		})
+	}
+
+	due, err := s.ClaimDuePolls(ctx, t0)
+	if err != nil || len(due) != 4 {
+		t.Fatalf("ClaimDuePolls = %d, err %v", len(due), err)
+	}
+	wantOrder := []string{"w-a", "w-b", "w-c", "w-d"}
+	wantOffsets := []time.Duration{
+		interval,
+		interval + 75*time.Second,
+		interval + 150*time.Second,
+		interval + 225*time.Second,
+	}
+	for i, id := range wantOrder {
+		if due[i].ID != id {
+			t.Fatalf("due[%d] = %s, want %s", i, due[i].ID, id)
+		}
+		w, err := s.Watch(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := w.NextPollAt.Sub(t0); got != wantOffsets[i] {
+			t.Fatalf("watch %s still in lockstep after claim: next_poll_at offset = %s, want %s", id, got, wantOffsets[i])
+		}
+	}
+
+	// Next cycle: each watch is claimed alone at its staggered slot and advances
+	// by its exact configured interval without further drift.
+	for i, id := range wantOrder {
+		at := t0.Add(wantOffsets[i])
+		nextDue, err := s.ClaimDuePolls(ctx, at)
+		if err != nil || len(nextDue) != 1 || nextDue[0].ID != id {
+			t.Fatalf("at %v: ClaimDuePolls = %+v (err %v), want single %s", at, nextDue, err, id)
+		}
+		w, _ := s.Watch(ctx, id)
+		if got := w.NextPollAt.Sub(at); got != interval {
+			t.Fatalf("single claim drifted for %s: delta = %s, want %s", id, got, interval)
+		}
+	}
+}
+
+func TestMixedIntervalReconcileAndClaimDoNotStretch(t *testing.T) {
+	const (
+		fastInt = 30 * time.Second
+		slowInt = 6 * time.Hour
+		repoInt = 5 * time.Minute
+	)
+
+	t.Run("reconcile", func(t *testing.T) {
+		s := open(t, tempDB(t))
+		watches := []Watch{
+			{ID: "fast", Subject: "http.json:http://fast", ResetKey: "http://fast", Spec: json.RawMessage(`{}`), Interval: fastInt},
+			{ID: "slow", Subject: "http.json:http://slow", ResetKey: "http://slow", Spec: json.RawMessage(`{}`), Interval: slowInt},
+			{ID: "repo-a", Subject: "github.repo:acme/a", ResetKey: "acme/a", Spec: json.RawMessage(`{}`), Interval: repoInt},
+			{ID: "repo-b", Subject: "github.repo:acme/b", ResetKey: "acme/b", Spec: json.RawMessage(`{}`), Interval: repoInt},
+		}
+		if err := s.Reconcile(ctx, nil, watches, t0); err != nil {
+			t.Fatal(err)
+		}
+
+		// Solo intervals (30s and 6h) start immediately at t0 without stretching
+		// each other; the 2-watch 5m cohort still staggers cleanly.
+		for _, tc := range []struct {
+			id   string
+			want time.Duration
+		}{
+			{"fast", 0},
+			{"slow", 0},
+			{"repo-a", 0},
+			{"repo-b", 150 * time.Second},
+		} {
+			w, err := s.Watch(ctx, tc.id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := w.NextPollAt.Sub(t0); got != tc.want {
+				t.Fatalf("reconcile %s: offset = %s, want %s", tc.id, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("claimMixedInterval", func(t *testing.T) {
+		// Simulate ticks where fast (30s) and slow (6h) repeatedly collide at 0h,
+		// 6h, and 12h: slow must stay on exact 0/6/12h cadence (never 0/9/18h).
+		s := open(t, tempDB(t))
+		for _, w := range []Watch{
+			{ID: "fast", Subject: "http.json:http://fast", Spec: json.RawMessage(`{}`), Origin: OriginConfig, Interval: fastInt, NextPollAt: t0, CreatedAt: t0},
+			{ID: "slow", Subject: "http.json:http://slow", Spec: json.RawMessage(`{}`), Origin: OriginConfig, Interval: slowInt, NextPollAt: t0, CreatedAt: t0},
+		} {
+			insert(t, s, w)
+		}
+		var slowPolls []time.Duration
+		for tick := t0; !tick.After(t0.Add(18 * time.Hour)); tick = tick.Add(fastInt) {
+			due, err := s.ClaimDuePolls(ctx, tick)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, w := range due {
+				if w.ID == "slow" {
+					slowPolls = append(slowPolls, tick.Sub(t0))
+				}
+			}
+		}
+		wantSlow := []time.Duration{0, 6 * time.Hour, 12 * time.Hour, 18 * time.Hour}
+		if len(slowPolls) != len(wantSlow) {
+			t.Fatalf("slow poll times = %v, want %v", slowPolls, wantSlow)
+		}
+		for i := range wantSlow {
+			if slowPolls[i] != wantSlow[i] {
+				t.Fatalf("slow poll[%d] = %s, want %s (all: %v)", i, slowPolls[i], wantSlow[i], slowPolls)
+			}
+		}
+	})
+
+	t.Run("claimOverdueDistinctNextPoll", func(t *testing.T) {
+		// Differently-scheduled overdue watches of the same interval must not
+		// stretch each other on ClaimDuePolls (only identical (next_poll_at, interval)
+		// cohorts stagger).
+		s := open(t, tempDB(t))
+		insert(t, s, Watch{ID: "ov-a", Subject: "x:a", Spec: json.RawMessage(`{}`), Origin: OriginConfig, Interval: repoInt, NextPollAt: t0.Add(-20 * time.Second), CreatedAt: t0})
+		insert(t, s, Watch{ID: "ov-b", Subject: "x:b", Spec: json.RawMessage(`{}`), Origin: OriginConfig, Interval: repoInt, NextPollAt: t0.Add(-5 * time.Second), CreatedAt: t0})
+		if due, err := s.ClaimDuePolls(ctx, t0); err != nil || len(due) != 2 {
+			t.Fatalf("overdue ClaimDuePolls = %d, err %v", len(due), err)
+		}
+		for _, id := range []string{"ov-a", "ov-b"} {
+			w, _ := s.Watch(ctx, id)
+			if got := w.NextPollAt.Sub(t0); got != repoInt {
+				t.Fatalf("differently-scheduled overdue watch %s stretched: delta = %s, want %s", id, got, repoInt)
+			}
+		}
+	})
+}
+
+func TestClaimDuePollsLargeIntervalNoOverflow(t *testing.T) {
+	s := open(t, tempDB(t))
+	// > half of math.MaxInt64 nanoseconds (~200 years): interval + interval/2
+	// overflows int64 if added as a single time.Duration.
+	const huge = time.Duration(200 * 365 * 24 * time.Hour)
+	for _, id := range []string{"huge-a", "huge-b"} {
+		insert(t, s, Watch{ID: id, Subject: "x:" + id, Spec: json.RawMessage(`{}`), Origin: OriginConfig, Interval: huge, NextPollAt: t0, CreatedAt: t0})
+	}
+	if due, err := s.ClaimDuePolls(ctx, t0); err != nil || len(due) != 2 {
+		t.Fatalf("ClaimDuePolls = %d, err %v", len(due), err)
+	}
+	wb, err := s.Watch(ctx, "huge-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := t0.Add(huge).Add(huge / 2)
+	if !wb.NextPollAt.Equal(want) {
+		t.Fatalf("huge-b NextPollAt = %v, want %v (overflowed?)", wb.NextPollAt, want)
+	}
+}

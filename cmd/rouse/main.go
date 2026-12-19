@@ -23,36 +23,53 @@ const usage = `rouse: wake agents on state transitions, not polls.
 
 Usage:
   rouse serve [--config rouse.yaml] [--listen addr] [--unix-socket path] [--db path]
-  rouse watch pr <owner/repo#number> --target <name> [options]
-  rouse watch issue <owner/repo#number> --target <name> [options]
-  rouse watch run <owner/repo#run_id> --target <name> [options]
-  rouse watch repo <owner/repo> --target <name> [options]
-  rouse watch http <url> --field <name=path>... --target <name> [options]
-  rouse list | status | routes [--json]
-  rouse unwatch <id> [--json]
+  rouse watch pr <owner/repo#number> (--target <name> | --webhook-url <url>) [options]
+  rouse watch issue <owner/repo#number> (--target <name> | --webhook-url <url>) [options]
+  rouse watch run <owner/repo#run_id> (--target <name> | --webhook-url <url>) [options]
+  rouse watch repo <owner/repo> (--target <name> | --webhook-url <url>) [options]
+  rouse watch http <url> --field <name=path>... (--target <name> | --webhook-url <url>) [options]
+  rouse list [--ref <key>] [--json]
+  rouse show <id> [--json]
+  rouse status | routes [--json]
+  rouse unwatch <id> [--if-exists] [--json]
+  rouse unwatch --ref <key> [--json]
   rouse events [--subject <subject>] [--limit N] [--json]
   rouse outbox [list] [--status S] [--limit N] [--json]
   rouse outbox retry <id> [--json]
   rouse version | help
 
 Watch options:
-  --arg k=v             value passed to the target (repeatable)
-  --interval 60s        poll interval
-  --max-noisy-wakes 3   noisy-only wakes allowed between substantive changes
-  --noisy f1,f2         fields whose changes are noisy (replaces the kind's default, "" for none)
-  --quiet f1,f2         fields whose changes never wake alone (replaces the kind's default, "" for none)
-  --ignore f.path~re    drop items of list field f, or entries of map field f, whose path
-                        matches re; f.path=v matches v exactly; a map entry has paths
-                        key and value (repeatable)
-  --cooldown 10m        minimum gap between noisy wakes
-  --emit-initial        wake on the first observation too
-  --once-done           stop after the terminal state (merged/closed PR, closed issue, completed run);
-                        a repo has none, so use --complete-when
-  --complete-when f=a,b stop once field f is a or b (repeatable)
-  --field name=path     http: field to extract, a dot path into the response (repeatable)
-  --header 'K: V'       http: request header, sent as written (repeatable)
-  --no-verify           skip the initial poll and register immediately
-  --json                print the API response as JSON
+  --target <name>                 configured target name (may combine with --webhook-url)
+  --arg k=v                       value passed to the target (repeatable)
+  --ref <key>                     external correlation key for lookup, payloads, and cancellation
+  --ttl <duration>                auto-expire watch after duration (mutually exclusive with --expires-at)
+  --expires-at <RFC3339>          auto-expire watch at timestamp (mutually exclusive with --ttl)
+  --interval 60s                  poll interval
+  --max-noisy-wakes 3             noisy-only wakes allowed between substantive changes
+  --noisy f1,f2                   fields whose changes are noisy (replaces default, "" for none)
+  --quiet f1,f2                   fields whose changes never wake alone (replaces default, "" for none)
+  --ignore f.path~re              drop items of list field f, or entries of map field f, whose path
+                                  matches re; f.path=v matches v exactly; a map entry has paths
+                                  key and value (repeatable)
+  --cooldown 10m                  minimum gap between noisy wakes
+  --emit-initial                  wake on the first observation too
+  --once-done                     stop after the terminal state (merged/closed PR, closed issue,
+                                  completed run); a repo has none, so use --complete-when
+  --complete-when f=a,b           stop once field f is a or b (repeatable)
+  --field name=path               http: field to extract, a dot path into the response (repeatable)
+  --header 'K: V'                 http: request header, sent as written (repeatable)
+  --webhook-url <url>             inline HTTP callback URL (http/https, no embedded credentials)
+  --webhook-method <M>            POST (default), PUT, or PATCH
+  --webhook-header 'K: V'         non-secret static callback header (repeatable)
+  --webhook-header-secret 'K: R'  callback header from secret ref env:VAR or file:/abs/path (repeatable)
+  --webhook-bearer <ref>          Authorization Bearer token from env:VAR or file:/abs/path
+  --webhook-secret <ref>          optional HMAC-SHA256 signing secret from env:VAR or file:/abs/path
+  --webhook-signature-header <H>  HMAC signature header name (default X-Rouse-Signature)
+  --webhook-body <json>           custom JSON callback body (supports {{delivery_id}}, {{event_id}},
+                                  {{watch_id}}, {{ref}}, {{subject}}, {{kind}}, {{summary}}, {{at}})
+  --webhook-expire-body <json>    custom JSON callback body used on kind:"expired"
+  --no-verify                     skip the initial poll and register immediately
+  --json                          print the API response as JSON
 
 Client commands reach the daemon over $ROUSE_SOCKET (default ~/.rouse/rouse.sock),
 or over HTTP when $ROUSE_URL is set, with bearer token $ROUSE_TOKEN.

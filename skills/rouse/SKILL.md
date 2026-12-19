@@ -50,6 +50,12 @@ rouse watch run owner/repo#987654321 --target <target> --once-done
 rouse watch http https://ci.example.com/api/build/77 --field status=build.status --target <target> --complete-when status=passed,failed
 ```
 
+## Bounded lifetimes, inline webhook callbacks, and `--ref`
+
+- Bound any watch with `--ttl <duration>` or `--expires-at <RFC3339>` (mutually exclusive). When it expires before completing, rouse stops polling immediately and delivers a `kind: "expired"` event.
+- Deliver directly to a per-watch HTTP callback URL without a pre-registered target using `--webhook-url <url>`, optional `--webhook-method <POST|PUT|PATCH>`, `--webhook-bearer <env:VAR|file:/abs/path>`, `--webhook-header-secret 'K: env:VAR|file:/abs/path'`, optional HMAC signing `--webhook-secret <env:VAR|file:/abs/path>`, and optional `--webhook-body <json>` / `--webhook-expire-body <json>` (supports `{{delivery_id}}`, `{{event_id}}`, `{{watch_id}}`, `{{ref}}`, `{{subject}}`, `{{kind}}`, `{{summary}}`, `{{at}}`). Raw secrets are never stored in SQLite.
+- Tag watches with `--ref <key>` for lookup (`rouse list --ref <key>`) and idempotent cancellation (`rouse unwatch --ref <key>`, exits 0 with `cancelled: 0` if already absent or retired).
+
 ## When you are woken
 
 The wake carries a one-line summary, such as `github.pr:owner/repo#123: checks_state pending -> failure`, and may carry the full state as JSON. If it does not, `rouse events --subject <subject> --json` shows it. Act on it. If you still need to wait for something else, register another watch and stop again.
@@ -57,9 +63,11 @@ The wake carries a one-line summary, such as `github.pr:owner/repo#123: checks_s
 ## Housekeeping
 
 ```sh
-rouse list                    # your watches and their last poll (--json for JSON)
+rouse list [--ref <key>]      # your watches and their last poll (--json for JSON)
+rouse show <id>               # inspect a single watch (--json for JSON)
 rouse events --subject github.pr:owner/repo#123
-rouse unwatch <id>            # stop a watch you no longer need
+rouse unwatch <id> [--if-exists]
+rouse unwatch --ref <key>     # idempotently cancel all active watches with <key>
 ```
 
 If a command fails with "cannot reach the rouse daemon", tell the user that `rouse serve` is not running. Do not fall back to polling in a loop.

@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -495,5 +496,251 @@ func TestErrorEnvelopeRendersMissingStateKeysAsEmptyWithoutRelaxingNormalOrArgs(
 	}
 	if err := tg.Deliver(context.Background(), normalMissing); err == nil || !strings.Contains(err.Error(), `"s"`) {
 		t.Fatalf("substantive envelope missing .State.s: err = %v, want missingkey=error", err)
+	}
+}
+
+func TestExpiredEnvelopeRendersOnExecWithRef(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "record.json")
+	t.Setenv("HELPER_OUT", out)
+	tg, err := New("agent", Config{
+		Type:    "exec",
+		Command: []string{os.Args[0], "--to={{.Args.to}}", "--ref={{.Ref}}", "--kind={{.Kind}}", "--s={{.State.status}}"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expEnv := Envelope{
+		EventID: 7, Subject: "http.json:http://x", WatchID: "w_exp", Ref: "corr-42", Target: "agent",
+		Args: map[string]string{"to": "me"}, Summary: "http.json:http://x: watch expired", Count: 1,
+		Transition: transition.Transition{Kind: transition.Expired, State: map[string]any{}},
+	}
+	if err := tg.Deliver(context.Background(), expEnv); err != nil {
+		t.Fatalf("deliver expired envelope: %v", err)
+	}
+	var rec struct {
+		Argv  []string
+		Stdin string
+		Env   []string
+	}
+	data, _ := os.ReadFile(out)
+	if err := json.Unmarshal(data, &rec); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"--to=me", "--ref=corr-42", "--kind=expired", "--s="}; !slices.Equal(rec.Argv, want) {
+		t.Fatalf("argv = %q, want %q", rec.Argv, want)
+	}
+	if !slices.Contains(rec.Env, "ROUSE_REF=corr-42") || !slices.Contains(rec.Env, "ROUSE_KIND=expired") {
+		t.Fatalf("env = %q", rec.Env)
+	}
+}
+
+func TestSecretRefParsingAndResolution(t *testing.T) {
+	t.Setenv("ROUSE_TEST_SEC", "env-secret-value")
+	dir := t.TempDir()
+	secFile := filepath.Join(dir, "token.txt")
+	if err := os.WriteFile(secFile, []byte("file-secret-value\r\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	emptyFile := filepath.Join(dir, "empty.txt")
+	if err := os.WriteFile(emptyFile, []byte("\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if v, err := ResolveSecretRef("env:ROUSE_TEST_SEC"); err != nil || v != "env-secret-value" {
+		t.Fatalf("env ref = %q, %v", v, err)
+	}
+	if v, err := ResolveSecretRef("file:" + secFile); err != nil || v != "file-secret-value" {
+		t.Fatalf("file ref = %q, %v", v, err)
+	}
+
+	for _, bad := range []string{
+		"",
+		"raw-secret",
+		"env:",
+		"env:1BAD",
+		"env:UNSET_ROUSE_TEST_SECRET",
+		"file:",
+		"file:relative/path.txt",
+		"file:" + dir,
+		"file:" + emptyFile,
+		"file:" + filepath.Join(dir, "missing.txt"),
+		"vault:foo",
+	} {
+		if _, err := ResolveSecretRef(bad); err == nil {
+			t.Errorf("ResolveSecretRef(%q) accepted", bad)
+		}
+	}
+}
+
+func TestNormalizeAndValidateWebhookSpec(t *testing.T) {
+	t.Setenv("WB_TOK", "tok-123")
+	t.Setenv("WB_HMAC", "hmac-123")
+
+	good := WebhookSpec{
+		URL:        "https://cb.example.com/items/1",
+		Method:     "patch",
+		Headers:    map[string]string{"X-Source": "ci"},
+		Bearer:     "env:WB_TOK",
+		Secret:     "env:WB_HMAC",
+		Body:       json.RawMessage(` { "ok" : true } `),
+		ExpireBody: json.RawMessage(` { "ok" : false } `),
+	}
+	if err := NormalizeAndValidateWebhookSpec(&good, true); err != nil {
+		t.Fatalf("valid spec rejected: %v", err)
+	}
+	if good.Method != http.MethodPatch {
+		t.Fatalf("method = %q, want PATCH", good.Method)
+	}
+	if string(good.Body) != `{"ok":true}` || string(good.ExpireBody) != `{"ok":false}` {
+		t.Fatalf("compacted bodies = %s / %s", good.Body, good.ExpireBody)
+	}
+
+	badCases := map[string]WebhookSpec{
+		"non-http url":        {URL: "ftp://example.com/cb"},
+		"embedded creds":      {URL: "https://user:pass@example.com/cb"},
+		"bad method":          {URL: "https://example.com/cb", Method: "DELETE"},
+		"raw authorization":   {URL: "https://example.com/cb", Headers: map[string]string{"Authorization": "Bearer raw"}},
+		"raw cookie":          {URL: "https://example.com/cb", Headers: map[string]string{"Cookie": "sid=abc"}},
+		"reserved header":     {URL: "https://example.com/cb", Headers: map[string]string{"Idempotency-Key": "custom"}},
+		"bearer conflict":     {URL: "https://example.com/cb", Bearer: "env:WB_TOK", SecretHeaders: map[string]string{"Authorization": "env:WB_TOK"}},
+		"sig without secret":  {URL: "https://example.com/cb", SignatureHeader: "X-Sig"},
+		"unset bearer env":    {URL: "https://example.com/cb", Bearer: "env:NO_SUCH_WB_VAR"},
+		"invalid body json":   {URL: "https://example.com/cb", Body: json.RawMessage(`{not-json`)},
+		"invalid expire json": {URL: "https://example.com/cb", ExpireBody: json.RawMessage(`nope`)},
+	}
+	for name, spec := range badCases {
+		s := spec
+		if err := NormalizeAndValidateWebhookSpec(&s, true); err == nil {
+			t.Errorf("%s: accepted invalid webhook spec", name)
+		}
+	}
+}
+
+func TestDeliverWebhookBearerOnlyOptionalHMACCustomBodiesAndRedaction(t *testing.T) {
+	t.Setenv("CB_BEARER", "super-bearer-secret")
+	t.Setenv("CB_HMAC", "super-hmac-secret")
+	keyFile := filepath.Join(t.TempDir(), "api.key")
+	if err := os.WriteFile(keyFile, []byte("file-api-key-999\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotMethod, gotAuth, gotAPIKey, gotSig, gotIdem, gotKind, gotWatch, gotRef string
+	var gotBody []byte
+	status := http.StatusOK
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotAuth = r.Header.Get("Authorization")
+		gotAPIKey = r.Header.Get("X-API-Key")
+		gotSig = r.Header.Get("X-Rouse-Signature")
+		gotIdem = r.Header.Get("Idempotency-Key")
+		gotKind = r.Header.Get("X-Rouse-Kind")
+		gotWatch = r.Header.Get("X-Rouse-Watch-ID")
+		gotRef = r.Header.Get("X-Rouse-Ref")
+		gotBody, _ = io.ReadAll(r.Body)
+		w.WriteHeader(status)
+		if status >= 400 {
+			w.Write([]byte("denied " + gotAuth + " " + gotAPIKey + " " + r.URL.RawQuery))
+		}
+	}))
+	defer srv.Close()
+
+	baseEnv := Envelope{
+		EventID: 15, Subject: "http.json:https://ci.example.com/build/1", WatchID: "w_abc", Ref: "item-123", Target: InlineWebhookName,
+		Summary: `http.json:https://ci.example.com/build/1: status "pending" -> "passed"`,
+		Count:   1,
+		Transition: transition.Transition{
+			Kind:  transition.Substantive,
+			State: map[string]any{"status": "passed"},
+			At:    time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC),
+		},
+	}
+
+	// 1. Bearer-only auth (no HMAC signing) with default canonical envelope.
+	specBearerOnly := WebhookSpec{
+		URL:           srv.URL + "/cb",
+		Bearer:        "env:CB_BEARER",
+		SecretHeaders: map[string]string{"X-API-Key": "file:" + keyFile},
+	}
+	if err := DeliverWebhook(context.Background(), specBearerOnly, baseEnv); err != nil {
+		t.Fatalf("bearer-only deliver: %v", err)
+	}
+	wantIdem := "rouse:w_abc:15:@webhook"
+	if gotMethod != http.MethodPost || gotAuth != "Bearer super-bearer-secret" || gotAPIKey != "file-api-key-999" ||
+		gotSig != "" || gotIdem != wantIdem || gotKind != "substantive" || gotWatch != "w_abc" || gotRef != "item-123" {
+		t.Fatalf("unexpected headers: method=%q auth=%q apikey=%q sig=%q idem=%q kind=%q watch=%q ref=%q",
+			gotMethod, gotAuth, gotAPIKey, gotSig, gotIdem, gotKind, gotWatch, gotRef)
+	}
+	var decoded Envelope
+	if err := json.Unmarshal(gotBody, &decoded); err != nil || decoded.Ref != "item-123" || decoded.EventID != 15 {
+		t.Fatalf("default body = %s, err=%v", gotBody, err)
+	}
+
+	// 2. Custom body + expire body with JSON-safe metadata interpolation + optional HMAC + PUT.
+	specCustom := WebhookSpec{
+		URL:        srv.URL + "/cb?token=query-secret",
+		Method:     http.MethodPut,
+		Bearer:     "env:CB_BEARER",
+		Secret:     "env:CB_HMAC",
+		Body:       json.RawMessage(`{"outcome":"matched","delivery_id":"{{delivery_id}}","ref":"{{ref}}","kind":"{{kind}}","summary":"{{summary}}","big":9007199254740993}`),
+		ExpireBody: json.RawMessage(`{"outcome":"expired","delivery_id":"{{delivery_id}}","ref":"{{ref}}","kind":"{{kind}}","watch_id":"{{watch_id}}","at":"{{at}}"}`),
+	}
+	if err := DeliverWebhook(context.Background(), specCustom, baseEnv); err != nil {
+		t.Fatalf("custom body deliver: %v", err)
+	}
+	if gotMethod != http.MethodPut {
+		t.Fatalf("method = %q, want PUT", gotMethod)
+	}
+	mac := hmac.New(sha256.New, []byte("super-hmac-secret"))
+	mac.Write(gotBody)
+	if wantSig := "sha256=" + hex.EncodeToString(mac.Sum(nil)); gotSig != wantSig {
+		t.Fatalf("sig = %q, want %q over rendered body %s", gotSig, wantSig, gotBody)
+	}
+	if !json.Valid(gotBody) {
+		t.Fatalf("rendered body is not valid JSON: %s", gotBody)
+	}
+	dec := json.NewDecoder(bytes.NewReader(gotBody))
+	dec.UseNumber()
+	var m map[string]any
+	if err := dec.Decode(&m); err != nil {
+		t.Fatalf("decode rendered body: %v", err)
+	}
+	if m["outcome"] != "matched" || m["delivery_id"] != wantIdem || m["ref"] != "item-123" || m["kind"] != "substantive" ||
+		m["summary"] != baseEnv.Summary || fmt.Sprint(m["big"]) != "9007199254740993" {
+		t.Fatalf("rendered normal body = %#v", m)
+	}
+
+	// Expired transition selects ExpireBody.
+	expEnv := baseEnv
+	expEnv.EventID = 16
+	expEnv.Kind = transition.Expired
+	expEnv.Summary = "http.json:https://ci.example.com/build/1: watch expired"
+	if err := DeliverWebhook(context.Background(), specCustom, expEnv); err != nil {
+		t.Fatalf("expire body deliver: %v", err)
+	}
+	var expMap map[string]any
+	if err := json.Unmarshal(gotBody, &expMap); err != nil {
+		t.Fatalf("decode expire body: %v (%s)", err, gotBody)
+	}
+	wantExpIdem := "rouse:w_abc:16:@webhook"
+	if expMap["outcome"] != "expired" || expMap["delivery_id"] != wantExpIdem || expMap["kind"] != "expired" ||
+		expMap["watch_id"] != "w_abc" || expMap["at"] != "2026-12-19T10:00:00Z" || gotIdem != wantExpIdem {
+		t.Fatalf("rendered expire body = %#v (idem=%q)", expMap, gotIdem)
+	}
+
+	// 3. Error redacts bearer, secret header, HMAC secret, and URL query secret.
+	status = http.StatusUnauthorized
+	err := DeliverWebhook(context.Background(), WebhookSpec{
+		URL:           srv.URL + "/cb?token=query-secret",
+		Bearer:        "env:CB_BEARER",
+		SecretHeaders: map[string]string{"X-API-Key": "file:" + keyFile},
+		Secret:        "env:CB_HMAC",
+	}, baseEnv)
+	if err == nil {
+		t.Fatal("401 counted as delivered")
+	}
+	for _, secret := range []string{"super-bearer-secret", "file-api-key-999", "super-hmac-secret", "query-secret"} {
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("error %q leaked secret %q", err, secret)
+		}
 	}
 }

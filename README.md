@@ -93,18 +93,27 @@ An `http.json` subject drops the URL's query and user info, since those can carr
 
 ```
 rouse serve [--config rouse.yaml] [--listen addr] [--unix-socket path] [--db path]
-rouse watch pr|issue|run <owner/repo#number> --target <name> [options]
-rouse watch repo <owner/repo> --target <name> [options]
-rouse watch http <url> --field <name=path>... --target <name> [options]
-rouse list | status | routes [--json]
-rouse unwatch <id> [--json]
+rouse watch pr|issue|run <owner/repo#number> (--target <name> | --webhook-url <url>) [options]
+rouse watch repo <owner/repo> (--target <name> | --webhook-url <url>) [options]
+rouse watch http <url> --field <name=path>... (--target <name> | --webhook-url <url>) [options]
+rouse list [--ref <key>] [--json]
+rouse show <id> [--json]
+rouse status | routes [--json]
+rouse unwatch <id> [--if-exists] [--json]
+rouse unwatch --ref <key> [--json]
 rouse events [--subject <subject>] [--limit N] [--json]
 rouse outbox [list] [--status S] [--limit N] [--json]
 rouse outbox retry <id> [--json]
 rouse version | help
 ```
 
-Watch options: `--arg k=v`, `--interval 60s`, `--max-noisy-wakes N`, `--noisy f1,f2` and `--quiet f1,f2` (`""` for none), `--ignore 'field.path~regex'` or `'field.path=value'`, `--cooldown 10m`, `--emit-initial`, `--once-done`, `--complete-when 'field=a,b'`, `--no-verify`, and `--json`. `watch http` also takes `--field name=path` and `--header 'K: V'`. By default, `rouse watch` runs an initial poll to verify the source and record the baseline, failing fast if the source cannot be read; pass `--no-verify` to skip that check and register immediately (for example when offline or targeting a not-yet-live endpoint). A watch fails when its target's command reads an `--arg` it was not given. Headers are sent as written: only watches in the config file expand `${ENV}`, so an API client cannot send the daemon's secrets to a URL it picks. Every command takes `-h` or `--help`.
+Watch options: `--target <name>`, `--arg k=v`, `--ref <key>`, `--ttl <duration>`, `--expires-at <RFC3339>`, `--interval 60s`, `--max-noisy-wakes N`, `--noisy f1,f2` and `--quiet f1,f2` (`""` for none), `--ignore 'field.path~regex'` or `'field.path=value'`, `--cooldown 10m`, `--emit-initial`, `--once-done`, `--complete-when 'field=a,b'`, `--no-verify`, and `--json`. `watch http` also takes `--field name=path` and `--header 'K: V'`.
+
+- **Bounded lifetime (`--ttl` / `--expires-at`)**: mutually exclusive. When `now >= expires_at` before terminal completion, rouse atomically marks the watch `expired`, stops polling immediately, and enqueues a `kind: "expired"` transition event through the outbox carrying the last known snapshot state.
+- **Inline HTTP webhook callback (`--webhook-url`)**: delivers transitions and expiry events directly to a per-watch `http(s)` URL through the same transactional SQLite outbox (`@webhook` worker), with or without a named `--target`. Options: `--webhook-method <POST|PUT|PATCH>` (default `POST`), `--webhook-header 'K: V'` (non-secret static headers only; `Authorization`, `Proxy-Authorization`, and `Cookie` are rejected), `--webhook-bearer <ref>`, `--webhook-header-secret 'K: <ref>'`, optional `--webhook-secret <ref>` (HMAC-SHA256 signing) + `--webhook-signature-header <Header>` (default `X-Rouse-Signature`), `--webhook-body <json>`, and `--webhook-expire-body <json>`. Secret references use `env:VAR_NAME` or `file:/abs/path`: raw secrets are never persisted in SQLite, watch specs, API responses, or logs, and are resolved fresh at delivery time. Custom JSON bodies support JSON-safe string-leaf interpolation of `{{delivery_id}}`, `{{event_id}}`, `{{watch_id}}`, `{{ref}}`, `{{subject}}`, `{{kind}}`, `{{summary}}`, and `{{at}}`.
+- **External correlation key (`--ref`)**: indexed in SQLite, shown in `rouse list` / `show` / JSON output, and included in outbound envelopes (`"ref"`, `X-Rouse-Ref`, `ROUSE_REF`). `rouse unwatch --ref <key>` (or authenticated `DELETE /api/v1/watches?ref=<key>`) idempotently cancels all active watches matching `<key>`, stopping polling immediately and exiting 0 (`cancelled: 0` in JSON) when none match. `rouse unwatch <id> --if-exists` (or `DELETE /api/v1/watches/{id}?if_exists=true`) similarly exits 0 when the watch is already absent.
+
+By default, `rouse watch` runs an initial poll to verify the source and record the baseline, failing fast if the source cannot be read; pass `--no-verify` to skip that check and register immediately (for example when offline or targeting a not-yet-live endpoint). A watch fails when its target's command reads an `--arg` it was not given. Poll `--header` values are sent as written: only watches in the config file expand `${ENV}`, so an API client cannot send the daemon's secrets to a poll URL it picks. Every command takes `-h` or `--help`.
 
 Client commands talk to the daemon over a Unix socket (`$ROUSE_SOCKET`, default `~/.rouse/rouse.sock`). To reach a remote daemon, set `ROUSE_URL` and `ROUSE_TOKEN`. The daemon serves the API over HTTP only when the env var named by `api_token_env` (default `ROUSE_TOKEN`) is set, and every request needs `Authorization: Bearer <token>`. Exit code 2 means bad usage. Exit code 1 means the command failed.
 
@@ -180,7 +189,7 @@ Delivered and dead outbox rows, along with unreferenced events, are pruned hourl
 
 The summary names up to four keys of a changed map: `+` added, `-` removed, `~` changed, as in `prs changed (+#45, ~#12)` or `checks changed (~lint)`. The full maps ride in `state` and `before`.
 
-`exec` targets get the envelope on stdin as one JSON line, and `ROUSE_EVENT_ID`, `ROUSE_SUBJECT`, `ROUSE_WATCH_ID`, `ROUSE_ROUTE`, `ROUSE_TARGET`, `ROUSE_KIND`, `ROUSE_SUMMARY`, `ROUSE_COUNT`, and `ROUSE_ARG_<KEY>` in the environment. The program, `command[0]`, is literal. Other argv elements are Go templates over the envelope, such as `{{.Args.to}}` or `{{.Subject}}`. Adding a watch or route runs them on its args, and fails if they read an arg it lacks on the path those args take. Read an optional arg with `index`, as in `{{with index .Args "quiet"}}-q{{end}}`. Put `--` before an operand that comes from the outside, so it cannot read as a flag. `webhook` targets get the envelope as the POST body. A redirect counts as a failed delivery, and errors never quote the target's URL query or credentials.
+`exec` targets get the envelope on stdin as one JSON line, and `ROUSE_EVENT_ID`, `ROUSE_SUBJECT`, `ROUSE_WATCH_ID`, `ROUSE_REF`, `ROUSE_ROUTE`, `ROUSE_TARGET`, `ROUSE_KIND`, `ROUSE_SUMMARY`, `ROUSE_COUNT`, and `ROUSE_ARG_<KEY>` in the environment. The program, `command[0]`, is literal. Other argv elements are Go templates over the envelope, such as `{{.Args.to}}` or `{{.Subject}}`. Adding a watch or route runs them on its args, and fails if they read an arg it lacks on the path those args take. Read an optional arg with `index`, as in `{{with index .Args "quiet"}}-q{{end}}`. Put `--` before an operand that comes from the outside, so it cannot read as a flag. `webhook` targets and per-watch `--webhook-url` callbacks send a deterministic `Idempotency-Key` header (`rouse:<watch_id|route>:<event_id>:<target>`), `X-Rouse-Event`, `X-Rouse-Kind`, `X-Rouse-Watch-ID`, and `X-Rouse-Ref` alongside the JSON body (the canonical envelope by default, or the rendered `--webhook-body` / `--webhook-expire-body`). A redirect counts as a failed delivery, and errors never quote the target's URL query or credentials.
 
 ```json
 {

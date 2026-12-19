@@ -28,6 +28,7 @@ func (d *Daemon) handler(tcp bool) http.Handler {
 	apiMux := http.NewServeMux()
 	apiMux.HandleFunc("POST /api/v1/watches", d.apiAddWatch)
 	apiMux.HandleFunc("GET /api/v1/watches", d.apiWatches)
+	apiMux.HandleFunc("DELETE /api/v1/watches", d.apiDeleteWatchesByRef)
 	apiMux.HandleFunc("GET /api/v1/watches/{id}", d.apiWatch)
 	apiMux.HandleFunc("DELETE /api/v1/watches/{id}", d.apiDeleteWatch)
 	apiMux.HandleFunc("GET /api/v1/events", d.apiEvents)
@@ -137,12 +138,12 @@ func (d *Daemon) apiAddWatch(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, errors.New("id is assigned by the daemon"))
 		return
 	}
-	prepared, err := d.prepareWatch(spec)
+	prepared, ttl, err := d.prepareWatch(&spec, d.now(), true)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	watch, err := d.addWatch(r.Context(), spec, prepared, noVerify)
+	watch, err := d.addWatch(r.Context(), spec, prepared, ttl, noVerify)
 	if err != nil {
 		var ve *verifyError
 		if errors.As(err, &ve) {
@@ -156,7 +157,15 @@ func (d *Daemon) apiAddWatch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *Daemon) apiWatches(w http.ResponseWriter, r *http.Request) {
-	watches, err := d.store.Watches(r.Context())
+	var (
+		watches []store.Watch
+		err     error
+	)
+	if ref := r.URL.Query().Get("ref"); ref != "" {
+		watches, err = d.store.WatchesByRef(r.Context(), ref)
+	} else {
+		watches, err = d.store.Watches(r.Context())
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -188,8 +197,17 @@ func (d *Daemon) apiWatch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *Daemon) apiDeleteWatch(w http.ResponseWriter, r *http.Request) {
+	ifExists, err := boolParam(r, "if_exists")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
 	id := r.PathValue("id")
 	if err := d.store.DeleteWatch(r.Context(), id); err != nil {
+		if ifExists && errors.Is(err, store.ErrNotFound) {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		writeStoreError(w, err)
 		return
 	}
@@ -197,6 +215,27 @@ func (d *Daemon) apiDeleteWatch(w http.ResponseWriter, r *http.Request) {
 	delete(d.pollers, id)
 	d.mu.Unlock()
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (d *Daemon) apiDeleteWatchesByRef(w http.ResponseWriter, r *http.Request) {
+	ref := r.URL.Query().Get("ref")
+	if ref == "" {
+		writeError(w, http.StatusBadRequest, errors.New("ref query parameter is required"))
+		return
+	}
+	ids, err := d.store.DeleteWatchesByRef(r.Context(), ref)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if len(ids) > 0 {
+		d.mu.Lock()
+		for _, id := range ids {
+			delete(d.pollers, id)
+		}
+		d.mu.Unlock()
+	}
+	writeJSON(w, http.StatusOK, api.CancelByRefResult{Ref: ref, Cancelled: len(ids), IDs: ids})
 }
 
 func (d *Daemon) apiEvents(w http.ResponseWriter, r *http.Request) {
@@ -212,7 +251,7 @@ func (d *Daemon) apiEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	out := []api.Event{}
 	for _, e := range events {
-		out = append(out, api.Event{ID: e.ID, Subject: e.Subject, WatchID: e.WatchID, Route: e.Route, Kind: e.Kind,
+		out = append(out, api.Event{ID: e.ID, Subject: e.Subject, WatchID: e.WatchID, Ref: e.WatchRef, Route: e.Route, Kind: e.Kind,
 			Summary: e.Summary, Transition: e.Transition, CreatedAt: e.CreatedAt})
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -291,7 +330,8 @@ func (d *Daemon) apiStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 // toAPIWatch decodes a stored watch for API responses, masking http.json URL
-// credentials and header values while leaving the stored SQLite spec untouched.
+// credentials and header values and redacting inline webhook URLs while leaving
+// the stored SQLite spec untouched.
 func (d *Daemon) toAPIWatch(w store.Watch) (api.Watch, error) {
 	var spec api.WatchSpec
 	if err := json.Unmarshal(w.Spec, &spec); err != nil {
@@ -308,8 +348,13 @@ func (d *Daemon) toAPIWatch(w store.Watch) (api.Watch, error) {
 			spec.Headers = masked
 		}
 	}
-	return api.Watch{ID: w.ID, Subject: w.Subject, Status: w.Status, Origin: w.Origin, Spec: spec,
-		NextPollAt: w.NextPollAt, LastPollAt: w.LastPollAt, LastError: w.LastError, CreatedAt: w.CreatedAt}, nil
+	if spec.Webhook != nil {
+		wb := *spec.Webhook
+		wb.URL = redact.URL(wb.URL)
+		spec.Webhook = &wb
+	}
+	return api.Watch{ID: w.ID, Subject: w.Subject, Ref: w.Ref, Status: w.Status, Origin: w.Origin, Spec: spec,
+		ExpiresAt: w.ExpiresAt, NextPollAt: w.NextPollAt, LastPollAt: w.LastPollAt, LastError: w.LastError, CreatedAt: w.CreatedAt}, nil
 }
 
 func boolParam(r *http.Request, name string) (bool, error) {

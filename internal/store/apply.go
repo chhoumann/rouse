@@ -25,15 +25,17 @@ type Batch struct {
 }
 
 type Update struct {
-	Stream  string
-	Subject string
-	WatchID string // set for watches; the update is dropped if the watch is no longer active
-	Route   string
+	Stream   string
+	Subject  string
+	WatchID  string // set for watches; the update is dropped if the watch is no longer active
+	WatchRef string // external correlation key (--ref) carried into events and outbound envelopes
+	Route    string
 	// Fold makes active watches on Subject poll now in place of evaluating
 	// this update. With no such watch, the update evaluates as usual.
 	Fold    bool
 	Targets []string
 	Args    map[string]string
+	Webhook json.RawMessage // serialized inline WebhookSpec when InlineWebhookTarget is in Targets
 	// Cursor, when non-empty, replaces the stream's persisted cursor atomically
 	// alongside the snapshot update. Empty preserves the prior cursor (or "{}"
 	// for a new snapshot row).
@@ -126,7 +128,8 @@ func watchStatus(ctx context.Context, tx *sql.Tx, id string) (string, error) {
 
 func applyUpdate(ctx context.Context, tx *sql.Tx, now time.Time, u Update, out *Applied) error {
 	if u.Fold {
-		res, err := tx.ExecContext(ctx, `UPDATE watches SET next_poll_at = ? WHERE subject = ? AND status = ?`, ms(now), u.Subject, Active)
+		nowMS := ms(now)
+		res, err := tx.ExecContext(ctx, `UPDATE watches SET next_poll_at = ? WHERE subject = ? AND status = ? AND (expires_at = 0 OR expires_at > ?)`, nowMS, u.Subject, Active, nowMS)
 		if err != nil {
 			return err
 		}
@@ -203,9 +206,9 @@ func insertEvent(ctx context.Context, tx *sql.Tx, now time.Time, u Update, t *tr
 		return err
 	}
 	res, err := tx.ExecContext(ctx, `
-		INSERT INTO events (stream, subject, watch_id, route, kind, summary, transition, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		u.Stream, u.Subject, u.WatchID, u.Route, string(t.Kind), transition.Summary(u.Subject, *t), string(body), ms(now))
+		INSERT INTO events (stream, subject, watch_id, watch_ref, route, kind, summary, transition, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		u.Stream, u.Subject, u.WatchID, u.WatchRef, u.Route, string(t.Kind), transition.Summary(u.Subject, *t), string(body), ms(now))
 	if err != nil {
 		return err
 	}
@@ -220,10 +223,14 @@ func insertEvent(ctx context.Context, tx *sql.Tx, now time.Time, u Update, t *tr
 		}
 	}
 	for _, target := range u.Targets {
+		webhook := ""
+		if target == InlineWebhookTarget && len(u.Webhook) > 0 {
+			webhook = string(u.Webhook)
+		}
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO outbox (event_id, stream, target, args, status, next_attempt_at, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			eventID, u.Stream, target, string(args), Pending, ms(now), ms(now)); err != nil {
+			INSERT INTO outbox (event_id, stream, target, args, webhook, status, next_attempt_at, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			eventID, u.Stream, target, string(args), webhook, Pending, ms(now), ms(now)); err != nil {
 			return err
 		}
 	}

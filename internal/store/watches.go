@@ -15,7 +15,12 @@ import (
 const (
 	Active    = "active"
 	Completed = "completed"
+	Expired   = "expired"
 )
+
+// InlineWebhookTarget is the reserved outbox target name for inline per-watch
+// HTTP webhook callbacks.
+const InlineWebhookTarget = "@webhook"
 
 const (
 	OriginAPI    = "api"
@@ -28,10 +33,13 @@ type Watch struct {
 	ID                  string
 	Subject             string
 	ResetKey            string
+	Ref                 string
 	Spec                json.RawMessage
 	Origin              string
 	Status              string
 	Interval            time.Duration
+	ExpiresAt           time.Time
+	PreserveExpiry      bool
 	NextPollAt          time.Time
 	LastPollAt          time.Time
 	LastError           string
@@ -40,17 +48,17 @@ type Watch struct {
 	CreatedAt           time.Time
 }
 
-const watchColumns = `id, subject, reset_key, spec, origin, status, interval_ms, next_poll_at, last_poll_at, last_error, consecutive_failures, error_woken, created_at`
+const watchColumns = `id, subject, reset_key, ref, spec, origin, status, interval_ms, expires_at, next_poll_at, last_poll_at, last_error, consecutive_failures, error_woken, created_at`
 
 func scanWatch(row interface{ Scan(...any) error }) (Watch, error) {
 	var w Watch
 	var spec string
-	var interval, next, last, created int64
+	var interval, expires, next, last, created int64
 	var errorWoken int
-	err := row.Scan(&w.ID, &w.Subject, &w.ResetKey, &spec, &w.Origin, &w.Status, &interval, &next, &last, &w.LastError, &w.ConsecutiveFailures, &errorWoken, &created)
+	err := row.Scan(&w.ID, &w.Subject, &w.ResetKey, &w.Ref, &spec, &w.Origin, &w.Status, &interval, &expires, &next, &last, &w.LastError, &w.ConsecutiveFailures, &errorWoken, &created)
 	w.Spec = json.RawMessage(spec)
 	w.Interval = time.Duration(interval) * time.Millisecond
-	w.NextPollAt, w.LastPollAt, w.CreatedAt = fromMS(next), fromMS(last), fromMS(created)
+	w.ExpiresAt, w.NextPollAt, w.LastPollAt, w.CreatedAt = fromMS(expires), fromMS(next), fromMS(last), fromMS(created)
 	w.ErrorWoken = errorWoken != 0
 	return w, err
 }
@@ -59,9 +67,9 @@ func scanWatch(row interface{ Scan(...any) error }) (Watch, error) {
 // when the ID is taken.
 func (s *Store) InsertWatch(ctx context.Context, w Watch) (bool, error) {
 	res, err := s.execWrite(ctx, `
-		INSERT INTO watches (id, subject, reset_key, spec, origin, status, interval_ms, next_poll_at, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`,
-		w.ID, w.Subject, w.ResetKey, string(w.Spec), w.Origin, Active, w.Interval.Milliseconds(), ms(w.NextPollAt), ms(w.CreatedAt))
+		INSERT INTO watches (id, subject, reset_key, ref, spec, origin, status, interval_ms, expires_at, next_poll_at, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`,
+		w.ID, w.Subject, w.ResetKey, w.Ref, string(w.Spec), w.Origin, Active, w.Interval.Milliseconds(), ms(w.ExpiresAt), ms(w.NextPollAt), ms(w.CreatedAt))
 	if err != nil {
 		return false, err
 	}
@@ -151,27 +159,32 @@ func (s *Store) Reconcile(ctx context.Context, routes []string, watches []Watch,
 
 func reconcileWatch(ctx context.Context, tx *sql.Tx, w Watch, now time.Time) (bool, error) {
 	var subject, resetKey, origin string
-	err := tx.QueryRowContext(ctx, `SELECT subject, reset_key, origin FROM watches WHERE id = ?`, w.ID).Scan(&subject, &resetKey, &origin)
+	var existingExpires int64
+	err := tx.QueryRowContext(ctx, `SELECT subject, reset_key, origin, expires_at FROM watches WHERE id = ?`, w.ID).Scan(&subject, &resetKey, &origin, &existingExpires)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		_, err = tx.ExecContext(ctx, `
-			INSERT INTO watches (id, subject, reset_key, spec, origin, status, interval_ms, next_poll_at, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			w.ID, w.Subject, w.ResetKey, string(w.Spec), OriginConfig, Active, w.Interval.Milliseconds(), ms(now), ms(now))
+			INSERT INTO watches (id, subject, reset_key, ref, spec, origin, status, interval_ms, expires_at, next_poll_at, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			w.ID, w.Subject, w.ResetKey, w.Ref, string(w.Spec), OriginConfig, Active, w.Interval.Milliseconds(), ms(w.ExpiresAt), ms(now), ms(now))
 		return err == nil, err
 	case err != nil:
 		return false, err
 	case origin != OriginConfig:
 		return false, fmt.Errorf("watch %s: the id belongs to a watch added through the API", w.ID)
 	case subject == w.Subject && resetKey == w.ResetKey:
-		_, err = tx.ExecContext(ctx, `UPDATE watches SET spec = ?, interval_ms = ? WHERE id = ?`,
-			string(w.Spec), w.Interval.Milliseconds(), w.ID)
+		expires := ms(w.ExpiresAt)
+		if w.PreserveExpiry && existingExpires > 0 && expires > 0 {
+			expires = existingExpires
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE watches SET ref = ?, spec = ?, interval_ms = ?, expires_at = ? WHERE id = ?`,
+			w.Ref, string(w.Spec), w.Interval.Milliseconds(), expires, w.ID)
 		return false, err
 	}
 	if _, err := tx.ExecContext(ctx, `
-		UPDATE watches SET subject = ?, reset_key = ?, spec = ?, interval_ms = ?, status = ?, next_poll_at = ?, last_poll_at = 0, last_error = '', consecutive_failures = 0, error_woken = 0
+		UPDATE watches SET subject = ?, reset_key = ?, ref = ?, spec = ?, interval_ms = ?, expires_at = ?, status = ?, next_poll_at = ?, last_poll_at = 0, last_error = '', consecutive_failures = 0, error_woken = 0
 		WHERE id = ?`,
-		w.Subject, w.ResetKey, string(w.Spec), w.Interval.Milliseconds(), Active, ms(now), w.ID); err != nil {
+		w.Subject, w.ResetKey, w.Ref, string(w.Spec), w.Interval.Milliseconds(), ms(w.ExpiresAt), Active, ms(now), w.ID); err != nil {
 		return false, err
 	}
 	_, err = tx.ExecContext(ctx, `DELETE FROM snapshots WHERE stream = ?`, WatchStream(w.ID))
@@ -204,10 +217,61 @@ func (s *Store) Watches(ctx context.Context) ([]Watch, error) {
 	return out, rows.Err()
 }
 
+// WatchesByRef lists every watch matching ref, oldest first.
+func (s *Store) WatchesByRef(ctx context.Context, ref string) ([]Watch, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+watchColumns+` FROM watches WHERE ref = ? ORDER BY created_at, id`, ref)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Watch
+	for rows.Next() {
+		w, err := scanWatch(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, w)
+	}
+	return out, rows.Err()
+}
+
 // DeleteWatch removes a watch and its snapshot. Wakes already queued for it
 // still deliver.
 func (s *Store) DeleteWatch(ctx context.Context, id string) error {
 	return s.tx(ctx, func(tx *sql.Tx) error { return deleteWatch(ctx, tx, id) })
+}
+
+// DeleteWatchesByRef idempotently cancels all active watches matching ref by
+// removing them and their snapshots in one transaction. Already-completed or
+// expired watches are left untouched. Returns the cancelled watch IDs (empty
+// slice when none matched).
+func (s *Store) DeleteWatchesByRef(ctx context.Context, ref string) ([]string, error) {
+	ids := []string{}
+	err := s.tx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT id FROM watches WHERE ref = ? AND status = ? ORDER BY created_at, id`, ref, Active)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return err
+			}
+			ids = append(ids, id)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, id := range ids {
+			if err := deleteWatch(ctx, tx, id); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return ids, err
 }
 
 func deleteWatch(ctx context.Context, tx *sql.Tx, id string) error {
@@ -230,8 +294,9 @@ func deleteWatch(ctx context.Context, tx *sql.Tx, id string) error {
 // scheduled watches.
 func (s *Store) ClaimDuePolls(ctx context.Context, now time.Time) ([]Watch, error) {
 	var due []Watch
+	nowMS := ms(now)
 	err := s.tx(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT `+watchColumns+` FROM watches WHERE status = ? AND next_poll_at <= ? ORDER BY next_poll_at, id`, Active, ms(now))
+		rows, err := tx.QueryContext(ctx, `SELECT `+watchColumns+` FROM watches WHERE status = ? AND next_poll_at <= ? AND (expires_at = 0 OR expires_at > ?) ORDER BY next_poll_at, id`, Active, nowMS, nowMS)
 		if err != nil {
 			return err
 		}
@@ -286,6 +351,100 @@ func (s *Store) NextPollAt(ctx context.Context) (at time.Time, ok bool, err erro
 	return fromMS(v.Int64), v.Valid, err
 }
 
+// NextExpiryAt is when the earliest active watch with an expiry deadline expires.
+// ok is false when no active watch has an expiry.
+func (s *Store) NextExpiryAt(ctx context.Context) (at time.Time, ok bool, err error) {
+	var v sql.NullInt64
+	err = s.db.QueryRowContext(ctx, `SELECT MIN(expires_at) FROM watches WHERE status = ? AND expires_at > 0`, Active).Scan(&v)
+	return fromMS(v.Int64), v.Valid, err
+}
+
+// ExpireResolution provides the delivery destinations for an expiring watch
+// without coupling the store package to the watch spec JSON format.
+type ExpireResolution struct {
+	Targets []string
+	Args    map[string]string
+	Webhook json.RawMessage
+}
+
+// ExpireWatches atomically retires every active watch whose expires_at <= now
+// to status "expired" and enqueues a kind:"expired" transition event through
+// the outbox in the same transaction.
+func (s *Store) ExpireWatches(ctx context.Context, now time.Time, resolve func(Watch) (ExpireResolution, error)) ([]Watch, error) {
+	var expired []Watch
+	err := s.tx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT `+watchColumns+` FROM watches WHERE status = ? AND expires_at > 0 AND expires_at <= ? ORDER BY expires_at, id`, Active, ms(now))
+		if err != nil {
+			return err
+		}
+		var due []Watch
+		for rows.Next() {
+			w, err := scanWatch(rows)
+			if err != nil {
+				rows.Close()
+				return err
+			}
+			due = append(due, w)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, w := range due {
+			res, err := tx.ExecContext(ctx, `UPDATE watches SET status = ? WHERE id = ? AND status = ?`, Expired, w.ID, Active)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n == 0 {
+				continue
+			}
+			state := map[string]any{}
+			var raw string
+			err = tx.QueryRowContext(ctx, `SELECT state FROM snapshots WHERE stream = ?`, WatchStream(w.ID)).Scan(&raw)
+			switch {
+			case errors.Is(err, sql.ErrNoRows):
+			case err != nil:
+				return err
+			default:
+				var snap transition.Snapshot
+				if err := transition.Decode([]byte(raw), &snap); err != nil {
+					return err
+				}
+				if snap.Fields != nil {
+					state = snap.Fields
+				}
+			}
+			var dest ExpireResolution
+			if resolve != nil {
+				if dest, err = resolve(w); err != nil {
+					return err
+				}
+			}
+			tr := &transition.Transition{
+				Kind:  transition.Expired,
+				State: state,
+				At:    now,
+			}
+			u := Update{
+				Stream:   WatchStream(w.ID),
+				Subject:  w.Subject,
+				WatchID:  w.ID,
+				WatchRef: w.Ref,
+				Targets:  dest.Targets,
+				Args:     dest.Args,
+				Webhook:  dest.Webhook,
+			}
+			if err := insertEvent(ctx, tx, now, u, tr); err != nil {
+				return err
+			}
+			w.Status = Expired
+			expired = append(expired, w)
+		}
+		return nil
+	})
+	return expired, err
+}
+
 // RecordPoll stores a failed poll, which started at started. Like a
 // successful one, it leaves the next poll where it is, but not before after.
 func (s *Store) RecordPoll(ctx context.Context, id string, started, after time.Time, errMsg string) error {
@@ -298,6 +457,7 @@ func (s *Store) RecordPoll(ctx context.Context, id string, started, after time.T
 // poll backoff (excluding rate-limit deferrals and shutdown cancellations).
 type PollFailure struct {
 	WatchID   string
+	WatchRef  string
 	Subject   string
 	Started   time.Time
 	Now       time.Time
@@ -311,6 +471,7 @@ type PollFailure struct {
 	Backoff func(interval time.Duration, failures int) time.Duration
 	Targets []string
 	Args    map[string]string
+	Webhook json.RawMessage
 }
 
 // RecordPollFailure atomically increments consecutive_failures, updates
@@ -390,11 +551,13 @@ func (s *Store) RecordPollFailure(ctx context.Context, f PollFailure) (bool, err
 				At:    f.Started,
 			}
 			u := Update{
-				Stream:  WatchStream(f.WatchID),
-				Subject: f.Subject,
-				WatchID: f.WatchID,
-				Targets: f.Targets,
-				Args:    f.Args,
+				Stream:   WatchStream(f.WatchID),
+				Subject:  f.Subject,
+				WatchID:  f.WatchID,
+				WatchRef: f.WatchRef,
+				Targets:  f.Targets,
+				Args:     f.Args,
+				Webhook:  f.Webhook,
 			}
 			if err := insertEvent(ctx, tx, f.Started, u, tr); err != nil {
 				return err
@@ -418,9 +581,9 @@ func (s *Store) InsertWatchWithBaseline(ctx context.Context, w Watch, observedAt
 	var out Applied
 	err := s.tx(ctx, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, `
-			INSERT INTO watches (id, subject, reset_key, spec, origin, status, interval_ms, next_poll_at, last_poll_at, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`,
-			w.ID, w.Subject, w.ResetKey, string(w.Spec), w.Origin, Active, w.Interval.Milliseconds(), ms(w.NextPollAt), ms(w.LastPollAt), ms(w.CreatedAt))
+			INSERT INTO watches (id, subject, reset_key, ref, spec, origin, status, interval_ms, expires_at, next_poll_at, last_poll_at, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`,
+			w.ID, w.Subject, w.ResetKey, w.Ref, string(w.Spec), w.Origin, Active, w.Interval.Milliseconds(), ms(w.ExpiresAt), ms(w.NextPollAt), ms(w.LastPollAt), ms(w.CreatedAt))
 		if err != nil {
 			return err
 		}

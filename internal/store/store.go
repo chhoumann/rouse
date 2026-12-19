@@ -168,6 +168,13 @@ CREATE INDEX outbox_active_due ON outbox(target, next_attempt_at, id) WHERE stat
 CREATE INDEX outbox_active_group ON outbox(stream, target, status, id) WHERE status IN ('pending', 'delivering');
 CREATE INDEX outbox_event ON outbox(event_id);
 CREATE INDEX outbox_status ON outbox(status, id);
+`, `
+ALTER TABLE watches ADD COLUMN ref TEXT NOT NULL DEFAULT '';
+ALTER TABLE watches ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX watches_ref ON watches(ref) WHERE ref != '';
+CREATE INDEX watches_expires ON watches(expires_at) WHERE status = 'active' AND expires_at > 0;
+ALTER TABLE events ADD COLUMN watch_ref TEXT NOT NULL DEFAULT '';
+ALTER TABLE outbox ADD COLUMN webhook TEXT NOT NULL DEFAULT '';
 `}
 
 func (s *Store) migrate(ctx context.Context) error {

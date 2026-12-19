@@ -862,8 +862,8 @@ func TestOpenMigratesV4ToV5PreservingRows(t *testing.T) {
 	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 5 {
-		t.Fatalf("user_version = %d, want 5", version)
+	if version != len(migrations) {
+		t.Fatalf("user_version = %d, want %d", version, len(migrations))
 	}
 	if err := s.db.QueryRow(`PRAGMA foreign_keys`).Scan(&fk); err != nil || fk != 1 {
 		t.Fatalf("foreign_keys = %d (err %v), want 1", fk, err)
@@ -1445,5 +1445,232 @@ func TestClaimDuePollsLargeIntervalNoOverflow(t *testing.T) {
 	want := t0.Add(huge).Add(huge / 2)
 	if !wb.NextPollAt.Equal(want) {
 		t.Fatalf("huge-b NextPollAt = %v, want %v (overflowed?)", wb.NextPollAt, want)
+	}
+}
+
+func TestUpgradeFromV5ToV6PreservesRowsAndAddsRefExpiryWebhook(t *testing.T) {
+	path := tempDB(t)
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 5 {
+		if _, err := raw.Exec(migrations[i]); err != nil {
+			raw.Close()
+			t.Fatalf("migration %d: %v", i+1, err)
+		}
+	}
+	if _, err := raw.Exec(`PRAGMA user_version = 5`); err != nil {
+		raw.Close()
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`
+		INSERT INTO watches (id, subject, reset_key, spec, origin, status, interval_ms, next_poll_at, created_at)
+		VALUES ('w_old', 'github.pr:acme/app#1', 'acme/app#1', '{"id":"w_old","kind":"github.pr","ref":"acme/app#1","target":"bot"}', 'api', 'active', 60000, ?, ?)`,
+		ms(t0), ms(t0)); err != nil {
+		raw.Close()
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`
+		INSERT INTO events (stream, subject, watch_id, route, kind, summary, transition, created_at)
+		VALUES (?, 'github.pr:acme/app#1', 'w_old', '', 'substantive', 'changed', '{"kind":"substantive","state":{"s":"a"}}', ?)`,
+		WatchStream("w_old"), ms(t0)); err != nil {
+		raw.Close()
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`
+		INSERT INTO outbox (event_id, stream, target, args, status, attempts, next_attempt_at, created_at)
+		VALUES (1, ?, 'bot', '{}', 'pending', 0, ?, ?)`,
+		WatchStream("w_old"), ms(t0), ms(t0)); err != nil {
+		raw.Close()
+		t.Fatal(err)
+	}
+	raw.Close()
+
+	s := open(t, path)
+	var version int
+	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != 6 || version != len(migrations) {
+		t.Fatalf("user_version = %d, want 6", version)
+	}
+	for _, idx := range []string{"watches_ref", "watches_expires"} {
+		var n int
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?`, idx).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != 1 {
+			t.Fatalf("index %s missing after migration 6", idx)
+		}
+	}
+	w, err := s.Watch(ctx, "w_old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.Ref != "" || !w.ExpiresAt.IsZero() || w.Status != Active {
+		t.Fatalf("upgraded watch = %+v", w)
+	}
+	evs, err := s.Events(ctx, "github.pr:acme/app#1", 10)
+	if err != nil || len(evs) != 1 || evs[0].WatchRef != "" {
+		t.Fatalf("upgraded events = %+v (err %v)", evs, err)
+	}
+	rows, err := s.Outbox(ctx, Pending, 10)
+	if err != nil || len(rows) != 1 || len(rows[0].Webhook) != 0 || rows[0].WatchRef != "" {
+		t.Fatalf("upgraded outbox = %+v (err %v)", rows, err)
+	}
+}
+
+func TestWatchExpiryRetiresAtomicallyAndStopsPolling(t *testing.T) {
+	s := open(t, tempDB(t))
+	expAt := t0.Add(5 * time.Minute)
+	insert(t, s, Watch{
+		ID: "w_exp", Subject: "http.json:https://example.com/a", Ref: "job-exp",
+		Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Hour,
+		ExpiresAt: expAt, NextPollAt: t0, CreatedAt: t0,
+	})
+	insert(t, s, Watch{
+		ID: "w_done", Subject: "http.json:https://example.com/b", Ref: "job-done",
+		Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Hour,
+		ExpiresAt: expAt, NextPollAt: t0, CreatedAt: t0,
+	})
+
+	// Seed baseline snapshot for w_exp and complete w_done before expiry.
+	uExp := Update{
+		Stream: WatchStream("w_exp"), Subject: "http.json:https://example.com/a", WatchID: "w_exp", WatchRef: "job-exp", Targets: []string{"bot"},
+		Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
+			return transition.Snapshot{Fields: map[string]any{"status": "waiting"}, Fingerprint: "fp1"}, nil, nil
+		},
+	}
+	uDone := Update{
+		Stream: WatchStream("w_done"), Subject: "http.json:https://example.com/b", WatchID: "w_done", WatchRef: "job-done", Targets: []string{"bot"},
+		Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
+			return transition.Snapshot{Fields: map[string]any{"status": "done"}, Fingerprint: "fp2", Completed: true}, nil, nil
+		},
+	}
+	if _, err := s.Apply(ctx, t0, Batch{Updates: []Update{uExp, uDone}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// NextExpiryAt reports expAt for the active watch.
+	if nextExp, ok, err := s.NextExpiryAt(ctx); err != nil || !ok || !nextExp.Equal(expAt) {
+		t.Fatalf("NextExpiryAt = %v, %v, %v; want %v", nextExp, ok, err, expAt)
+	}
+
+	// At expAt, ClaimDuePolls must NOT claim the expired watch even before ExpireWatches runs.
+	if due, err := s.ClaimDuePolls(ctx, expAt); err != nil || len(due) != 0 {
+		t.Fatalf("ClaimDuePolls at expAt = %+v (err %v), want 0", due, err)
+	}
+	// Fold must NOT nudge an expired watch.
+	fold := observe("route:r:x", transition.Observation{"v": 1}, "bot")
+	fold.Subject, fold.Fold = "http.json:https://example.com/a", true
+	if res, err := s.Apply(ctx, expAt, Batch{Updates: []Update{fold}}); err != nil || res.Nudged != 0 {
+		t.Fatalf("Fold at expAt nudged expired watch: %+v %v", res, err)
+	}
+
+	webhookSpec := json.RawMessage(`{"url":"https://cb.example.com/exp"}`)
+	expired, err := s.ExpireWatches(ctx, expAt, func(w Watch) (ExpireResolution, error) {
+		return ExpireResolution{Targets: []string{"bot", InlineWebhookTarget}, Args: map[string]string{"k": "v"}, Webhook: webhookSpec}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(expired) != 1 || expired[0].ID != "w_exp" || expired[0].Status != Expired {
+		t.Fatalf("expired = %+v, want only w_exp", expired)
+	}
+	if got, _ := s.Watch(ctx, "w_exp"); got.Status != Expired {
+		t.Fatalf("w_exp status = %s, want expired", got.Status)
+	}
+	if got, _ := s.Watch(ctx, "w_done"); got.Status != Completed {
+		t.Fatalf("w_done status = %s, want completed", got.Status)
+	}
+	if _, ok, _ := s.NextExpiryAt(ctx); ok {
+		t.Fatal("NextExpiryAt still reported an expiry after all watches retired")
+	}
+
+	// Verify atomic expired event and outbox rows (both named target and @webhook).
+	// Note: the non-nudged fold route fell through and emitted an event on the
+	// same subject, so the newest event (evs[0]) is w_exp's expired event.
+	evs, err := s.Events(ctx, "http.json:https://example.com/a", 10)
+	if err != nil || len(evs) < 1 || evs[0].WatchID != "w_exp" || evs[0].Kind != string(transition.Expired) || evs[0].WatchRef != "job-exp" {
+		t.Fatalf("expired events = %+v (err %v)", evs, err)
+	}
+	var tr transition.Transition
+	if err := transition.Decode(evs[0].Transition, &tr); err != nil || tr.State["status"] != "waiting" {
+		t.Fatalf("expired transition = %+v (err %v), want last snapshot state preserved", tr, err)
+	}
+	rows, err := s.Outbox(ctx, Pending, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var expRows []OutboxRow
+	for _, r := range rows {
+		if r.EventID == evs[0].ID {
+			expRows = append(expRows, r)
+		}
+	}
+	if len(expRows) != 2 {
+		t.Fatalf("outbox rows for expired event = %+v, want 2", expRows)
+	}
+	sawWebhook := false
+	for _, r := range expRows {
+		if r.WatchRef != "job-exp" {
+			t.Fatalf("outbox row missing WatchRef: %+v", r)
+		}
+		if r.Target == InlineWebhookTarget {
+			sawWebhook = string(r.Webhook) == string(webhookSpec)
+		}
+	}
+	if !sawWebhook {
+		t.Fatalf("inline webhook row missing webhook spec: %+v", expRows)
+	}
+}
+
+func TestWatchesByRefAndIdempotentDeleteByRef(t *testing.T) {
+	s := open(t, tempDB(t))
+	for _, w := range []Watch{
+		{ID: "w1", Subject: "x:1", Ref: "corr-a", Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Minute, NextPollAt: t0, CreatedAt: t0},
+		{ID: "w2", Subject: "x:2", Ref: "corr-a", Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Minute, NextPollAt: t0, CreatedAt: t0.Add(time.Second)},
+		{ID: "w3", Subject: "x:3", Ref: "corr-a", Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Minute, NextPollAt: t0, CreatedAt: t0.Add(2 * time.Second)},
+		{ID: "w4", Subject: "x:4", Ref: "corr-b", Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Minute, NextPollAt: t0, CreatedAt: t0},
+	} {
+		insert(t, s, w)
+	}
+	// Mark w3 completed so DeleteWatchesByRef leaves retired watches untouched.
+	complete := Update{
+		Stream: WatchStream("w3"), Subject: "x:3", WatchID: "w3",
+		Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
+			return transition.Snapshot{Fields: map[string]any{"done": true}, Fingerprint: "done", Completed: true}, nil, nil
+		},
+	}
+	if _, err := s.Apply(ctx, t0, Batch{Updates: []Update{complete}}); err != nil {
+		t.Fatal(err)
+	}
+
+	byRef, err := s.WatchesByRef(ctx, "corr-a")
+	if err != nil || len(byRef) != 3 {
+		t.Fatalf("WatchesByRef(corr-a) = %d, err %v; want 3", len(byRef), err)
+	}
+
+	ids, err := s.DeleteWatchesByRef(ctx, "corr-a")
+	if err != nil || len(ids) != 2 || ids[0] != "w1" || ids[1] != "w2" {
+		t.Fatalf("DeleteWatchesByRef(corr-a) = %v, err %v; want [w1 w2]", ids, err)
+	}
+	// Second cancel on the same ref (with completed w3 still present) is a clean idempotent no-op.
+	ids2, err := s.DeleteWatchesByRef(ctx, "corr-a")
+	if err != nil || len(ids2) != 0 {
+		t.Fatalf("second DeleteWatchesByRef(corr-a) = %v, err %v; want []", ids2, err)
+	}
+	// Unknown ref is also a clean idempotent no-op.
+	idsUnknown, err := s.DeleteWatchesByRef(ctx, "does-not-exist")
+	if err != nil || len(idsUnknown) != 0 {
+		t.Fatalf("DeleteWatchesByRef(unknown) = %v, err %v; want []", idsUnknown, err)
+	}
+	// Completed w3 and unrelated w4 remain untouched.
+	if w3, err := s.Watch(ctx, "w3"); err != nil || w3.Status != Completed {
+		t.Fatalf("w3 after ref cancel = %+v, err %v", w3, err)
+	}
+	if w4, err := s.Watch(ctx, "w4"); err != nil || w4.Status != Active {
+		t.Fatalf("w4 after corr-a cancel = %+v, err %v", w4, err)
 	}
 }

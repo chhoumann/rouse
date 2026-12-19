@@ -573,3 +573,15 @@ func TestErrorTransitionSummary(t *testing.T) {
 		t.Fatalf("summary = %q\nwant      %q", got, want)
 	}
 }
+
+func TestExpiredTransitionSummary(t *testing.T) {
+	tr := Transition{
+		Kind:  Expired,
+		State: map[string]any{"status": "pending"},
+		At:    t0,
+	}
+	want := "http.json:https://example.com/job: watch expired"
+	if got := Summary("http.json:https://example.com/job", tr); got != want {
+		t.Fatalf("summary = %q, want %q", got, want)
+	}
+}

@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/chhoumann/rouse/internal/api"
 	"github.com/chhoumann/rouse/internal/daemon"
@@ -211,5 +212,135 @@ func TestWatchDefaultIntervalOutput(t *testing.T) {
 	wantExplicit := "w_1 watching github.pr:acme/app#1 -> a every 15s\n"
 	if out.String() != wantExplicit {
 		t.Fatalf("watch output = %q, want %q", out.String(), wantExplicit)
+	}
+}
+
+func TestWatchNewPrimitiveFlagsOnWireAndValidation(t *testing.T) {
+	var gotSpec api.WatchSpec
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewDecoder(r.Body).Decode(&gotSpec)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		json.NewEncoder(w).Encode(api.Watch{
+			ID:        "w_cb",
+			Subject:   "http.json:" + gotSpec.Ref,
+			Ref:       gotSpec.ExternalRef,
+			Spec:      gotSpec,
+			ExpiresAt: time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC),
+		})
+	}))
+	defer srv.Close()
+	c := api.NewClient(srv.URL, "", "")
+
+	var out bytes.Buffer
+	err := watch(context.Background(), c, []string{
+		"http", "https://src.example.com/job/1",
+		"--field", "status=status",
+		"--ref", "corr-99",
+		"--ttl", "15m",
+		"--webhook-url", "https://cb.example.com/done",
+		"--webhook-method", "PUT",
+		"--webhook-header", "X-Source: ci",
+		"--webhook-header-secret", "X-Key: env:MY_KEY",
+		"--webhook-bearer", "env:MY_BEARER",
+		"--webhook-secret", "file:/run/secrets/hmac",
+		"--webhook-signature-header", "X-Sig",
+		"--webhook-body", `{"ok":true,"delivery_id":"{{delivery_id}}"}`,
+		"--webhook-expire-body", `{"ok":false,"delivery_id":"{{delivery_id}}"}`,
+	}, &out)
+	if err != nil {
+		t.Fatalf("watch with webhook+ttl+ref: %v", err)
+	}
+	if gotSpec.ExternalRef != "corr-99" || gotSpec.TTL != "15m" || gotSpec.Target != "" || gotSpec.Webhook == nil {
+		t.Fatalf("sent spec = %+v", gotSpec)
+	}
+	wb := gotSpec.Webhook
+	if wb.URL != "https://cb.example.com/done" || wb.Method != "PUT" || wb.Headers["X-Source"] != "ci" ||
+		wb.SecretHeaders["X-Key"] != "env:MY_KEY" || wb.Bearer != "env:MY_BEARER" ||
+		wb.Secret != "file:/run/secrets/hmac" || wb.SignatureHeader != "X-Sig" ||
+		string(wb.Body) != `{"ok":true,"delivery_id":"{{delivery_id}}"}` ||
+		string(wb.ExpireBody) != `{"ok":false,"delivery_id":"{{delivery_id}}"}` {
+		t.Fatalf("sent webhook = %+v", wb)
+	}
+	if !strings.Contains(out.String(), "webhook(https://cb.example.com/done)") || !strings.Contains(out.String(), "ref=corr-99") {
+		t.Fatalf("watch output = %q", out.String())
+	}
+
+	// Usage validation errors return usageError (exit 2).
+	for _, bad := range [][]string{
+		{"pr", "acme/app#1"}, // neither --target nor --webhook-url
+		{"pr", "acme/app#1", "--target", "a", "--webhook-bearer", "env:TOK"},                                        // --webhook-* without --webhook-url
+		{"pr", "acme/app#1", "--target", "a", "--ttl", "5m", "--expires-at", "2027-01-01T00:00:00Z"},                // both ttl and expires-at
+		{"pr", "acme/app#1", "--target", "a", "--ttl", "-1s"},                                                       // non-positive ttl
+		{"pr", "acme/app#1", "--target", "a", "--expires-at", "not-a-timestamp"},                                    // invalid expires-at
+		{"pr", "acme/app#1", "--webhook-url", "https://cb.example.com", "--webhook-body", "{bad"},                   // invalid body json
+		{"pr", "acme/app#1", "--webhook-url", "https://cb.example.com", "--webhook-expire-body", "{bad"},            // invalid expire body json
+		{"pr", "acme/app#1", "--webhook-url", "https://cb.example.com", "--webhook-header-secret", "missing-colon"}, // bad header syntax
+	} {
+		out.Reset()
+		err := watch(context.Background(), c, bad, &out)
+		var u usageError
+		if !errors.As(err, &u) {
+			t.Errorf("watch(%v): err = %v, want usageError", bad, err)
+		}
+	}
+}
+
+func TestUnwatchByRefAndIfExists(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("DELETE /api/v1/watches", func(w http.ResponseWriter, r *http.Request) {
+		ref := r.URL.Query().Get("ref")
+		res := api.CancelByRefResult{Ref: ref, Cancelled: 0, IDs: []string{}}
+		if ref == "active-ref" {
+			res.Cancelled = 1
+			res.IDs = []string{"w_1"}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(res)
+	})
+	mux.HandleFunc("DELETE /api/v1/watches/{id}", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		json.NewEncoder(w).Encode(api.Error{Error: "not found"})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	c := api.NewClient(srv.URL, "", "")
+
+	var out bytes.Buffer
+	if err := unwatch(context.Background(), c, []string{"--ref", "active-ref", "--json"}, &out); err != nil {
+		t.Fatalf("unwatch --ref active-ref: %v", err)
+	}
+	var res api.CancelByRefResult
+	if err := json.Unmarshal(out.Bytes(), &res); err != nil || res.Cancelled != 1 || res.IDs[0] != "w_1" {
+		t.Fatalf("unwatch --ref json = %s (%v)", out.String(), err)
+	}
+
+	out.Reset()
+	if err := unwatch(context.Background(), c, []string{"--ref", "missing-ref", "--json"}, &out); err != nil {
+		t.Fatalf("unwatch --ref missing-ref: %v", err)
+	}
+	if err := json.Unmarshal(out.Bytes(), &res); err != nil || res.Cancelled != 0 || len(res.IDs) != 0 {
+		t.Fatalf("unwatch --ref missing json = %s (%v)", out.String(), err)
+	}
+
+	out.Reset()
+	if err := unwatch(context.Background(), c, []string{"w_gone", "--if-exists", "--json"}, &out); err != nil {
+		t.Fatalf("unwatch w_gone --if-exists: %v", err)
+	}
+	if !strings.Contains(out.String(), `"removed": false`) {
+		t.Fatalf("unwatch --if-exists json = %s", out.String())
+	}
+
+	for _, bad := range [][]string{
+		{},
+		{"w_1", "--ref", "r"},
+		{"--ref", ""},
+	} {
+		out.Reset()
+		err := unwatch(context.Background(), c, bad, &out)
+		var u usageError
+		if !errors.As(err, &u) {
+			t.Errorf("unwatch(%v): err = %v, want usageError", bad, err)
+		}
 	}
 }

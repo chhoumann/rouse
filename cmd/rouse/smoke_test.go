@@ -366,3 +366,263 @@ targets:
 		t.Fatal("socket left behind after shutdown")
 	}
 }
+
+func TestBinaryWatchPrimitives(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs the binary")
+	}
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "rouse")
+	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("go build: %v\n%s", err, out)
+	}
+	sockDir, err := os.MkdirTemp("", "rouse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockDir)
+	sock := filepath.Join(sockDir, "rouse.sock")
+
+	var mu sync.Mutex
+	jobStatus := "running"
+	var ttlPolls, cancelPolls int
+	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		switch r.URL.Path {
+		case "/ttl":
+			ttlPolls++
+			w.Write([]byte(`{"status":"waiting"}`))
+		case "/cancel":
+			cancelPolls++
+			w.Write([]byte(`{"status":"waiting"}`))
+		default:
+			fmt.Fprintf(w, `{"status":%q}`, jobStatus)
+		}
+		mu.Unlock()
+	}))
+	defer src.Close()
+
+	type cbReq struct {
+		path   string
+		method string
+		auth   string
+		sig    string
+		idem   string
+		kind   string
+		ref    string
+		body   map[string]any
+	}
+	var cbMu sync.Mutex
+	var cbReqs []cbReq
+	cb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var doc map[string]any
+		json.NewDecoder(r.Body).Decode(&doc)
+		cbMu.Lock()
+		cbReqs = append(cbReqs, cbReq{
+			path:   r.URL.Path,
+			method: r.Method,
+			auth:   r.Header.Get("Authorization"),
+			sig:    r.Header.Get("X-Rouse-Signature"),
+			idem:   r.Header.Get("Idempotency-Key"),
+			kind:   r.Header.Get("X-Rouse-Kind"),
+			ref:    r.Header.Get("X-Rouse-Ref"),
+			body:   doc,
+		})
+		cbMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer cb.Close()
+
+	// Daemon starts with ZERO configured targets (empty config!).
+	cfg := filepath.Join(dir, "rouse.yaml")
+	os.WriteFile(cfg, []byte("{}\n"), 0o600)
+
+	env := append(os.Environ(),
+		"ROUSE_HOME="+dir,
+		"ROUSE_SOCKET="+sock,
+		"ROUSE_URL=",
+		"ROUSE_TOKEN=",
+		"SMOKE_CB_BEARER=smoke-bearer-tok",
+		"SMOKE_CB_HMAC=smoke-hmac-key",
+	)
+	var serveLog bytes.Buffer
+	serve := exec.Command(bin, "serve", "--config", cfg, "--db", filepath.Join(dir, "rouse.db"))
+	serve.Env, serve.Stdout, serve.Stderr = env, &serveLog, &serveLog
+	if err := serve.Start(); err != nil {
+		t.Fatal(err)
+	}
+	served := make(chan error, 1)
+	go func() { served <- serve.Wait() }()
+	defer func() {
+		serve.Process.Kill()
+		if t.Failed() {
+			t.Logf("serve log:\n%s", serveLog.String())
+		}
+	}()
+
+	rouse := func(args ...string) (string, int) {
+		t.Helper()
+		cmd := exec.Command(bin, args...)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			return string(out), exit.ExitCode()
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(out), 0
+	}
+	must := func(args ...string) string {
+		t.Helper()
+		out, code := rouse(args...)
+		if code != 0 {
+			t.Fatalf("rouse %s: exit %d\n%s", strings.Join(args, " "), code, out)
+		}
+		return out
+	}
+	waitFor := func(what string, cond func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(15 * time.Second)
+		for !cond() {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s", what)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+
+	waitFor("daemon ready", func() bool { _, code := rouse("status"); return code == 0 })
+
+	// 1. Inline webhook watch with --ref, --webhook-bearer, --webhook-secret, custom body, no --target.
+	var jobWatch api.Watch
+	json.Unmarshal([]byte(must("watch", "http", src.URL+"/job",
+		"--field", "status=status",
+		"--ref", "job-101",
+		"--interval", "40ms",
+		"--complete-when", "status=passed",
+		"--webhook-url", cb.URL+"/job",
+		"--webhook-bearer", "env:SMOKE_CB_BEARER",
+		"--webhook-secret", "env:SMOKE_CB_HMAC",
+		"--webhook-body", `{"outcome":"passed","delivery_id":"{{delivery_id}}","ref":"{{ref}}","kind":"{{kind}}"}`,
+		"--json")), &jobWatch)
+
+	showOut := must("show", jobWatch.ID)
+	if !strings.Contains(showOut, "ref         job-101") || !strings.Contains(showOut, cb.URL+"/job") {
+		t.Fatalf("show output:\n%s", showOut)
+	}
+
+	mu.Lock()
+	jobStatus = "passed"
+	mu.Unlock()
+
+	waitFor("job callback delivered", func() bool {
+		cbMu.Lock()
+		defer cbMu.Unlock()
+		return slices.ContainsFunc(cbReqs, func(r cbReq) bool { return r.path == "/job" })
+	})
+
+	// 2. TTL watch with --webhook-expire-body expires cleanly and stops polling.
+	var ttlWatch api.Watch
+	json.Unmarshal([]byte(must("watch", "http", src.URL+"/ttl",
+		"--field", "status=status",
+		"--ref", "ttl-202",
+		"--interval", "1h",
+		"--ttl", "200ms",
+		"--webhook-url", cb.URL+"/ttl",
+		"--webhook-bearer", "env:SMOKE_CB_BEARER",
+		"--webhook-expire-body", `{"outcome":"expired","delivery_id":"{{delivery_id}}","ref":"{{ref}}"}`,
+		"--json")), &ttlWatch)
+	if ttlWatch.ExpiresAt.IsZero() {
+		t.Fatalf("ttl watch missing expires_at: %+v", ttlWatch)
+	}
+
+	waitFor("ttl expire callback delivered", func() bool {
+		cbMu.Lock()
+		defer cbMu.Unlock()
+		return slices.ContainsFunc(cbReqs, func(r cbReq) bool { return r.path == "/ttl" })
+	})
+	var ttlAfter api.Watch
+	json.Unmarshal([]byte(must("show", ttlWatch.ID, "--json")), &ttlAfter)
+	if ttlAfter.Status != "expired" {
+		t.Fatalf("ttl watch status = %q, want expired", ttlAfter.Status)
+	}
+	mu.Lock()
+	frozenTTLPolls := ttlPolls
+	mu.Unlock()
+	time.Sleep(120 * time.Millisecond)
+	mu.Lock()
+	if ttlPolls != frozenTTLPolls {
+		t.Fatalf("ttl watch kept polling after expiry: %d -> %d", frozenTTLPolls, ttlPolls)
+	}
+	mu.Unlock()
+
+	// Verify captured callbacks.
+	cbMu.Lock()
+	for _, r := range cbReqs {
+		if r.auth != "Bearer smoke-bearer-tok" || r.idem == "" || r.body["delivery_id"] != r.idem {
+			t.Errorf("bad callback %+v", r)
+		}
+		if r.path == "/job" && (r.sig == "" || r.body["outcome"] != "passed" || r.ref != "job-101") {
+			t.Errorf("bad /job callback %+v", r)
+		}
+		if r.path == "/ttl" && (r.sig != "" || r.kind != "expired" || r.body["outcome"] != "expired" || r.ref != "ttl-202") {
+			t.Errorf("bad /ttl callback %+v", r)
+		}
+	}
+	cbMu.Unlock()
+
+	// 3. Watch with --ref cancelled via `rouse unwatch --ref`, stops polling, second cancel is idempotent no-op.
+	must("watch", "http", src.URL+"/cancel",
+		"--field", "status=status",
+		"--ref", "cancel-303",
+		"--interval", "30ms",
+		"--webhook-url", cb.URL+"/cancel")
+
+	waitFor("cancel watch polling", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return cancelPolls >= 2
+	})
+	var listed []api.Watch
+	json.Unmarshal([]byte(must("list", "--ref", "cancel-303", "--json")), &listed)
+	if len(listed) != 1 || listed[0].Ref != "cancel-303" {
+		t.Fatalf("list --ref cancel-303 = %+v", listed)
+	}
+
+	var c1, c2 api.CancelByRefResult
+	json.Unmarshal([]byte(must("unwatch", "--ref", "cancel-303", "--json")), &c1)
+	if c1.Cancelled != 1 || len(c1.IDs) != 1 {
+		t.Fatalf("first unwatch --ref = %+v, want cancelled=1", c1)
+	}
+	json.Unmarshal([]byte(must("unwatch", "--ref", "cancel-303", "--json")), &c2)
+	if c2.Cancelled != 0 || len(c2.IDs) != 0 {
+		t.Fatalf("second unwatch --ref = %+v, want cancelled=0", c2)
+	}
+	time.Sleep(50 * time.Millisecond)
+	mu.Lock()
+	frozenCancelPolls := cancelPolls
+	mu.Unlock()
+	time.Sleep(120 * time.Millisecond)
+	mu.Lock()
+	if cancelPolls != frozenCancelPolls {
+		t.Fatalf("cancelled watch kept polling: %d -> %d", frozenCancelPolls, cancelPolls)
+	}
+	mu.Unlock()
+
+	// unwatch <id> --if-exists exits 0 on missing watch.
+	if out := must("unwatch", "w_missing", "--if-exists", "--json"); !strings.Contains(out, `"removed": false`) {
+		t.Fatalf("unwatch --if-exists = %q", out)
+	}
+
+	serve.Process.Signal(syscall.SIGTERM)
+	select {
+	case err := <-served:
+		if err != nil {
+			t.Fatalf("serve exited with %v after SIGTERM", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("serve did not stop on SIGTERM")
+	}
+}

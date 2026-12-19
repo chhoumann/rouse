@@ -60,7 +60,11 @@ func TestWatchTTLValidationExpiryZeroPollingAndExpireCallback(t *testing.T) {
 	h := start(t, fmt.Sprintf(`
 targets:
   bot: {type: webhook, url: %s}
-`, rec.srv.URL))
+  cb_sink:
+    type: webhook
+    url_prefix: %s/hooks/
+    bearer: env:EXP_BEARER
+`, rec.srv.URL, cb.URL))
 
 	ctx := context.Background()
 
@@ -102,16 +106,16 @@ targets:
 		}
 	}
 
-	// Register watch with interval (1h) MUCH longer than ttl (150ms) and both target + inline webhook.
-	// Proves pollLoop wakes up on NextExpiryAt instead of waiting for NextPollAt.
+	// Register watch with interval (1h) MUCH longer than ttl (150ms) combining
+	// --target bot and --webhook-target cb_sink.
 	w, err := h.client.AddWatch(ctx, api.WatchSpec{
 		Kind:        "http.json",
 		Ref:         src.URL,
 		ExternalRef: "ttl-case-1",
 		Target:      "bot",
 		Webhook: &target.WebhookSpec{
-			URL:        cb.URL + "/expire-hook",
-			Bearer:     "env:EXP_BEARER",
+			Target:     "cb_sink",
+			URL:        cb.URL + "/hooks/expire",
 			Body:       json.RawMessage(`{"outcome":"matched","delivery_id":"{{delivery_id}}"}`),
 			ExpireBody: json.RawMessage(`{"outcome":"expired","delivery_id":"{{delivery_id}}","ref":"{{ref}}","kind":"{{kind}}"}`),
 		},
@@ -126,13 +130,12 @@ targets:
 		t.Fatalf("registered watch = %+v, want non-zero ExpiresAt and Ref", w)
 	}
 
-	// Wait for watch to retire to expired and deliver to both bot and inline webhook.
 	eventually(t, "watch expired", func() bool {
 		got, err := h.client.Watch(ctx, w.ID)
 		return err == nil && got.Status == store.Expired
 	})
 	eventually(t, "bot received expired wake", func() bool { return len(rec.got()) == 1 })
-	eventually(t, "inline webhook received expire body", func() bool {
+	eventually(t, "cb_sink received expire body", func() bool {
 		cbMu.Lock()
 		defer cbMu.Unlock()
 		return len(cbPayloads) == 1
@@ -146,20 +149,19 @@ targets:
 	hdr := cbHeaders[0]
 	cbMu.Unlock()
 	if payload["outcome"] != "expired" || payload["ref"] != "ttl-case-1" || payload["kind"] != "expired" {
-		t.Fatalf("inline webhook expire payload = %#v", payload)
+		t.Fatalf("cb_sink expire payload = %#v", payload)
 	}
 	if hdr.Get("Authorization") != "Bearer exp-bearer-tok" || hdr.Get("Idempotency-Key") == "" || payload["delivery_id"] != hdr.Get("Idempotency-Key") {
-		t.Fatalf("inline webhook expire headers = %v payload = %#v", hdr, payload)
+		t.Fatalf("cb_sink expire headers = %v payload = %#v", hdr, payload)
 	}
 
-	// Ensure zero leaked polls happen after expiry.
+	// Zero leaked polls happen after expiry.
 	pollsAtExpiry := polls.Load()
 	time.Sleep(150 * time.Millisecond)
 	if after := polls.Load(); after != pollsAtExpiry {
 		t.Fatalf("polled %d times after expiry (at=%d after=%d)", after-pollsAtExpiry, pollsAtExpiry, after)
 	}
 
-	// Verify status counts include expired watches.
 	st, err := h.client.Status(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -169,15 +171,15 @@ targets:
 	}
 }
 
-func TestInlineWebhookCallbackWithoutNamedTargetsRetriesAndNeverStoresRawSecrets(t *testing.T) {
+func TestAPIvsConfigWebhookCredentialAndDestinationPolicy(t *testing.T) {
 	const (
 		rawBearer = "raw-bearer-secret-xyz-987"
 		rawHMAC   = "raw-hmac-secret-uvw-654"
 		rawFile   = "raw-file-header-secret-321"
 		rawQuery  = "raw-query-param-secret-111"
 	)
-	t.Setenv("INLINE_BEARER_ENV", rawBearer)
-	t.Setenv("INLINE_HMAC_ENV", rawHMAC)
+	t.Setenv("OP_BEARER_ENV", rawBearer)
+	t.Setenv("OP_HMAC_ENV", rawHMAC)
 	secFile := filepath.Join(t.TempDir(), "header.secret")
 	if err := os.WriteFile(secFile, []byte(rawFile+"\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -195,6 +197,7 @@ func TestInlineWebhookCallbackWithoutNamedTargetsRetriesAndNeverStoresRawSecrets
 	defer src.Close()
 
 	type delivery struct {
+		path   string
 		method string
 		auth   string
 		apiKey string
@@ -206,11 +209,12 @@ func TestInlineWebhookCallbackWithoutNamedTargetsRetriesAndNeverStoresRawSecrets
 	}
 	var cbMu sync.Mutex
 	var deliveries []delivery
-	failAttempts := 2
+	failFirstTwo := 2
 	cb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		cbMu.Lock()
 		deliveries = append(deliveries, delivery{
+			path:   r.URL.Path,
 			method: r.Method,
 			auth:   r.Header.Get("Authorization"),
 			apiKey: r.Header.Get("X-Secret-Key"),
@@ -220,13 +224,12 @@ func TestInlineWebhookCallbackWithoutNamedTargetsRetriesAndNeverStoresRawSecrets
 			ref:    r.Header.Get("X-Rouse-Ref"),
 			body:   body,
 		})
-		shouldFail := failAttempts > 0
+		shouldFail := strings.HasPrefix(r.URL.Path, "/api/items/") && failFirstTwo > 0
 		if shouldFail {
-			failAttempts--
+			failFirstTwo--
 		}
 		cbMu.Unlock()
 		if shouldFail {
-			// Echo secrets back in 503 body to prove error logging/outbox redacts them!
 			w.WriteHeader(http.StatusServiceUnavailable)
 			fmt.Fprintf(w, "boom %s %s %s", r.Header.Get("Authorization"), r.Header.Get("X-Secret-Key"), r.URL.RawQuery)
 			return
@@ -235,7 +238,16 @@ func TestInlineWebhookCallbackWithoutNamedTargetsRetriesAndNeverStoresRawSecrets
 	}))
 	defer cb.Close()
 
-	// Capture daemon logs and start daemon with ZERO configured targets!
+	// Target named "@webhook" is reserved, while another "@ops" name is allowed.
+	if _, err := New(Config{
+		DB:      filepath.Join(t.TempDir(), "r.db"),
+		Targets: map[string]target.Config{"@webhook": {Type: "exec", Command: []string{"true"}}},
+	}, quiet()); err == nil {
+		t.Fatal("daemon accepted reserved target name @webhook")
+	}
+
+	// 1. Fail-closed default: daemon without inline_webhooks.allowed_url_prefixes
+	// rejects standalone API inline webhooks AND any API credential refs with 403.
 	dir := t.TempDir()
 	var logBuf syncBuffer
 	opts := Options{
@@ -244,65 +256,138 @@ func TestInlineWebhookCallbackWithoutNamedTargetsRetriesAndNeverStoresRawSecrets
 		BackoffBase: 20 * time.Millisecond,
 		BackoffMax:  50 * time.Millisecond,
 	}
-	h := startIn(t, dir, ``, opts)
+	cfgYAML := fmt.Sprintf(`
+targets:
+  "@ops":
+    type: exec
+    command: ["true"]
+  api_sink:
+    type: webhook
+    url_prefix: %s/api/items/
+    bearer: env:OP_BEARER_ENV
+    secret_headers:
+      X-Secret-Key: file:%s
+    secret: env:OP_HMAC_ENV
+watches:
+  - id: cfg-inline
+    kind: http.json
+    ref: %s/cfg
+    fields: {status: status}
+    interval: 30ms
+    external_ref: cfg-ref-1
+    policy:
+      emit_initial: true
+      auto_complete: {status: {in: [done]}}
+    webhook:
+      url: %s/cfg-cb
+      bearer: env:OP_BEARER_ENV
+`, cb.URL, secFile, src.URL, cb.URL)
+
+	h := startIn(t, dir, cfgYAML, opts)
 	ctx := context.Background()
 
+	// API must reject credential refs (bearer, secret, secret_headers) with 403.
+	for name, wb := range map[string]*target.WebhookSpec{
+		"api bearer":        {URL: cb.URL + "/api/items/1", Bearer: "env:OP_BEARER_ENV"},
+		"api secret":        {URL: cb.URL + "/api/items/1", Secret: "env:OP_HMAC_ENV"},
+		"api secret_header": {URL: cb.URL + "/api/items/1", SecretHeaders: map[string]string{"X-Key": "file:" + secFile}},
+		"api target+bearer": {Target: "api_sink", URL: cb.URL + "/api/items/1", Bearer: "env:OP_BEARER_ENV"},
+		"api inline closed": {URL: cb.URL + "/unapproved"},
+	} {
+		_, err := h.client.AddWatchWithOptions(ctx, api.WatchSpec{
+			Kind: "http.json", Ref: src.URL, Fields: map[string]string{"status": "status"}, Webhook: wb,
+		}, api.AddWatchOptions{NoVerify: true})
+		var apiErr *api.APIError
+		if !errors.As(err, &apiErr) || apiErr.Code != http.StatusForbidden {
+			t.Errorf("%s: err = %v, want 403 Forbidden", name, err)
+		}
+	}
+
+	// API watch referencing api_sink outside url_prefix or with traversal is rejected.
+	for name, badURL := range map[string]string{
+		"outside prefix": cb.URL + "/api/other/1",
+		"traversal":      cb.URL + "/api/items/../admin",
+		"encoded slash":  cb.URL + "/api/items/1%2f..%2fadmin",
+	} {
+		_, err := h.client.AddWatchWithOptions(ctx, api.WatchSpec{
+			Kind: "http.json", Ref: src.URL, Fields: map[string]string{"status": "status"},
+			Webhook: &target.WebhookSpec{Target: "api_sink", URL: badURL},
+		}, api.AddWatchOptions{NoVerify: true})
+		var apiErr *api.APIError
+		if !errors.As(err, &apiErr) || apiErr.Code != http.StatusBadRequest {
+			t.Errorf("%s: err = %v, want 400 Bad Request", name, err)
+		}
+	}
+
+	// Config watch with inline webhook + secret refs delivers cleanly!
+	eventually(t, "config inline webhook delivered", func() bool {
+		cbMu.Lock()
+		defer cbMu.Unlock()
+		for _, d := range deliveries {
+			if d.path == "/cfg-cb" && d.auth == "Bearer "+rawBearer && d.ref == "cfg-ref-1" {
+				return true
+			}
+		}
+		return false
+	})
+
+	// API watch bound to operator url_prefix target delivers with operator creds,
+	// retries on 503 with deterministic Idempotency-Key + body delivery_id, and
+	// NEVER writes raw secrets into SQLite or daemon logs.
 	w, err := h.client.AddWatch(ctx, api.WatchSpec{
 		Kind:        "http.json",
 		Ref:         src.URL,
 		ExternalRef: "verify-42",
 		Webhook: &target.WebhookSpec{
-			URL:           cb.URL + "/api/items/42/verify?key=" + rawQuery,
-			Method:        http.MethodPatch,
-			Headers:       map[string]string{"X-Caller": "rouse-e2e"},
-			Bearer:        "env:INLINE_BEARER_ENV",
-			SecretHeaders: map[string]string{"X-Secret-Key": "file:" + secFile},
-			Secret:        "env:INLINE_HMAC_ENV",
-			Body:          json.RawMessage(`{"verified":true,"delivery_id":"{{delivery_id}}","ref":"{{ref}}","watch_id":"{{watch_id}}","kind":"{{kind}}"}`),
+			Target:  "api_sink",
+			URL:     cb.URL + "/api/items/42/verify?key=" + rawQuery,
+			Method:  http.MethodPatch,
+			Headers: map[string]string{"X-Caller": "rouse-e2e"},
+			Body:    json.RawMessage(`{"verified":true,"delivery_id":"{{delivery_id}}","ref":"{{ref}}","watch_id":"{{watch_id}}","kind":"{{kind}}"}`),
 		},
 		Fields:   map[string]string{"status": "status"},
 		Interval: "30ms",
 		Policy:   api.PolicySpec{AutoComplete: transition.Match{"status": {In: []string{"done"}}}},
 	})
 	if err != nil {
-		t.Fatalf("AddWatch with inline webhook only: %v", err)
+		t.Fatalf("AddWatch with webhook.target api_sink: %v", err)
 	}
-	// API response must redact query string in webhook URL and must never expose raw secrets.
 	if strings.Contains(w.Spec.Webhook.URL, rawQuery) || !strings.Contains(w.Spec.Webhook.URL, "?redacted") {
 		t.Fatalf("API watch webhook URL not redacted: %q", w.Spec.Webhook.URL)
 	}
 
-	// Trigger completion transition.
 	srcMu.Lock()
 	statusVal = "done"
 	srcMu.Unlock()
 
-	eventually(t, "inline webhook delivered after 5xx retries", func() bool {
+	eventually(t, "api_sink delivered after 5xx retries", func() bool {
 		rows, err := h.client.Outbox(ctx, store.Delivered, 10)
-		return err == nil && len(rows) == 1
+		if err != nil {
+			return false
+		}
+		for _, r := range rows {
+			if r.Target == "api_sink" {
+				return true
+			}
+		}
+		return false
 	})
 
 	cbMu.Lock()
-	got := append([]delivery(nil), deliveries...)
-	cbMu.Unlock()
-	if len(got) != 3 {
-		t.Fatalf("got %d attempts, want 3 (2 failures + 1 success)", len(got))
+	var itemDeliveries []delivery
+	for _, d := range deliveries {
+		if d.path == "/api/items/42/verify" {
+			itemDeliveries = append(itemDeliveries, d)
+		}
 	}
-	for i, d := range got {
-		if d.method != http.MethodPatch {
-			t.Errorf("attempt %d method = %q, want PATCH", i, d.method)
-		}
-		if d.auth != "Bearer "+rawBearer {
-			t.Errorf("attempt %d auth = %q", i, d.auth)
-		}
-		if d.apiKey != rawFile {
-			t.Errorf("attempt %d X-Secret-Key = %q", i, d.apiKey)
-		}
-		if d.idem == "" || d.idem != got[0].idem {
-			t.Errorf("attempt %d Idempotency-Key = %q, want deterministic %q", i, d.idem, got[0].idem)
-		}
-		if d.kind != "substantive" || d.ref != "verify-42" {
-			t.Errorf("attempt %d kind=%q ref=%q", i, d.kind, d.ref)
+	cbMu.Unlock()
+	if len(itemDeliveries) != 3 {
+		t.Fatalf("got %d attempts for api_sink, want 3 (2 failures + 1 success)", len(itemDeliveries))
+	}
+	for i, d := range itemDeliveries {
+		if d.method != http.MethodPatch || d.auth != "Bearer "+rawBearer || d.apiKey != rawFile ||
+			d.idem == "" || d.idem != itemDeliveries[0].idem || d.kind != "substantive" || d.ref != "verify-42" {
+			t.Errorf("attempt %d unexpected: %+v", i, d)
 		}
 		mac := hmac.New(sha256.New, []byte(rawHMAC))
 		mac.Write(d.body)
@@ -311,7 +396,7 @@ func TestInlineWebhookCallbackWithoutNamedTargetsRetriesAndNeverStoresRawSecrets
 		}
 		var bodyMap map[string]any
 		if err := json.Unmarshal(d.body, &bodyMap); err != nil {
-			t.Fatalf("attempt %d invalid JSON body: %v", i, err)
+			t.Fatalf("attempt %d invalid JSON: %v", i, err)
 		}
 		if bodyMap["delivery_id"] != d.idem || bodyMap["ref"] != "verify-42" || bodyMap["watch_id"] != w.ID || bodyMap["verified"] != true {
 			t.Errorf("attempt %d body = %#v", i, bodyMap)
@@ -357,7 +442,7 @@ func TestInlineWebhookCallbackWithoutNamedTargetsRetriesAndNeverStoresRawSecrets
 	logText := logBuf.String()
 	for _, secret := range []string{rawBearer, rawHMAC, rawFile} {
 		if strings.Contains(dbText, secret) {
-			t.Fatalf("SECURITY VIOLATION: raw secret %q found in SQLite database dump", secret)
+			t.Fatalf("SECURITY VIOLATION: raw secret %q found in SQLite database", secret)
 		}
 		if strings.Contains(logText, secret) {
 			t.Fatalf("SECURITY VIOLATION: raw secret %q found in daemon logs", secret)
@@ -365,6 +450,280 @@ func TestInlineWebhookCallbackWithoutNamedTargetsRetriesAndNeverStoresRawSecrets
 	}
 	if strings.Contains(logText, rawQuery) {
 		t.Fatalf("SECURITY VIOLATION: URL query secret %q found in daemon logs", rawQuery)
+	}
+
+	// 2. Explicit inline_webhooks.allowed_url_prefixes allows unauthenticated inline
+	// API callbacks strictly under allowed prefixes and rejects everything else.
+	h2 := start(t, fmt.Sprintf(`
+inline_webhooks:
+  allowed_url_prefixes:
+    - %s/public/
+`, cb.URL))
+	if _, err := h2.client.AddWatchWithOptions(ctx, api.WatchSpec{
+		Kind: "http.json", Ref: src.URL, Fields: map[string]string{"status": "status"},
+		Webhook: &target.WebhookSpec{URL: cb.URL + "/private/1"},
+	}, api.AddWatchOptions{NoVerify: true}); err == nil {
+		t.Fatal("allowlist accepted non-matching inline webhook URL")
+	} else {
+		var apiErr *api.APIError
+		if !errors.As(err, &apiErr) || apiErr.Code != http.StatusForbidden {
+			t.Fatalf("non-matching inline webhook: err = %v, want 403", err)
+		}
+	}
+	okInline, err := h2.client.AddWatch(ctx, api.WatchSpec{
+		Kind: "http.json", Ref: src.URL, Fields: map[string]string{"status": "status"},
+		Policy:  api.PolicySpec{EmitInitial: boolPtr(true)},
+		Webhook: &target.WebhookSpec{URL: cb.URL + "/public/ok"},
+	})
+	if err != nil {
+		t.Fatalf("allowlisted inline webhook failed: %v", err)
+	}
+	eventually(t, "allowlisted inline webhook delivered", func() bool {
+		cbMu.Lock()
+		defer cbMu.Unlock()
+		for _, d := range deliveries {
+			if d.path == "/public/ok" && d.auth == "" && d.sig == "" {
+				return true
+			}
+		}
+		return false
+	})
+	_ = okInline
+}
+
+func boolPtr(b bool) *bool { return &b }
+
+func TestLateSourceResultNeverCompletesExpiredWatch(t *testing.T) {
+	t.Run("poll finishes after expires_at", func(t *testing.T) {
+		pollEntered := make(chan struct{})
+		releasePoll := make(chan struct{})
+		var pollCount atomic.Int32
+		src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := pollCount.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if n == 1 {
+				// Fast initial verification baseline.
+				io.WriteString(w, `{"status":"pending"}`)
+				return
+			}
+			// Second poll blocks until after expires_at, then returns terminal "done".
+			if n == 2 {
+				close(pollEntered)
+				<-releasePoll
+			}
+			io.WriteString(w, `{"status":"done"}`)
+		}))
+		defer src.Close()
+		var releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(releasePoll) }) }
+		defer unblock()
+
+		rec := newWakeRecorder(t)
+		h := start(t, fmt.Sprintf(`
+targets:
+  bot: {type: webhook, url: %s}
+`, rec.srv.URL))
+		ctx := context.Background()
+
+		w, err := h.client.AddWatch(ctx, api.WatchSpec{
+			Kind:     "http.json",
+			Ref:      src.URL,
+			Target:   "bot",
+			Fields:   map[string]string{"status": "status"},
+			Interval: "30ms",
+			TTL:      "200ms",
+			Policy:   api.PolicySpec{AutoComplete: transition.Match{"status": {In: []string{"done"}}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Wait until poll #2 is in-flight, then wait past expires_at before releasing it.
+		select {
+		case <-pollEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("poll #2 never started")
+		}
+		time.Sleep(time.Until(w.ExpiresAt) + 50*time.Millisecond)
+		unblock()
+
+		eventually(t, "watch retired as expired", func() bool {
+			got, err := h.client.Watch(ctx, w.ID)
+			return err == nil && got.Status == store.Expired
+		})
+		eventually(t, "exactly one expired wake delivered", func() bool { return len(rec.got()) == 1 })
+		time.Sleep(100 * time.Millisecond)
+
+		if wakes := rec.got(); len(wakes) != 1 || wakes[0].Kind != transition.Expired || wakes[0].State["status"] != "pending" {
+			t.Fatalf("wakes = %+v, want exactly 1 expired wake with baseline state pending", wakes)
+		}
+		evs, err := h.client.Events(ctx, w.Subject, 10)
+		if err != nil || len(evs) != 1 || evs[0].Kind != string(transition.Expired) {
+			t.Fatalf("events = %+v (err %v), want exactly 1 expired event", evs, err)
+		}
+	})
+
+	t.Run("initial probe finishes after expires_at", func(t *testing.T) {
+		probeEntered := make(chan struct{})
+		releaseProbe := make(chan struct{})
+		src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(probeEntered)
+			<-releaseProbe
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"status":"done"}`)
+		}))
+		defer src.Close()
+		var releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(releaseProbe) }) }
+		defer unblock()
+
+		rec := newWakeRecorder(t)
+		h := start(t, fmt.Sprintf(`
+targets:
+  bot: {type: webhook, url: %s}
+`, rec.srv.URL))
+		ctx := context.Background()
+
+		type addRes struct {
+			w   api.Watch
+			err error
+		}
+		doneCh := make(chan addRes, 1)
+		deadline := time.Now().UTC().Add(150 * time.Millisecond)
+		go func() {
+			w, err := h.client.AddWatch(ctx, api.WatchSpec{
+				Kind:      "http.json",
+				Ref:       src.URL,
+				Target:    "bot",
+				Fields:    map[string]string{"status": "status"},
+				Interval:  "1m",
+				ExpiresAt: deadline.Format(time.RFC3339Nano),
+				Policy:    api.PolicySpec{AutoComplete: transition.Match{"status": {In: []string{"done"}}}},
+			})
+			doneCh <- addRes{w, err}
+		}()
+
+		select {
+		case <-probeEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("initial probe never started")
+		}
+		time.Sleep(time.Until(deadline) + 50*time.Millisecond)
+		unblock()
+
+		res := <-doneCh
+		if res.err != nil {
+			t.Fatalf("AddWatch: %v", res.err)
+		}
+		if res.w.Status != store.Expired {
+			t.Fatalf("late initial probe watch status = %q, want expired", res.w.Status)
+		}
+		eventually(t, "single expired wake delivered", func() bool { return len(rec.got()) == 1 })
+		time.Sleep(80 * time.Millisecond)
+		if wakes := rec.got(); len(wakes) != 1 || wakes[0].Kind != transition.Expired || len(wakes[0].State) != 0 {
+			t.Fatalf("late initial probe wakes = %+v, want 1 expired wake with empty state", wakes)
+		}
+	})
+
+	t.Run("blocked poll overlaps with unwatch --ref", func(t *testing.T) {
+		pollEntered := make(chan struct{})
+		releasePoll := make(chan struct{})
+		var pollCount atomic.Int32
+		src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := pollCount.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if n == 1 {
+				io.WriteString(w, `{"status":"pending"}`)
+				return
+			}
+			if n == 2 {
+				close(pollEntered)
+				<-releasePoll
+			}
+			io.WriteString(w, `{"status":"done"}`)
+		}))
+		defer src.Close()
+		var releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(releasePoll) }) }
+		defer unblock()
+
+		rec := newWakeRecorder(t)
+		h := start(t, fmt.Sprintf(`
+targets:
+  bot: {type: webhook, url: %s}
+`, rec.srv.URL))
+		ctx := context.Background()
+
+		w, err := h.client.AddWatch(ctx, api.WatchSpec{
+			Kind: "http.json", Ref: src.URL, ExternalRef: "race-cancel",
+			Target: "bot", Fields: map[string]string{"status": "status"}, Interval: "30ms",
+			Policy: api.PolicySpec{AutoComplete: transition.Match{"status": {In: []string{"done"}}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-pollEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("poll #2 never started")
+		}
+		cancelled, err := h.client.DeleteWatchByRef(ctx, "race-cancel")
+		if err != nil || cancelled.Cancelled != 1 {
+			t.Fatalf("DeleteWatchByRef = %+v, err %v", cancelled, err)
+		}
+		unblock()
+		time.Sleep(100 * time.Millisecond)
+
+		if wakes := rec.got(); len(wakes) != 0 {
+			t.Fatalf("cancelled watch emitted late wakes: %+v", wakes)
+		}
+		if evs, _ := h.client.Events(ctx, w.Subject, 10); len(evs) != 0 {
+			t.Fatalf("cancelled watch wrote late events: %+v", evs)
+		}
+	})
+}
+
+func TestConfigTTLChangeOnDaemonRestart(t *testing.T) {
+	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"status":"pending"}`)
+	}))
+	defer src.Close()
+
+	rec := newWakeRecorder(t)
+	dir := t.TempDir()
+	cfg := func(ttl string) string {
+		return fmt.Sprintf(`
+targets:
+  bot: {type: webhook, url: %s}
+watches:
+  - id: bounded
+    kind: http.json
+    ref: %s
+    target: bot
+    fields: {status: status}
+    interval: 1h
+    ttl: %s
+`, rec.srv.URL, src.URL, ttl)
+	}
+
+	h := startIn(t, dir, cfg("1h"), quiet())
+	w1, err := h.client.Watch(context.Background(), "bounded")
+	if err != nil || w1.Status != store.Active {
+		t.Fatalf("initial config watch = %+v, err %v", w1, err)
+	}
+	h.stop()
+
+	// Restart with ttl shortened from 1h to 100ms; expires_at must update to
+	// created_at + 100ms and retire promptly.
+	h = startIn(t, dir, cfg("100ms"), quiet())
+	eventually(t, "shortened config watch expired after restart", func() bool {
+		w2, err := h.client.Watch(context.Background(), "bounded")
+		return err == nil && w2.Status == store.Expired
+	})
+	eventually(t, "expired wake delivered after config TTL shorten", func() bool { return len(rec.got()) == 1 })
+	if got := rec.got()[0]; got.Kind != transition.Expired {
+		t.Fatalf("wake = %+v, want kind=expired", got)
 	}
 }
 
@@ -418,16 +777,13 @@ targets:
 		t.Fatal(err)
 	}
 
-	// Lookup by ref returns only matching watches.
 	byRef, err := httpClient.WatchesByRef(ctx, "batch-1")
 	if err != nil || len(byRef) != 1 || byRef[0].ID != w1.ID {
 		t.Fatalf("WatchesByRef(batch-1) = %+v (err %v)", byRef, err)
 	}
 
-	// Wait until w1 has polled at least twice.
 	eventually(t, "w1 actively polling", func() bool { return pollsA.Load() >= 2 })
 
-	// Cancel by ref over authenticated HTTP API.
 	res, err := httpClient.DeleteWatchByRef(ctx, "batch-1")
 	if err != nil {
 		t.Fatalf("DeleteWatchByRef(batch-1): %v", err)
@@ -436,7 +792,6 @@ targets:
 		t.Fatalf("DeleteWatchByRef = %+v, want 1 cancelled (%s)", res, w1.ID)
 	}
 
-	// Idempotent second cancel returns 200 OK with cancelled: 0.
 	res2, err := httpClient.DeleteWatchByRef(ctx, "batch-1")
 	if err != nil {
 		t.Fatalf("second DeleteWatchByRef: %v", err)
@@ -445,7 +800,6 @@ targets:
 		t.Fatalf("second DeleteWatchByRef = %+v, want cancelled=0", res2)
 	}
 
-	// Polling for w1 stops immediately while w2 keeps polling.
 	time.Sleep(40 * time.Millisecond)
 	frozenA := pollsA.Load()
 	pollsBBefore := pollsB.Load()
@@ -457,7 +811,6 @@ targets:
 		t.Fatalf("unrelated watch w2 stopped polling: %d -> %d", pollsBBefore, afterB)
 	}
 
-	// DELETE /api/v1/watches/{id}?if_exists=true is idempotent for missing IDs.
 	ifExistsReq, _ := http.NewRequestWithContext(ctx, http.MethodDelete, h.base+"/api/v1/watches/"+w1.ID+"?if_exists=true", nil)
 	ifExistsReq.Header.Set("Authorization", "Bearer ctrl-secret")
 	ifExistsResp, err := http.DefaultClient.Do(ifExistsReq)

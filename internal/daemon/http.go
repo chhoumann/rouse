@@ -138,12 +138,17 @@ func (d *Daemon) apiAddWatch(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, errors.New("id is assigned by the daemon"))
 		return
 	}
-	prepared, ttl, err := d.prepareWatch(&spec, d.now(), true)
+	prepared, err := d.prepareWatch(&spec, d.now(), true)
 	if err != nil {
+		var pe *policyError
+		if errors.As(err, &pe) {
+			writeError(w, pe.code, pe)
+			return
+		}
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	watch, err := d.addWatch(r.Context(), spec, prepared, ttl, noVerify)
+	watch, err := d.addWatch(r.Context(), spec, prepared, noVerify)
 	if err != nil {
 		var ve *verifyError
 		if errors.As(err, &ve) {
@@ -350,7 +355,9 @@ func (d *Daemon) toAPIWatch(w store.Watch) (api.Watch, error) {
 	}
 	if spec.Webhook != nil {
 		wb := *spec.Webhook
-		wb.URL = redact.URL(wb.URL)
+		if wb.URL != "" {
+			wb.URL = redact.URL(wb.URL)
+		}
 		spec.Webhook = &wb
 	}
 	return api.Watch{ID: w.ID, Subject: w.Subject, Ref: w.Ref, Status: w.Status, Origin: w.Origin, Spec: spec,

@@ -23,11 +23,11 @@ const usage = `rouse: wake agents on state transitions, not polls.
 
 Usage:
   rouse serve [--config rouse.yaml] [--listen addr] [--unix-socket path] [--db path]
-  rouse watch pr <owner/repo#number> (--target <name> | --webhook-url <url>) [options]
-  rouse watch issue <owner/repo#number> (--target <name> | --webhook-url <url>) [options]
-  rouse watch run <owner/repo#run_id> (--target <name> | --webhook-url <url>) [options]
-  rouse watch repo <owner/repo> (--target <name> | --webhook-url <url>) [options]
-  rouse watch http <url> --field <name=path>... (--target <name> | --webhook-url <url>) [options]
+  rouse watch pr <owner/repo#number> (--target <name> | --webhook-target <name> | --webhook-url <url>) [options]
+  rouse watch issue <owner/repo#number> (--target <name> | --webhook-target <name> | --webhook-url <url>) [options]
+  rouse watch run <owner/repo#run_id> (--target <name> | --webhook-target <name> | --webhook-url <url>) [options]
+  rouse watch repo <owner/repo> (--target <name> | --webhook-target <name> | --webhook-url <url>) [options]
+  rouse watch http <url> --field <name=path>... (--target <name> | --webhook-target <name> | --webhook-url <url>) [options]
   rouse list [--ref <key>] [--json]
   rouse show <id> [--json]
   rouse status | routes [--json]
@@ -39,7 +39,7 @@ Usage:
   rouse version | help
 
 Watch options:
-  --target <name>                 configured target name (may combine with --webhook-url)
+  --target <name>                 configured target name (may combine with --webhook-target/--webhook-url)
   --arg k=v                       value passed to the target (repeatable)
   --ref <key>                     external correlation key for lookup, payloads, and cancellation
   --ttl <duration>                auto-expire watch after duration (mutually exclusive with --expires-at)
@@ -58,13 +58,10 @@ Watch options:
   --complete-when f=a,b           stop once field f is a or b (repeatable)
   --field name=path               http: field to extract, a dot path into the response (repeatable)
   --header 'K: V'                 http: request header, sent as written (repeatable)
-  --webhook-url <url>             inline HTTP callback URL (http/https, no embedded credentials)
+  --webhook-target <name>         configured webhook target (binds operator credentials and url/url_prefix)
+  --webhook-url <url>             callback URL (required for url_prefix targets or allowlisted inline webhooks)
   --webhook-method <M>            POST (default), PUT, or PATCH
   --webhook-header 'K: V'         non-secret static callback header (repeatable)
-  --webhook-header-secret 'K: R'  callback header from secret ref env:VAR or file:/abs/path (repeatable)
-  --webhook-bearer <ref>          Authorization Bearer token from env:VAR or file:/abs/path
-  --webhook-secret <ref>          optional HMAC-SHA256 signing secret from env:VAR or file:/abs/path
-  --webhook-signature-header <H>  HMAC signature header name (default X-Rouse-Signature)
   --webhook-body <json>           custom JSON callback body (supports {{delivery_id}}, {{event_id}},
                                   {{watch_id}}, {{ref}}, {{subject}}, {{kind}}, {{summary}}, {{at}})
   --webhook-expire-body <json>    custom JSON callback body used on kind:"expired"
@@ -190,6 +187,10 @@ func fileExists(path string) bool {
 }
 
 func parseFlags(fs *flag.FlagSet, args []string, want int) ([]string, error) {
+	return parseFlagsRange(fs, args, want, want)
+}
+
+func parseFlagsRange(fs *flag.FlagSet, args []string, minPos, maxPos int) ([]string, error) {
 	var pos []string
 	for {
 		if err := fs.Parse(args); errors.Is(err, flag.ErrHelp) {
@@ -203,8 +204,11 @@ func parseFlags(fs *flag.FlagSet, args []string, want int) ([]string, error) {
 		pos = append(pos, fs.Arg(0))
 		args = fs.Args()[1:]
 	}
-	if len(pos) != want {
-		return nil, usagef("%s: want %d argument(s), got %d", fs.Name(), want, len(pos))
+	if len(pos) < minPos || len(pos) > maxPos {
+		if minPos == maxPos {
+			return nil, usagef("%s: want %d argument(s), got %d", fs.Name(), minPos, len(pos))
+		}
+		return nil, usagef("%s: got %d argument(s)", fs.Name(), len(pos))
 	}
 	return pos, nil
 }

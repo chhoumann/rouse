@@ -14,10 +14,12 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -39,10 +41,18 @@ type Config struct {
 	// templates read on the path its args take. Read an optional arg with
 	// index, as in {{with index .Args "quiet"}}-q{{end}}.
 	Command []string `json:"command"`
-	// URL and Headers (both expand ${ENV}) and SecretEnv (HMAC-SHA256 signing
-	// key, sent as SignatureHeader: sha256=<hex>) configure a webhook.
+	// URL or URLPrefix (mutually exclusive; both expand ${ENV}), Method
+	// (POST/PUT/PATCH, default POST), Headers (expand ${ENV}), Bearer /
+	// SecretHeaders / Secret (secret refs: env:VAR or file:/abs/path), and
+	// SecretEnv (HMAC-SHA256 signing key, sent as SignatureHeader: sha256=<hex>)
+	// configure a webhook target.
 	URL             string            `json:"url"`
+	URLPrefix       string            `json:"url_prefix"`
+	Method          string            `json:"method"`
 	Headers         map[string]string `json:"headers"`
+	Bearer          string            `json:"bearer"`
+	SecretHeaders   map[string]string `json:"secret_headers"`
+	Secret          string            `json:"secret"`
 	SecretEnv       string            `json:"secret_env"`
 	SignatureHeader string            `json:"signature_header"`
 	// Timeout bounds one delivery. Default 30s.
@@ -54,17 +64,20 @@ type Config struct {
 	MaxAttempts int `json:"max_attempts"`
 }
 
-// InlineWebhookName is the built-in outbox target name for per-watch inline
-// HTTP webhook callbacks. User-defined target names starting with "@" are
-// rejected so they cannot collide with built-in targets.
+// InlineWebhookName is the reserved built-in outbox target name for standalone
+// inline HTTP webhook callbacks (those not bound to a named webhook target).
 const InlineWebhookName = "@webhook"
 
-// WebhookSpec configures an inline per-watch HTTP webhook callback delivered
-// through the outbox. Raw secrets are never stored in WebhookSpec; Bearer,
-// SecretHeaders, and Secret hold secret references ("env:VAR" or
-// "file:/abs/path") that are resolved at delivery time.
+// WebhookSpec configures a per-watch HTTP webhook callback delivered through
+// the outbox. When Target is set, credentials come strictly from that
+// operator-configured webhook target; otherwise (operator config watches or
+// allowlisted unauthenticated inline webhooks), URL is delivered directly.
+// Raw secrets are never stored in WebhookSpec; Bearer, SecretHeaders, and
+// Secret hold secret references ("env:VAR" or "file:/abs/path") resolved at
+// delivery time.
 type WebhookSpec struct {
-	URL             string            `json:"url"`
+	Target          string            `json:"target,omitempty"`
+	URL             string            `json:"url,omitempty"`
 	Method          string            `json:"method,omitempty"`
 	Headers         map[string]string `json:"headers,omitempty"`
 	Bearer          string            `json:"bearer,omitempty"`
@@ -114,7 +127,17 @@ type Target struct {
 	MaxAttempts int
 	Timeout     time.Duration
 	argv        []*template.Template
+	webhook     *webhookTargetState
 	deliver     func(ctx context.Context, payload []byte, env Envelope) error
+}
+
+// IsWebhook reports whether this target is a webhook target.
+func (t *Target) IsWebhook() bool { return t != nil && t.webhook != nil }
+
+// HasURLPrefix reports whether this webhook target is scoped by url_prefix
+// rather than a single fixed url.
+func (t *Target) HasURLPrefix() bool {
+	return t != nil && t.webhook != nil && t.webhook.urlPrefix != ""
 }
 
 func New(name string, cfg Config) (*Target, error) {
@@ -137,7 +160,7 @@ func New(name string, cfg Config) (*Target, error) {
 	case "exec":
 		t.deliver, t.argv, err = execTarget(name, cfg)
 	case "webhook":
-		t.deliver, err = webhookTarget(cfg)
+		t.webhook, t.deliver, err = webhookTarget(cfg)
 	default:
 		err = fmt.Errorf("type must be exec or webhook, got %q", cfg.Type)
 	}
@@ -491,9 +514,9 @@ func ExpandEnv(s string) (string, error) {
 	return out, nil
 }
 
-// ParseSecretRef parses a secret reference of the form "env:VAR_NAME" or
+// parseSecretRef parses a secret reference of the form "env:VAR_NAME" or
 // "file:/abs/path".
-func ParseSecretRef(ref string) (kind, loc string, err error) {
+func parseSecretRef(ref string) (kind, loc string, err error) {
 	kind, loc, found := strings.Cut(ref, ":")
 	if !found {
 		return "", "", fmt.Errorf("invalid secret ref %q: want env:VAR or file:/abs/path", ref)
@@ -514,10 +537,13 @@ func ParseSecretRef(ref string) (kind, loc string, err error) {
 	}
 }
 
-// ResolveSecretRef resolves an "env:VAR_NAME" or "file:/abs/path" secret
-// reference from the process environment or filesystem.
-func ResolveSecretRef(ref string) (string, error) {
-	kind, loc, err := ParseSecretRef(ref)
+// resolveSecretRef resolves an "env:VAR_NAME" or "file:/abs/path" secret
+// reference from the process environment or filesystem. For file refs, it
+// opens the path once (following symlinks to regular files, such as secret
+// mounts) and validates regular-file mode and size on the opened descriptor to
+// avoid stat/open TOCTOU races.
+func resolveSecretRef(ref string) (string, error) {
+	kind, loc, err := parseSecretRef(ref)
 	if err != nil {
 		return "", err
 	}
@@ -529,18 +555,21 @@ func ResolveSecretRef(ref string) (string, error) {
 		}
 		return val, nil
 	case "file":
-		info, err := os.Stat(loc)
+		f, err := os.Open(loc)
+		if err != nil {
+			return "", fmt.Errorf("secret ref %q: %w", ref, err)
+		}
+		defer f.Close()
+		info, err := f.Stat()
 		if err != nil {
 			return "", fmt.Errorf("secret ref %q: %w", ref, err)
 		}
 		if !info.Mode().IsRegular() {
 			return "", fmt.Errorf("secret ref %q: not a regular file", ref)
 		}
-		f, err := os.Open(loc)
-		if err != nil {
-			return "", fmt.Errorf("secret ref %q: %w", ref, err)
+		if info.Size() > maxSecretFileBytes {
+			return "", fmt.Errorf("secret ref %q: exceeds %d bytes", ref, maxSecretFileBytes)
 		}
-		defer f.Close()
 		data, err := io.ReadAll(io.LimitReader(f, maxSecretFileBytes+1))
 		if err != nil {
 			return "", fmt.Errorf("secret ref %q: %w", ref, err)
@@ -608,10 +637,200 @@ var reservedRouseWebhookHeaders = map[string]bool{
 	"X-Rouse-Ref":      true,
 }
 
-// NormalizeAndValidateWebhookSpec validates and normalizes an inline webhook
-// spec. When resolveSecrets is true, it also checks that every referenced env
-// var or secret file currently resolves to a non-empty value without storing
-// the resolved values in spec.
+var reservedSignatureHeaders = map[string]bool{
+	"Idempotency-Key":     true,
+	"X-Rouse-Event":       true,
+	"X-Rouse-Kind":        true,
+	"X-Rouse-Watch-Id":    true,
+	"X-Rouse-Ref":         true,
+	"Content-Type":        true,
+	"User-Agent":          true,
+	"Authorization":       true,
+	"Proxy-Authorization": true,
+	"Cookie":              true,
+}
+
+func normalizeAuthority(u *url.URL) (string, error) {
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("scheme must be http or https")
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return "", errors.New("host is required")
+	}
+	port := u.Port()
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	if port != "" {
+		return scheme + "://" + net.JoinHostPort(host, port), nil
+	}
+	if strings.Contains(host, ":") {
+		return scheme + "://[" + host + "]", nil
+	}
+	return scheme + "://" + host, nil
+}
+
+// validateCleanURLPath rejects raw or percent-encoded traversal segments,
+// encoded slashes, backslashes, double slashes, and control characters so URL
+// prefix checks cannot be bypassed by path normalization differences.
+func validateCleanURLPath(u *url.URL) (string, error) {
+	rawPath := u.EscapedPath()
+	lower := strings.ToLower(rawPath)
+	for _, bad := range []string{"%2f", "%5c", "%00", `\`, "//"} {
+		if strings.Contains(lower, bad) {
+			return "", fmt.Errorf("path contains forbidden sequence %q", bad)
+		}
+	}
+	for _, r := range rawPath {
+		if r < 0x20 || r == 0x7f {
+			return "", errors.New("path contains control characters")
+		}
+	}
+	for _, seg := range strings.Split(rawPath, "/") {
+		if seg == "." || seg == ".." {
+			return "", errors.New("path contains dot segment")
+		}
+		unesc, err := url.PathUnescape(seg)
+		if err != nil {
+			return "", fmt.Errorf("invalid percent-encoding in path: %w", err)
+		}
+		if unesc == "." || unesc == ".." || strings.ContainsAny(unesc, `/\`) {
+			return "", errors.New("path contains encoded traversal or separator")
+		}
+	}
+	p := u.Path
+	if p == "" {
+		p = "/"
+	}
+	if !strings.HasPrefix(p, "/") {
+		return "", errors.New("path must be absolute")
+	}
+	trimmed := strings.TrimSuffix(p, "/")
+	if trimmed == "" {
+		trimmed = "/"
+	}
+	if path.Clean(trimmed) != trimmed {
+		return "", errors.New("path is not canonical")
+	}
+	return p, nil
+}
+
+// ValidateURLPrefix validates and normalizes an operator-configured webhook
+// URL prefix (http/https, no userinfo/query/fragment, clean path).
+func ValidateURLPrefix(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Opaque != "" {
+		return "", fmt.Errorf("url_prefix must be a valid http(s) URL, got %q", redact.URL(raw))
+	}
+	if u.User != nil {
+		return "", errors.New("url_prefix must not contain userinfo")
+	}
+	if u.RawQuery != "" || u.ForceQuery {
+		return "", errors.New("url_prefix must not contain a query string")
+	}
+	if u.Fragment != "" || u.RawFragment != "" {
+		return "", errors.New("url_prefix must not contain a fragment")
+	}
+	auth, err := normalizeAuthority(u)
+	if err != nil {
+		return "", fmt.Errorf("url_prefix: %w", err)
+	}
+	cleanPath, err := validateCleanURLPath(u)
+	if err != nil {
+		return "", fmt.Errorf("url_prefix: %w", err)
+	}
+	return auth + cleanPath, nil
+}
+
+// MatchURLPrefix verifies rawURL strictly matches rawPrefix under exact
+// normalized scheme/host:port, no userinfo/fragment, traversal-free path, and
+// strict path-segment boundaries.
+func MatchURLPrefix(rawURL, rawPrefix string) error {
+	normPrefix, err := ValidateURLPrefix(rawPrefix)
+	if err != nil {
+		return err
+	}
+	pu, err := url.Parse(normPrefix)
+	if err != nil {
+		return err
+	}
+	pAuth, err := normalizeAuthority(pu)
+	if err != nil {
+		return err
+	}
+	pPath := pu.Path
+	if pPath == "" {
+		pPath = "/"
+	}
+
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Opaque != "" {
+		return fmt.Errorf("webhook url must be a valid http(s) URL, got %q", redact.URL(rawURL))
+	}
+	if u.User != nil {
+		return errors.New("webhook url must not contain embedded credentials")
+	}
+	if u.Fragment != "" || u.RawFragment != "" {
+		return errors.New("webhook url must not contain a fragment")
+	}
+	auth, err := normalizeAuthority(u)
+	if err != nil {
+		return fmt.Errorf("webhook url: %w", err)
+	}
+	if auth != pAuth {
+		return fmt.Errorf("webhook url %q does not match allowed prefix %q", redact.URL(rawURL), normPrefix)
+	}
+	uPath, err := validateCleanURLPath(u)
+	if err != nil {
+		return fmt.Errorf("webhook url: %w", err)
+	}
+	var matched bool
+	switch {
+	case pPath == "/":
+		matched = strings.HasPrefix(uPath, "/")
+	case strings.HasSuffix(pPath, "/"):
+		matched = strings.HasPrefix(uPath, pPath)
+	default:
+		matched = uPath == pPath || strings.HasPrefix(uPath, pPath+"/")
+	}
+	if !matched {
+		return fmt.Errorf("webhook url %q does not match allowed prefix %q", redact.URL(rawURL), normPrefix)
+	}
+	return nil
+}
+
+func validateWebhookMethod(raw string) (string, error) {
+	method := strings.ToUpper(strings.TrimSpace(raw))
+	if method == "" {
+		return http.MethodPost, nil
+	}
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch:
+		return method, nil
+	default:
+		return "", fmt.Errorf("webhook method must be POST, PUT, or PATCH, got %q", raw)
+	}
+}
+
+func validateSignatureHeader(name string) error {
+	if name == "" {
+		return nil
+	}
+	if !isValidHeaderName(name) {
+		return fmt.Errorf("signature_header: invalid name %q", name)
+	}
+	if reservedSignatureHeaders[http.CanonicalHeaderKey(name)] {
+		return fmt.Errorf("signature_header %s is reserved", name)
+	}
+	return nil
+}
+
+// NormalizeAndValidateWebhookSpec validates and normalizes a standalone inline
+// webhook spec (not bound to a named webhook target). When resolveSecrets is
+// true, it also checks that every referenced env var or secret file currently
+// resolves to a non-empty value without storing the resolved values in spec.
 func NormalizeAndValidateWebhookSpec(spec *WebhookSpec, resolveSecrets bool) error {
 	if spec == nil {
 		return errors.New("webhook spec is required")
@@ -623,16 +842,17 @@ func NormalizeAndValidateWebhookSpec(spec *WebhookSpec, resolveSecrets bool) err
 	if u.User != nil {
 		return errors.New("webhook url must not contain embedded credentials; use bearer or secret_headers")
 	}
-	method := strings.ToUpper(strings.TrimSpace(spec.Method))
-	if method == "" {
-		method = http.MethodPost
+	if u.Fragment != "" || u.RawFragment != "" {
+		return errors.New("webhook url must not contain a fragment")
 	}
-	switch method {
-	case http.MethodPost, http.MethodPut, http.MethodPatch:
-		spec.Method = method
-	default:
-		return fmt.Errorf("webhook method must be POST, PUT, or PATCH, got %q", spec.Method)
+	if _, err := validateCleanURLPath(u); err != nil {
+		return fmt.Errorf("webhook url: %w", err)
 	}
+	method, err := validateWebhookMethod(spec.Method)
+	if err != nil {
+		return err
+	}
+	spec.Method = method
 
 	seenHeaders := map[string]bool{}
 	for name, val := range spec.Headers {
@@ -656,11 +876,11 @@ func NormalizeAndValidateWebhookSpec(spec *WebhookSpec, resolveSecrets bool) err
 	}
 
 	if spec.Bearer != "" {
-		if _, _, err := ParseSecretRef(spec.Bearer); err != nil {
+		if _, _, err := parseSecretRef(spec.Bearer); err != nil {
 			return fmt.Errorf("webhook bearer: %w", err)
 		}
 		if resolveSecrets {
-			val, err := ResolveSecretRef(spec.Bearer)
+			val, err := resolveSecretRef(spec.Bearer)
 			if err != nil {
 				return fmt.Errorf("webhook bearer: %w", err)
 			}
@@ -682,11 +902,11 @@ func NormalizeAndValidateWebhookSpec(spec *WebhookSpec, resolveSecrets bool) err
 		if seenHeaders[canon] {
 			return fmt.Errorf("webhook secret_header %s conflicts with another header", name)
 		}
-		if _, _, err := ParseSecretRef(ref); err != nil {
+		if _, _, err := parseSecretRef(ref); err != nil {
 			return fmt.Errorf("webhook secret_header %s: %w", name, err)
 		}
 		if resolveSecrets {
-			val, err := ResolveSecretRef(ref)
+			val, err := resolveSecretRef(ref)
 			if err != nil {
 				return fmt.Errorf("webhook secret_header %s: %w", name, err)
 			}
@@ -698,8 +918,8 @@ func NormalizeAndValidateWebhookSpec(spec *WebhookSpec, resolveSecrets bool) err
 	}
 
 	if spec.SignatureHeader != "" {
-		if !isValidHeaderName(spec.SignatureHeader) {
-			return fmt.Errorf("webhook signature_header: invalid name %q", spec.SignatureHeader)
+		if err := validateSignatureHeader(spec.SignatureHeader); err != nil {
+			return fmt.Errorf("webhook %w", err)
 		}
 		if spec.Secret == "" {
 			return errors.New("webhook signature_header requires secret")
@@ -713,11 +933,11 @@ func NormalizeAndValidateWebhookSpec(spec *WebhookSpec, resolveSecrets bool) err
 		if seenHeaders[http.CanonicalHeaderKey(sigHeader)] {
 			return fmt.Errorf("webhook header %s conflicts with signature header", sigHeader)
 		}
-		if _, _, err := ParseSecretRef(spec.Secret); err != nil {
+		if _, _, err := parseSecretRef(spec.Secret); err != nil {
 			return fmt.Errorf("webhook secret: %w", err)
 		}
 		if resolveSecrets {
-			if _, err := ResolveSecretRef(spec.Secret); err != nil {
+			if _, err := resolveSecretRef(spec.Secret); err != nil {
 				return fmt.Errorf("webhook secret: %w", err)
 			}
 		}
@@ -731,6 +951,97 @@ func NormalizeAndValidateWebhookSpec(spec *WebhookSpec, resolveSecrets bool) err
 		return bodyErr
 	}
 	return nil
+}
+
+// ValidateWatchWebhook validates a watch-level WebhookSpec bound to this
+// operator-configured webhook target. Credentials come strictly from the
+// target; watch-level URL (matching url_prefix or fixed url), method,
+// non-secret non-colliding headers, and JSON bodies may customize the request.
+func (t *Target) ValidateWatchWebhook(spec *WebhookSpec) error {
+	if !t.IsWebhook() {
+		return fmt.Errorf("target %q is not a webhook target", t.Name)
+	}
+	if spec == nil {
+		return errors.New("webhook spec is required")
+	}
+	if spec.Bearer != "" || spec.Secret != "" || len(spec.SecretHeaders) > 0 || spec.SignatureHeader != "" {
+		return fmt.Errorf("webhook credentials and signature_header are controlled by target %q and cannot be set on the watch", t.Name)
+	}
+	w := t.webhook
+	if w.urlPrefix != "" {
+		if spec.URL == "" {
+			return fmt.Errorf("webhook target %q uses url_prefix and requires webhook.url", t.Name)
+		}
+		if err := MatchURLPrefix(spec.URL, w.urlPrefix); err != nil {
+			return fmt.Errorf("webhook target %q: %w", t.Name, err)
+		}
+	} else if spec.URL != "" {
+		if !sameNormalizedURL(spec.URL, w.fixedURL) {
+			return fmt.Errorf("webhook target %q has fixed url %q; webhook.url must match or be omitted", t.Name, redact.URL(w.fixedURL))
+		}
+	}
+	if spec.Method != "" {
+		method, err := validateWebhookMethod(spec.Method)
+		if err != nil {
+			return err
+		}
+		spec.Method = method
+	}
+	seenHeaders := map[string]bool{}
+	for name, val := range spec.Headers {
+		if !isValidHeaderName(name) {
+			return fmt.Errorf("webhook header: invalid name %q", name)
+		}
+		if hasHeaderControlChar(val) {
+			return fmt.Errorf("webhook header %s: value contains control characters", name)
+		}
+		canon := http.CanonicalHeaderKey(name)
+		if forbiddenStaticWebhookHeaders[canon] {
+			return fmt.Errorf("webhook header %s cannot be set on a watch; configure credentials on target %q", name, t.Name)
+		}
+		if reservedRouseWebhookHeaders[canon] {
+			return fmt.Errorf("webhook header %s is reserved by rouse", name)
+		}
+		if w.reservedHeaderKeys[canon] {
+			return fmt.Errorf("webhook header %s cannot override a header configured on target %q", name, t.Name)
+		}
+		if seenHeaders[canon] {
+			return fmt.Errorf("webhook header %s is duplicated", name)
+		}
+		seenHeaders[canon] = true
+	}
+	var bodyErr error
+	if spec.Body, bodyErr = validateWebhookJSONBody("webhook body", spec.Body); bodyErr != nil {
+		return bodyErr
+	}
+	if spec.ExpireBody, bodyErr = validateWebhookJSONBody("webhook expire_body", spec.ExpireBody); bodyErr != nil {
+		return bodyErr
+	}
+	return nil
+}
+
+func sameNormalizedURL(a, b string) bool {
+	ua, errA := url.Parse(a)
+	ub, errB := url.Parse(b)
+	if errA != nil || errB != nil || ua.Opaque != "" || ub.Opaque != "" {
+		return false
+	}
+	if ua.User != nil || ub.User != nil {
+		return a == b
+	}
+	authA, errA := normalizeAuthority(ua)
+	authB, errB := normalizeAuthority(ub)
+	if errA != nil || errB != nil || authA != authB {
+		return false
+	}
+	pa, pb := ua.Path, ub.Path
+	if pa == "" {
+		pa = "/"
+	}
+	if pb == "" {
+		pb = "/"
+	}
+	return pa == pb && ua.RawQuery == ub.RawQuery && ua.Fragment == ub.Fragment
 }
 
 func validateWebhookJSONBody(label string, raw json.RawMessage) (json.RawMessage, error) {
@@ -750,11 +1061,9 @@ func validateWebhookJSONBody(label string, raw json.RawMessage) (json.RawMessage
 
 // renderWebhookBody returns the JSON bytes for a custom webhook body template,
 // safely interpolating standard rouse delivery metadata placeholders inside
-// JSON string leaf values while preserving JSON validity and number precision.
+// JSON string leaf values (including Unicode-escaped placeholders) while
+// preserving JSON validity and number precision.
 func renderWebhookBody(raw json.RawMessage, env Envelope, deliveryID string) ([]byte, error) {
-	if !bytes.Contains(raw, []byte("{{")) {
-		return raw, nil
-	}
 	at := ""
 	if !env.At.IsZero() {
 		utc := env.At.UTC()
@@ -823,6 +1132,119 @@ type webhookRequest struct {
 	secrets    []string
 }
 
+type webhookTargetState struct {
+	fixedURL           string
+	urlPrefix          string
+	method             string
+	headers            http.Header
+	bearerRef          string
+	secretHeaderRefs   map[string]string
+	secretRef          string
+	secretEnvVal       []byte
+	sigHeader          string
+	reservedHeaderKeys map[string]bool
+}
+
+func (w *webhookTargetState) resolveDelivery(rawURL, methodOverride string, watchHeaders map[string]string, bodySpec, expireBodySpec json.RawMessage, payload []byte, env Envelope) (webhookRequest, []byte, error) {
+	headers := make(http.Header, len(watchHeaders)+len(w.headers)+len(w.secretHeaderRefs)+1)
+	for k, v := range watchHeaders {
+		headers.Set(k, v)
+	}
+	for k, vs := range w.headers {
+		headers[k] = slices.Clone(vs)
+	}
+	var secrets []string
+	if w.bearerRef != "" {
+		tok, err := resolveSecretRef(w.bearerRef)
+		if err != nil {
+			return webhookRequest{}, nil, fmt.Errorf("webhook bearer: %w", err)
+		}
+		if hasHeaderControlChar(tok) {
+			return webhookRequest{}, nil, errors.New("webhook bearer: resolved secret contains control characters")
+		}
+		headers.Set("Authorization", "Bearer "+tok)
+		secrets = append(secrets, tok)
+	}
+	for k, ref := range w.secretHeaderRefs {
+		val, err := resolveSecretRef(ref)
+		if err != nil {
+			return webhookRequest{}, nil, fmt.Errorf("webhook secret_header %s: %w", k, err)
+		}
+		if hasHeaderControlChar(val) {
+			return webhookRequest{}, nil, fmt.Errorf("webhook secret_header %s: resolved secret contains control characters", k)
+		}
+		headers.Set(k, val)
+		secrets = append(secrets, val)
+	}
+	secret := w.secretEnvVal
+	if w.secretRef != "" {
+		val, err := resolveSecretRef(w.secretRef)
+		if err != nil {
+			return webhookRequest{}, nil, fmt.Errorf("webhook secret: %w", err)
+		}
+		secret = []byte(val)
+		secrets = append(secrets, val)
+	} else if len(secret) > 0 {
+		secrets = append(secrets, string(secret))
+	}
+	secrets = append(secrets, redact.URLSecrets(rawURL)...)
+	secrets = append(secrets, redact.HeaderSecrets(headers)...)
+
+	method := w.method
+	if methodOverride != "" {
+		method = methodOverride
+	}
+
+	var customBody []byte
+	selectedBody := bodySpec
+	if env.Kind == transition.Expired && len(expireBodySpec) > 0 {
+		selectedBody = expireBodySpec
+	}
+	if len(selectedBody) > 0 {
+		var err error
+		customBody, err = renderWebhookBody(selectedBody, env, idempotencyKey(env))
+		if err != nil {
+			return webhookRequest{}, nil, err
+		}
+	} else if len(payload) == 0 {
+		var err error
+		payload, err = transition.Canonical(env)
+		if err != nil {
+			return webhookRequest{}, nil, err
+		}
+	}
+
+	return webhookRequest{
+		rawURL:     rawURL,
+		method:     method,
+		headers:    headers,
+		secret:     secret,
+		sigHeader:  w.sigHeader,
+		customBody: customBody,
+		secrets:    secrets,
+	}, payload, nil
+}
+
+// DeliverWithSpec delivers env through this operator-configured webhook target
+// using per-watch URL/method/non-secret headers/custom JSON body overrides
+// while keeping credentials strictly bound to the target.
+func (t *Target) DeliverWithSpec(ctx context.Context, spec WebhookSpec, env Envelope) error {
+	if err := t.ValidateWatchWebhook(&spec); err != nil {
+		return err
+	}
+	rawURL := spec.URL
+	if rawURL == "" {
+		rawURL = t.webhook.fixedURL
+	}
+	req, payload, err := t.webhook.resolveDelivery(rawURL, spec.Method, spec.Headers, spec.Body, spec.ExpireBody, nil, env)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, t.Timeout)
+	defer cancel()
+	return sendWebhook(ctx, req, payload, env)
+}
+
 func idempotencyKey(env Envelope) string {
 	switch {
 	case env.WatchID != "":
@@ -889,119 +1311,173 @@ func sendWebhook(ctx context.Context, cfg webhookRequest, payload []byte, env En
 	return nil
 }
 
-// DeliverWebhook resolves secret references from spec at delivery time and
-// sends the HTTP callback using rouse's standard webhook transport, timeout,
-// HMAC-SHA256 signing, deterministic Idempotency-Key, and error redaction.
+// DeliverWebhook resolves secret references from a standalone inline
+// WebhookSpec at delivery time and sends the HTTP callback using rouse's
+// standard webhook transport, timeout, HMAC-SHA256 signing, deterministic
+// Idempotency-Key, and error redaction.
 func DeliverWebhook(ctx context.Context, spec WebhookSpec, env Envelope) error {
 	if err := NormalizeAndValidateWebhookSpec(&spec, false); err != nil {
 		return err
 	}
-	headers := make(http.Header, len(spec.Headers)+len(spec.SecretHeaders)+1)
-	for k, v := range spec.Headers {
-		headers.Set(k, v)
+	st := &webhookTargetState{
+		method:           spec.Method,
+		bearerRef:        spec.Bearer,
+		secretHeaderRefs: spec.SecretHeaders,
+		secretRef:        spec.Secret,
+		sigHeader:        spec.SignatureHeader,
 	}
-	var secrets []string
-	if spec.Bearer != "" {
-		tok, err := ResolveSecretRef(spec.Bearer)
-		if err != nil {
-			return fmt.Errorf("webhook bearer: %w", err)
-		}
-		if hasHeaderControlChar(tok) {
-			return errors.New("webhook bearer: resolved secret contains control characters")
-		}
-		headers.Set("Authorization", "Bearer "+tok)
-		secrets = append(secrets, tok)
-	}
-	for k, ref := range spec.SecretHeaders {
-		val, err := ResolveSecretRef(ref)
-		if err != nil {
-			return fmt.Errorf("webhook secret_header %s: %w", k, err)
-		}
-		if hasHeaderControlChar(val) {
-			return fmt.Errorf("webhook secret_header %s: resolved secret contains control characters", k)
-		}
-		headers.Set(k, val)
-		secrets = append(secrets, val)
-	}
-	var secret []byte
-	if spec.Secret != "" {
-		val, err := ResolveSecretRef(spec.Secret)
-		if err != nil {
-			return fmt.Errorf("webhook secret: %w", err)
-		}
-		secret = []byte(val)
-		secrets = append(secrets, val)
-	}
-	secrets = append(secrets, redact.URLSecrets(spec.URL)...)
-	secrets = append(secrets, redact.HeaderSecrets(headers)...)
-
-	var customBody []byte
-	selectedBody := spec.Body
-	if env.Kind == transition.Expired && len(spec.ExpireBody) > 0 {
-		selectedBody = spec.ExpireBody
-	}
-	var payload []byte
-	if len(selectedBody) > 0 {
-		var err error
-		customBody, err = renderWebhookBody(selectedBody, env, idempotencyKey(env))
-		if err != nil {
-			return err
-		}
-	} else {
-		var err error
-		payload, err = transition.Canonical(env)
-		if err != nil {
-			return err
-		}
+	req, payload, err := st.resolveDelivery(spec.URL, spec.Method, spec.Headers, spec.Body, spec.ExpireBody, nil, env)
+	if err != nil {
+		return err
 	}
 	ctx, cancel := context.WithTimeout(ctx, DefaultTimeout)
 	defer cancel()
-	return sendWebhook(ctx, webhookRequest{
-		rawURL:     spec.URL,
-		method:     spec.Method,
-		headers:    headers,
-		secret:     secret,
-		sigHeader:  spec.SignatureHeader,
-		customBody: customBody,
-		secrets:    secrets,
-	}, payload, env)
+	return sendWebhook(ctx, req, payload, env)
 }
 
-func webhookTarget(cfg Config) (func(context.Context, []byte, Envelope) error, error) {
-	rawURL, err := ExpandEnv(cfg.URL)
-	if err != nil {
-		return nil, fmt.Errorf("url: %w", err)
+func webhookTarget(cfg Config) (*webhookTargetState, func(context.Context, []byte, Envelope) error, error) {
+	if cfg.URL != "" && cfg.URLPrefix != "" {
+		return nil, nil, errors.New("webhook target cannot set both url and url_prefix")
 	}
-	if !strings.HasPrefix(rawURL, "http://") && !strings.HasPrefix(rawURL, "https://") {
-		return nil, fmt.Errorf("webhook needs an http(s) url, got %q", redact.URL(rawURL))
+	if cfg.URL == "" && cfg.URLPrefix == "" {
+		return nil, nil, errors.New("webhook target requires url or url_prefix")
+	}
+	var fixedURL, urlPrefix string
+	if cfg.URL != "" {
+		rawURL, err := ExpandEnv(cfg.URL)
+		if err != nil {
+			return nil, nil, fmt.Errorf("url: %w", err)
+		}
+		if !strings.HasPrefix(rawURL, "http://") && !strings.HasPrefix(rawURL, "https://") {
+			return nil, nil, fmt.Errorf("webhook needs an http(s) url, got %q", redact.URL(rawURL))
+		}
+		fixedURL = rawURL
+	}
+	if cfg.URLPrefix != "" {
+		rawPrefix, err := ExpandEnv(cfg.URLPrefix)
+		if err != nil {
+			return nil, nil, fmt.Errorf("url_prefix: %w", err)
+		}
+		norm, err := ValidateURLPrefix(rawPrefix)
+		if err != nil {
+			return nil, nil, err
+		}
+		urlPrefix = norm
+	}
+	method, err := validateWebhookMethod(cfg.Method)
+	if err != nil {
+		return nil, nil, err
 	}
 	headers := make(http.Header, len(cfg.Headers))
+	reserved := map[string]bool{}
 	for k, v := range cfg.Headers {
+		if !isValidHeaderName(k) {
+			return nil, nil, fmt.Errorf("header: invalid name %q", k)
+		}
 		val, err := ExpandEnv(v)
 		if err != nil {
-			return nil, fmt.Errorf("header %s: %w", k, err)
+			return nil, nil, fmt.Errorf("header %s: %w", k, err)
+		}
+		if hasHeaderControlChar(val) {
+			return nil, nil, fmt.Errorf("header %s: value contains control characters", k)
+		}
+		canon := http.CanonicalHeaderKey(k)
+		if reservedRouseWebhookHeaders[canon] {
+			return nil, nil, fmt.Errorf("header %s is reserved by rouse", k)
+		}
+		if reserved[canon] {
+			return nil, nil, fmt.Errorf("header %s is duplicated", k)
 		}
 		headers.Set(k, val)
+		reserved[canon] = true
 	}
-	var secret []byte
+	if cfg.Bearer != "" {
+		if reserved["Authorization"] {
+			return nil, nil, errors.New("bearer conflicts with Authorization header")
+		}
+		val, err := resolveSecretRef(cfg.Bearer)
+		if err != nil {
+			return nil, nil, fmt.Errorf("bearer: %w", err)
+		}
+		if hasHeaderControlChar(val) {
+			return nil, nil, errors.New("bearer: resolved secret contains control characters")
+		}
+		reserved["Authorization"] = true
+	}
+	for k, ref := range cfg.SecretHeaders {
+		if !isValidHeaderName(k) {
+			return nil, nil, fmt.Errorf("secret_header: invalid name %q", k)
+		}
+		canon := http.CanonicalHeaderKey(k)
+		if reservedRouseWebhookHeaders[canon] {
+			return nil, nil, fmt.Errorf("secret_header %s is reserved by rouse", k)
+		}
+		if reserved[canon] {
+			return nil, nil, fmt.Errorf("secret_header %s conflicts with another header", k)
+		}
+		val, err := resolveSecretRef(ref)
+		if err != nil {
+			return nil, nil, fmt.Errorf("secret_header %s: %w", k, err)
+		}
+		if hasHeaderControlChar(val) {
+			return nil, nil, fmt.Errorf("secret_header %s: resolved secret contains control characters", k)
+		}
+		reserved[canon] = true
+	}
+	if cfg.Secret != "" && cfg.SecretEnv != "" {
+		return nil, nil, errors.New("set secret or secret_env, not both")
+	}
+	var secretEnvVal []byte
 	if cfg.SecretEnv != "" {
-		if secret = []byte(os.Getenv(cfg.SecretEnv)); len(secret) == 0 {
-			return nil, fmt.Errorf("secret: $%s is empty", cfg.SecretEnv)
+		if secretEnvVal = []byte(os.Getenv(cfg.SecretEnv)); len(secretEnvVal) == 0 {
+			return nil, nil, fmt.Errorf("secret: $%s is empty", cfg.SecretEnv)
 		}
 	}
-	secrets := append([]string{string(secret)}, redact.URLSecrets(rawURL)...)
-	secrets = append(secrets, redact.HeaderSecrets(headers)...)
-	req := webhookRequest{
-		rawURL:    rawURL,
-		method:    http.MethodPost,
-		headers:   headers,
-		secret:    secret,
-		sigHeader: cfg.SignatureHeader,
-		secrets:   secrets,
+	if cfg.Secret != "" {
+		if _, err := resolveSecretRef(cfg.Secret); err != nil {
+			return nil, nil, fmt.Errorf("secret: %w", err)
+		}
 	}
-	return func(ctx context.Context, payload []byte, env Envelope) error {
-		return sendWebhook(ctx, req, payload, env)
-	}, nil
+	if cfg.SignatureHeader != "" {
+		if err := validateSignatureHeader(cfg.SignatureHeader); err != nil {
+			return nil, nil, err
+		}
+	}
+	sigHeader := cfg.SignatureHeader
+	if sigHeader == "" {
+		sigHeader = "X-Rouse-Signature"
+	}
+	if cfg.Secret != "" || cfg.SecretEnv != "" {
+		canonSig := http.CanonicalHeaderKey(sigHeader)
+		if reserved[canonSig] {
+			return nil, nil, fmt.Errorf("header %s conflicts with signature header", sigHeader)
+		}
+		reserved[canonSig] = true
+	}
+
+	st := &webhookTargetState{
+		fixedURL:           fixedURL,
+		urlPrefix:          urlPrefix,
+		method:             method,
+		headers:            headers,
+		bearerRef:          cfg.Bearer,
+		secretHeaderRefs:   maps.Clone(cfg.SecretHeaders),
+		secretRef:          cfg.Secret,
+		secretEnvVal:       secretEnvVal,
+		sigHeader:          sigHeader,
+		reservedHeaderKeys: reserved,
+	}
+	deliver := func(ctx context.Context, payload []byte, env Envelope) error {
+		if st.fixedURL == "" {
+			return errors.New("webhook target uses url_prefix and requires a per-watch webhook.url")
+		}
+		req, outPayload, err := st.resolveDelivery(st.fixedURL, "", nil, nil, nil, payload, env)
+		if err != nil {
+			return err
+		}
+		return sendWebhook(ctx, req, outPayload, env)
+	}
+	return st, deliver, nil
 }
 
 const tailMax = 500

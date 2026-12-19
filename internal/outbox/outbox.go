@@ -207,6 +207,11 @@ func (w *Worker) DeliverOne(ctx context.Context, targetName string) (bool, error
 					err = target.DeliverWebhook(ctx, spec, env)
 				}
 			}
+		} else if len(last.Webhook) > 0 {
+			var spec target.WebhookSpec
+			if err = json.Unmarshal(last.Webhook, &spec); err == nil {
+				err = t.DeliverWithSpec(ctx, spec, env)
+			}
 		} else {
 			err = t.Deliver(ctx, env)
 		}

@@ -238,13 +238,10 @@ func TestWatchNewPrimitiveFlagsOnWireAndValidation(t *testing.T) {
 		"--field", "status=status",
 		"--ref", "corr-99",
 		"--ttl", "15m",
+		"--webhook-target", "api_cb",
 		"--webhook-url", "https://cb.example.com/done",
 		"--webhook-method", "PUT",
 		"--webhook-header", "X-Source: ci",
-		"--webhook-header-secret", "X-Key: env:MY_KEY",
-		"--webhook-bearer", "env:MY_BEARER",
-		"--webhook-secret", "file:/run/secrets/hmac",
-		"--webhook-signature-header", "X-Sig",
 		"--webhook-body", `{"ok":true,"delivery_id":"{{delivery_id}}"}`,
 		"--webhook-expire-body", `{"ok":false,"delivery_id":"{{delivery_id}}"}`,
 	}, &out)
@@ -255,27 +252,26 @@ func TestWatchNewPrimitiveFlagsOnWireAndValidation(t *testing.T) {
 		t.Fatalf("sent spec = %+v", gotSpec)
 	}
 	wb := gotSpec.Webhook
-	if wb.URL != "https://cb.example.com/done" || wb.Method != "PUT" || wb.Headers["X-Source"] != "ci" ||
-		wb.SecretHeaders["X-Key"] != "env:MY_KEY" || wb.Bearer != "env:MY_BEARER" ||
-		wb.Secret != "file:/run/secrets/hmac" || wb.SignatureHeader != "X-Sig" ||
+	if wb.Target != "api_cb" || wb.URL != "https://cb.example.com/done" || wb.Method != "PUT" || wb.Headers["X-Source"] != "ci" ||
 		string(wb.Body) != `{"ok":true,"delivery_id":"{{delivery_id}}"}` ||
 		string(wb.ExpireBody) != `{"ok":false,"delivery_id":"{{delivery_id}}"}` {
 		t.Fatalf("sent webhook = %+v", wb)
 	}
-	if !strings.Contains(out.String(), "webhook(https://cb.example.com/done)") || !strings.Contains(out.String(), "ref=corr-99") {
+	if !strings.Contains(out.String(), "api_cb(https://cb.example.com/done)") || !strings.Contains(out.String(), "ref=corr-99") {
 		t.Fatalf("watch output = %q", out.String())
 	}
 
 	// Usage validation errors return usageError (exit 2).
 	for _, bad := range [][]string{
-		{"pr", "acme/app#1"}, // neither --target nor --webhook-url
-		{"pr", "acme/app#1", "--target", "a", "--webhook-bearer", "env:TOK"},                                        // --webhook-* without --webhook-url
-		{"pr", "acme/app#1", "--target", "a", "--ttl", "5m", "--expires-at", "2027-01-01T00:00:00Z"},                // both ttl and expires-at
-		{"pr", "acme/app#1", "--target", "a", "--ttl", "-1s"},                                                       // non-positive ttl
-		{"pr", "acme/app#1", "--target", "a", "--expires-at", "not-a-timestamp"},                                    // invalid expires-at
-		{"pr", "acme/app#1", "--webhook-url", "https://cb.example.com", "--webhook-body", "{bad"},                   // invalid body json
-		{"pr", "acme/app#1", "--webhook-url", "https://cb.example.com", "--webhook-expire-body", "{bad"},            // invalid expire body json
-		{"pr", "acme/app#1", "--webhook-url", "https://cb.example.com", "--webhook-header-secret", "missing-colon"}, // bad header syntax
+		{"pr", "acme/app#1"}, // neither --target, --webhook-target, nor --webhook-url
+		{"pr", "acme/app#1", "--target", "a", "--webhook-method", "PUT"},                                     // --webhook-* without --webhook-target/--webhook-url
+		{"pr", "acme/app#1", "--target", "a", "--webhook-target", "a"},                                       // duplicate target name
+		{"pr", "acme/app#1", "--target", "a", "--ttl", "5m", "--expires-at", "2027-01-01T00:00:00Z"},         // both ttl and expires-at
+		{"pr", "acme/app#1", "--target", "a", "--ttl", "-1s"},                                                // non-positive ttl
+		{"pr", "acme/app#1", "--target", "a", "--expires-at", "not-a-timestamp"},                             // invalid expires-at
+		{"pr", "acme/app#1", "--webhook-url", "https://cb.example.com", "--webhook-body", "{bad"},            // invalid body json
+		{"pr", "acme/app#1", "--webhook-url", "https://cb.example.com", "--webhook-expire-body", "{bad"},     // invalid expire body json
+		{"pr", "acme/app#1", "--webhook-url", "https://cb.example.com", "--webhook-header", "missing-colon"}, // bad header syntax
 	} {
 		out.Reset()
 		err := watch(context.Background(), c, bad, &out)

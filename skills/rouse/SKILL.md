@@ -50,11 +50,11 @@ rouse watch run owner/repo#987654321 --target <target> --once-done
 rouse watch http https://ci.example.com/api/build/77 --field status=build.status --target <target> --complete-when status=passed,failed
 ```
 
-## Bounded lifetimes, inline webhook callbacks, and `--ref`
+## Bounded lifetimes, webhook callbacks, and `--ref`
 
 - Bound any watch with `--ttl <duration>` or `--expires-at <RFC3339>` (mutually exclusive). When it expires before completing, rouse stops polling immediately and delivers a `kind: "expired"` event.
-- Deliver directly to a per-watch HTTP callback URL without a pre-registered target using `--webhook-url <url>`, optional `--webhook-method <POST|PUT|PATCH>`, `--webhook-bearer <env:VAR|file:/abs/path>`, `--webhook-header-secret 'K: env:VAR|file:/abs/path'`, optional HMAC signing `--webhook-secret <env:VAR|file:/abs/path>`, and optional `--webhook-body <json>` / `--webhook-expire-body <json>` (supports `{{delivery_id}}`, `{{event_id}}`, `{{watch_id}}`, `{{ref}}`, `{{subject}}`, `{{kind}}`, `{{summary}}`, `{{at}}`). Raw secrets are never stored in SQLite.
-- Tag watches with `--ref <key>` for lookup (`rouse list --ref <key>`) and idempotent cancellation (`rouse unwatch --ref <key>`, exits 0 with `cancelled: 0` if already absent or retired).
+- Deliver to a per-watch HTTP callback URL using an operator-configured `type: webhook` target (`url` or `url_prefix` in `rouse.yaml`) via `--webhook-target <name>` (with `--webhook-url <url>` matching `url_prefix`, optional `--webhook-method <POST|PUT|PATCH>`, non-secret `--webhook-header 'K: V'`, and `--webhook-body <json>` / `--webhook-expire-body <json>` supporting `{{delivery_id}}`, `{{event_id}}`, `{{watch_id}}`, `{{ref}}`, `{{subject}}`, `{{kind}}`, `{{summary}}`, `{{at}}`). Standalone `--webhook-url` without `--webhook-target` requires `inline_webhooks.allowed_url_prefixes` in `rouse.yaml` and never carries API-supplied credential refs.
+- Tag watches with `--ref <key>` (`external_ref` in `WatchSpec`, `ref` in `Watch`/`Envelope`) for lookup (`rouse list --ref <key>`) and idempotent cancellation (`rouse unwatch --ref <key> --json` exits 0 with `cancelled: 0` if already absent or retired).
 
 ## When you are woken
 

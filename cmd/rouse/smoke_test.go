@@ -433,9 +433,21 @@ func TestBinaryWatchPrimitives(t *testing.T) {
 	}))
 	defer cb.Close()
 
-	// Daemon starts with ZERO configured targets (empty config!).
+	// Configure operator url_prefix webhook targets in rouse.yaml (one with
+	// Bearer+HMAC, one Bearer-only). Standalone inline webhooks stay fail-closed.
 	cfg := filepath.Join(dir, "rouse.yaml")
-	os.WriteFile(cfg, []byte("{}\n"), 0o600)
+	os.WriteFile(cfg, []byte(fmt.Sprintf(`
+targets:
+  signed_cb:
+    type: webhook
+    url_prefix: %s/signed/
+    bearer: env:SMOKE_CB_BEARER
+    secret: env:SMOKE_CB_HMAC
+  bearer_cb:
+    type: webhook
+    url_prefix: %s/bearer/
+    bearer: env:SMOKE_CB_BEARER
+`, cb.URL, cb.URL)), 0o600)
 
 	env := append(os.Environ(),
 		"ROUSE_HOME="+dir,
@@ -495,21 +507,25 @@ func TestBinaryWatchPrimitives(t *testing.T) {
 
 	waitFor("daemon ready", func() bool { _, code := rouse("status"); return code == 0 })
 
-	// 1. Inline webhook watch with --ref, --webhook-bearer, --webhook-secret, custom body, no --target.
+	// 0. Unapproved standalone inline webhook without --webhook-target fails closed (exit 1).
+	if out, code := rouse("watch", "http", src.URL+"/job", "--field", "status=status", "--webhook-url", cb.URL+"/unapproved"); code != 1 || !strings.Contains(out, "disabled") {
+		t.Fatalf("unapproved standalone webhook: exit %d %q", code, out)
+	}
+
+	// 1. Operator url_prefix webhook target with --webhook-target, --ref, custom body, no --target.
 	var jobWatch api.Watch
 	json.Unmarshal([]byte(must("watch", "http", src.URL+"/job",
 		"--field", "status=status",
 		"--ref", "job-101",
 		"--interval", "40ms",
 		"--complete-when", "status=passed",
-		"--webhook-url", cb.URL+"/job",
-		"--webhook-bearer", "env:SMOKE_CB_BEARER",
-		"--webhook-secret", "env:SMOKE_CB_HMAC",
+		"--webhook-target", "signed_cb",
+		"--webhook-url", cb.URL+"/signed/job",
 		"--webhook-body", `{"outcome":"passed","delivery_id":"{{delivery_id}}","ref":"{{ref}}","kind":"{{kind}}"}`,
 		"--json")), &jobWatch)
 
 	showOut := must("show", jobWatch.ID)
-	if !strings.Contains(showOut, "ref         job-101") || !strings.Contains(showOut, cb.URL+"/job") {
+	if !strings.Contains(showOut, "ref         job-101") || !strings.Contains(showOut, cb.URL+"/signed/job") {
 		t.Fatalf("show output:\n%s", showOut)
 	}
 
@@ -520,18 +536,18 @@ func TestBinaryWatchPrimitives(t *testing.T) {
 	waitFor("job callback delivered", func() bool {
 		cbMu.Lock()
 		defer cbMu.Unlock()
-		return slices.ContainsFunc(cbReqs, func(r cbReq) bool { return r.path == "/job" })
+		return slices.ContainsFunc(cbReqs, func(r cbReq) bool { return r.path == "/signed/job" })
 	})
 
-	// 2. TTL watch with --webhook-expire-body expires cleanly and stops polling.
+	// 2. TTL watch with Bearer-only target + --webhook-expire-body expires cleanly and stops polling.
 	var ttlWatch api.Watch
 	json.Unmarshal([]byte(must("watch", "http", src.URL+"/ttl",
 		"--field", "status=status",
 		"--ref", "ttl-202",
 		"--interval", "1h",
 		"--ttl", "200ms",
-		"--webhook-url", cb.URL+"/ttl",
-		"--webhook-bearer", "env:SMOKE_CB_BEARER",
+		"--webhook-target", "bearer_cb",
+		"--webhook-url", cb.URL+"/bearer/ttl",
 		"--webhook-expire-body", `{"outcome":"expired","delivery_id":"{{delivery_id}}","ref":"{{ref}}"}`,
 		"--json")), &ttlWatch)
 	if ttlWatch.ExpiresAt.IsZero() {
@@ -541,7 +557,7 @@ func TestBinaryWatchPrimitives(t *testing.T) {
 	waitFor("ttl expire callback delivered", func() bool {
 		cbMu.Lock()
 		defer cbMu.Unlock()
-		return slices.ContainsFunc(cbReqs, func(r cbReq) bool { return r.path == "/ttl" })
+		return slices.ContainsFunc(cbReqs, func(r cbReq) bool { return r.path == "/bearer/ttl" })
 	})
 	var ttlAfter api.Watch
 	json.Unmarshal([]byte(must("show", ttlWatch.ID, "--json")), &ttlAfter)
@@ -564,11 +580,11 @@ func TestBinaryWatchPrimitives(t *testing.T) {
 		if r.auth != "Bearer smoke-bearer-tok" || r.idem == "" || r.body["delivery_id"] != r.idem {
 			t.Errorf("bad callback %+v", r)
 		}
-		if r.path == "/job" && (r.sig == "" || r.body["outcome"] != "passed" || r.ref != "job-101") {
-			t.Errorf("bad /job callback %+v", r)
+		if r.path == "/signed/job" && (r.sig == "" || r.body["outcome"] != "passed" || r.ref != "job-101") {
+			t.Errorf("bad /signed/job callback %+v", r)
 		}
-		if r.path == "/ttl" && (r.sig != "" || r.kind != "expired" || r.body["outcome"] != "expired" || r.ref != "ttl-202") {
-			t.Errorf("bad /ttl callback %+v", r)
+		if r.path == "/bearer/ttl" && (r.sig != "" || r.kind != "expired" || r.body["outcome"] != "expired" || r.ref != "ttl-202") {
+			t.Errorf("bad /bearer/ttl callback %+v", r)
 		}
 	}
 	cbMu.Unlock()
@@ -578,7 +594,8 @@ func TestBinaryWatchPrimitives(t *testing.T) {
 		"--field", "status=status",
 		"--ref", "cancel-303",
 		"--interval", "30ms",
-		"--webhook-url", cb.URL+"/cancel")
+		"--webhook-target", "bearer_cb",
+		"--webhook-url", cb.URL+"/bearer/cancel")
 
 	waitFor("cancel watch polling", func() bool {
 		mu.Lock()

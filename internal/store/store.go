@@ -172,7 +172,7 @@ CREATE INDEX outbox_status ON outbox(status, id);
 ALTER TABLE watches ADD COLUMN ref TEXT NOT NULL DEFAULT '';
 ALTER TABLE watches ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX watches_ref ON watches(ref) WHERE ref != '';
-CREATE INDEX watches_expires ON watches(expires_at) WHERE status = 'active' AND expires_at > 0;
+CREATE INDEX watches_expires ON watches(expires_at, id) WHERE status = 'active' AND expires_at > 0;
 ALTER TABLE events ADD COLUMN watch_ref TEXT NOT NULL DEFAULT '';
 ALTER TABLE outbox ADD COLUMN webhook TEXT NOT NULL DEFAULT '';
 `}

@@ -546,11 +546,18 @@ func TestSecretRefParsingAndResolution(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if v, err := ResolveSecretRef("env:ROUSE_TEST_SEC"); err != nil || v != "env-secret-value" {
+	if v, err := resolveSecretRef("env:ROUSE_TEST_SEC"); err != nil || v != "env-secret-value" {
 		t.Fatalf("env ref = %q, %v", v, err)
 	}
-	if v, err := ResolveSecretRef("file:" + secFile); err != nil || v != "file-secret-value" {
+	if v, err := resolveSecretRef("file:" + secFile); err != nil || v != "file-secret-value" {
 		t.Fatalf("file ref = %q, %v", v, err)
+	}
+	linkFile := filepath.Join(dir, "token.link")
+	if err := os.Symlink(secFile, linkFile); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := resolveSecretRef("file:" + linkFile); err != nil || v != "file-secret-value" {
+		t.Fatalf("symlink file ref = %q, %v", v, err)
 	}
 
 	for _, bad := range []string{
@@ -566,9 +573,241 @@ func TestSecretRefParsingAndResolution(t *testing.T) {
 		"file:" + filepath.Join(dir, "missing.txt"),
 		"vault:foo",
 	} {
-		if _, err := ResolveSecretRef(bad); err == nil {
-			t.Errorf("ResolveSecretRef(%q) accepted", bad)
+		if _, err := resolveSecretRef(bad); err == nil {
+			t.Errorf("resolveSecretRef(%q) accepted", bad)
 		}
+	}
+}
+
+func TestURLPrefixValidationAndStrictMatching(t *testing.T) {
+	if got, err := ValidateURLPrefix("HTTPS://Example.COM:443/api/v1/"); err != nil || got != "https://example.com/api/v1/" {
+		t.Fatalf("ValidateURLPrefix normalized = %q, err %v", got, err)
+	}
+	if got, err := ValidateURLPrefix("http://[::1]:80/hooks"); err != nil || got != "http://[::1]/hooks" {
+		t.Fatalf("ValidateURLPrefix ipv6 = %q, err %v", got, err)
+	}
+	for _, bad := range []string{
+		"ftp://example.com/api/",
+		"https://user:pass@example.com/api/",
+		"https://example.com/api/?a=1",
+		"https://example.com/api/#frag",
+		"https://example.com/api/../other",
+		"https://example.com/api/%2e%2e/other",
+		"https://example.com/api/foo%2fbar",
+		"https://example.com/api//double",
+	} {
+		if _, err := ValidateURLPrefix(bad); err == nil {
+			t.Errorf("ValidateURLPrefix(%q) accepted", bad)
+		}
+	}
+
+	goodMatches := [][2]string{
+		{"https://api.example.com/v1/items/123", "https://api.example.com/v1/"},
+		{"HTTPS://API.EXAMPLE.COM:443/v1/items/123?ok=1", "https://api.example.com/v1/"},
+		{"https://api.example.com/v1", "https://api.example.com/v1"},
+		{"https://api.example.com/v1/items/123", "https://api.example.com/v1"},
+		{"http://127.0.0.1:8080/hooks/a", "http://127.0.0.1:8080/hooks/"},
+		{"http://[::1]:8080/hooks/a", "http://[::1]:8080/hooks/"},
+		{"https://api.example.com/any/path", "https://api.example.com"},
+	}
+	for _, pair := range goodMatches {
+		if err := MatchURLPrefix(pair[0], pair[1]); err != nil {
+			t.Errorf("MatchURLPrefix(%q, %q) failed: %v", pair[0], pair[1], err)
+		}
+	}
+
+	badMatches := [][2]string{
+		{"http://api.example.com/v1/items/1", "https://api.example.com/v1/"},
+		{"https://api.example.com:8443/v1/items/1", "https://api.example.com/v1/"},
+		{"https://evil.example.com/v1/items/1", "https://api.example.com/v1/"},
+		{"https://api.example.com/v1-evil/items/1", "https://api.example.com/v1"},
+		{"https://api.example.com/v1", "https://api.example.com/v1/"},
+		{"https://api.example.com/v1/../admin", "https://api.example.com/v1/"},
+		{"https://api.example.com/v1/%2e%2e/admin", "https://api.example.com/v1/"},
+		{"https://api.example.com/v1/items%2f..%2fadmin", "https://api.example.com/v1/"},
+		{"https://api.example.com/v1/items%5cadmin", "https://api.example.com/v1/"},
+		{"https://api.example.com/v1//items", "https://api.example.com/v1/"},
+		{"https://user:pass@api.example.com/v1/items/1", "https://api.example.com/v1/"},
+		{"https://api.example.com/v1/items/1#frag", "https://api.example.com/v1/"},
+	}
+	for _, pair := range badMatches {
+		if err := MatchURLPrefix(pair[0], pair[1]); err == nil {
+			t.Errorf("MatchURLPrefix(%q, %q) unexpectedly matched", pair[0], pair[1])
+		}
+	}
+}
+
+func TestWebhookTargetURLPrefixCredentialsAndSignatureHeaderCollision(t *testing.T) {
+	t.Setenv("OP_BEARER", "op-bearer-tok")
+	t.Setenv("OP_HMAC", "op-hmac-sec")
+
+	// Reject both url and url_prefix, neither, or secret + secret_env.
+	for name, cfg := range map[string]Config{
+		"neither url nor prefix": {Type: "webhook"},
+		"both url and prefix":    {Type: "webhook", URL: "https://a.example.com/x", URLPrefix: "https://a.example.com/"},
+		"secret and secret_env":  {Type: "webhook", URL: "https://a.example.com/x", Secret: "env:OP_HMAC", SecretEnv: "OP_HMAC"},
+		"bearer + auth header":   {Type: "webhook", URL: "https://a.example.com/x", Bearer: "env:OP_BEARER", Headers: map[string]string{"Authorization": "Bearer other"}},
+	} {
+		if _, err := New("t", cfg); err == nil {
+			t.Errorf("%s: accepted invalid webhook target config", name)
+		}
+	}
+
+	// Reserved signature_header names must be rejected on both target.Config and WebhookSpec.
+	for _, hdr := range []string{
+		"Idempotency-Key", "X-Rouse-Event", "X-Rouse-Kind", "X-Rouse-Watch-ID", "X-Rouse-Ref",
+		"Content-Type", "User-Agent", "Authorization", "Proxy-Authorization", "Cookie",
+	} {
+		if _, err := New("t", Config{Type: "webhook", URL: "https://a.example.com/x", Secret: "env:OP_HMAC", SignatureHeader: hdr}); err == nil {
+			t.Errorf("target.New accepted reserved signature_header %q", hdr)
+		}
+		sp := WebhookSpec{URL: "https://a.example.com/x", Secret: "env:OP_HMAC", SignatureHeader: hdr}
+		if err := NormalizeAndValidateWebhookSpec(&sp, true); err == nil {
+			t.Errorf("NormalizeAndValidateWebhookSpec accepted reserved signature_header %q", hdr)
+		}
+	}
+	// Custom non-reserved signature header is allowed.
+	if _, err := New("t", Config{Type: "webhook", URL: "https://a.example.com/x", Secret: "env:OP_HMAC", SignatureHeader: "X-Signature-256"}); err != nil {
+		t.Fatalf("custom signature_header X-Signature-256 rejected: %v", err)
+	}
+
+	// Scoped url_prefix webhook target delivers with operator credentials + watch overrides.
+	var gotPath, gotMethod, gotAuth, gotSig, gotWatchHdr, gotTargetHdr string
+	var gotBody []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotMethod = r.URL.Path, r.Method
+		gotAuth, gotSig = r.Header.Get("Authorization"), r.Header.Get("X-Signature-256")
+		gotWatchHdr, gotTargetHdr = r.Header.Get("X-Watch"), r.Header.Get("X-Op")
+		gotBody, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	tg, err := New("api", Config{
+		Type:            "webhook",
+		URLPrefix:       srv.URL + "/items/",
+		Headers:         map[string]string{"X-Op": "from-op"},
+		Bearer:          "env:OP_BEARER",
+		Secret:          "env:OP_HMAC",
+		SignatureHeader: "X-Signature-256",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !tg.IsWebhook() || !tg.HasURLPrefix() {
+		t.Fatal("expected webhook target with url_prefix")
+	}
+	if err := tg.Deliver(context.Background(), env); err == nil {
+		t.Fatal("Deliver without per-watch URL succeeded on url_prefix target")
+	}
+
+	// Watch cannot set credentials, escape prefix, or override operator headers.
+	for name, bad := range map[string]WebhookSpec{
+		"missing url":          {Target: "api"},
+		"outside prefix":       {Target: "api", URL: srv.URL + "/other/1"},
+		"traversal":            {Target: "api", URL: srv.URL + "/items/../admin"},
+		"watch bearer":         {Target: "api", URL: srv.URL + "/items/1", Bearer: "env:OP_BEARER"},
+		"watch secret":         {Target: "api", URL: srv.URL + "/items/1", Secret: "env:OP_HMAC"},
+		"watch sig header":     {Target: "api", URL: srv.URL + "/items/1", SignatureHeader: "X-Sig"},
+		"override op header":   {Target: "api", URL: srv.URL + "/items/1", Headers: map[string]string{"X-Op": "evil"}},
+		"override auth header": {Target: "api", URL: srv.URL + "/items/1", Headers: map[string]string{"Authorization": "Bearer evil"}},
+	} {
+		sp := bad
+		if err := tg.ValidateWatchWebhook(&sp); err == nil {
+			t.Errorf("%s: ValidateWatchWebhook accepted", name)
+		}
+	}
+
+	// Valid delivery with custom method, non-secret header, and body.
+	spec := WebhookSpec{
+		Target:  "api",
+		URL:     srv.URL + "/items/42/verify",
+		Method:  "PATCH",
+		Headers: map[string]string{"X-Watch": "ok"},
+		Body:    json.RawMessage(`{"verified":true,"delivery_id":"{{delivery_id}}"}`),
+	}
+	if err := tg.DeliverWithSpec(context.Background(), spec, env); err != nil {
+		t.Fatalf("DeliverWithSpec: %v", err)
+	}
+	mac := hmac.New(sha256.New, []byte("op-hmac-sec"))
+	mac.Write(gotBody)
+	if gotPath != "/items/42/verify" || gotMethod != "PATCH" || gotAuth != "Bearer op-bearer-tok" ||
+		gotSig != "sha256="+hex.EncodeToString(mac.Sum(nil)) || gotWatchHdr != "ok" || gotTargetHdr != "from-op" {
+		t.Fatalf("unexpected delivery: path=%q method=%q auth=%q sig=%q watchHdr=%q targetHdr=%q",
+			gotPath, gotMethod, gotAuth, gotSig, gotWatchHdr, gotTargetHdr)
+	}
+
+	// Fixed-url webhook target allows omitting URL and rejects mismatched URL.
+	fixedTg, err := New("fixed", Config{Type: "webhook", URL: srv.URL + "/fixed", Bearer: "env:OP_BEARER"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fixedTg.DeliverWithSpec(context.Background(), WebhookSpec{Target: "fixed"}, env); err != nil {
+		t.Fatalf("fixed target omitting URL: %v", err)
+	}
+	if gotPath != "/fixed" {
+		t.Fatalf("fixed target path = %q, want /fixed", gotPath)
+	}
+	mismatch := WebhookSpec{Target: "fixed", URL: srv.URL + "/other"}
+	if err := fixedTg.ValidateWatchWebhook(&mismatch); err == nil {
+		t.Fatal("fixed target accepted mismatched URL")
+	}
+}
+
+func TestRenderWebhookBodyEscapedUnknownAndMixedTypes(t *testing.T) {
+	e := Envelope{
+		EventID: 9, Subject: "http.json:https://ci.example.com/1", WatchID: "w_9", Ref: "ref-9", Target: "api",
+		Summary: "status changed",
+		Transition: transition.Transition{
+			Kind: transition.Substantive,
+			At:   time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC),
+		},
+	}
+	// Escaped Unicode braces \u007b\u007bref}} must still interpolate, unknown
+	// placeholders stay literal, and mixed JSON types remain intact.
+	raw := json.RawMessage(`{"escaped":"\u007b\u007bref}}","unknown":"{{nope}}","arr":["{{kind}}",true,null,9007199254740993],"nested":{"id":"{{delivery_id}}"}}`)
+	rendered, err := renderWebhookBody(raw, e, "rouse:w_9:9:api")
+	if err != nil {
+		t.Fatalf("renderWebhookBody: %v", err)
+	}
+	if !json.Valid(rendered) {
+		t.Fatalf("invalid JSON: %s", rendered)
+	}
+	dec := json.NewDecoder(bytes.NewReader(rendered))
+	dec.UseNumber()
+	var doc map[string]any
+	if err := dec.Decode(&doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc["escaped"] != "ref-9" || doc["unknown"] != "{{nope}}" {
+		t.Fatalf("doc = %#v", doc)
+	}
+	arr := doc["arr"].([]any)
+	if arr[0] != "substantive" || arr[1] != true || arr[2] != nil || fmt.Sprint(arr[3]) != "9007199254740993" {
+		t.Fatalf("arr = %#v", arr)
+	}
+	if doc["nested"].(map[string]any)["id"] != "rouse:w_9:9:api" {
+		t.Fatalf("nested = %#v", doc["nested"])
+	}
+
+	// Also verify escaped placeholder in ExpireBody via DeliverWebhook.
+	var gotBody []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotBody, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	expEnv := e
+	expEnv.Kind = transition.Expired
+	if err := DeliverWebhook(context.Background(), WebhookSpec{
+		URL:        srv.URL,
+		ExpireBody: json.RawMessage(`{"outcome":"expired","ref":"\u007b\u007bref}}","kind":"\u007b\u007bkind}}"}`),
+	}, expEnv); err != nil {
+		t.Fatal(err)
+	}
+	var expDoc map[string]any
+	if err := json.Unmarshal(gotBody, &expDoc); err != nil || expDoc["ref"] != "ref-9" || expDoc["kind"] != "expired" {
+		t.Fatalf("escaped expire_body = %s (%v)", gotBody, err)
 	}
 }
 

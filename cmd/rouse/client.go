@@ -72,8 +72,7 @@ func watch(ctx context.Context, c *api.Client, args []string, out io.Writer) err
 	}
 	fs := flag.NewFlagSet("watch "+args[0], flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	var argFlags, noisy, quiet, ignore, completeWhen, fields, headers stringSliceFlag
-	var webhookHeaders, webhookSecretHeaders stringSliceFlag
+	var argFlags, noisy, quiet, ignore, completeWhen, fields, headers, webhookHeaders stringSliceFlag
 	targetName := fs.String("target", "", "")
 	extRef := fs.String("ref", "", "")
 	ttl := fs.String("ttl", "", "")
@@ -84,11 +83,9 @@ func watch(ctx context.Context, c *api.Client, args []string, out io.Writer) err
 	emitInitial := fs.Bool("emit-initial", false, "")
 	onceDone := fs.Bool("once-done", false, "")
 	noVerify := fs.Bool("no-verify", false, "")
+	webhookTarget := fs.String("webhook-target", "", "")
 	webhookURL := fs.String("webhook-url", "", "")
 	webhookMethod := fs.String("webhook-method", "", "")
-	webhookBearer := fs.String("webhook-bearer", "", "")
-	webhookSecret := fs.String("webhook-secret", "", "")
-	webhookSigHeader := fs.String("webhook-signature-header", "", "")
 	webhookBody := fs.String("webhook-body", "", "")
 	webhookExpireBody := fs.String("webhook-expire-body", "", "")
 	asJSON := fs.Bool("json", false, "")
@@ -100,19 +97,20 @@ func watch(ctx context.Context, c *api.Client, args []string, out io.Writer) err
 	fs.Var(&fields, "field", "")
 	fs.Var(&headers, "header", "")
 	fs.Var(&webhookHeaders, "webhook-header", "")
-	fs.Var(&webhookSecretHeaders, "webhook-header-secret", "")
 	pos, err := parseFlags(fs, args[1:], 1)
 	if err != nil {
 		return err
 	}
-	if *targetName == "" && *webhookURL == "" {
-		return usagef("watch: --target or --webhook-url is required")
+	hasWebhookSink := *webhookTarget != "" || *webhookURL != ""
+	if *targetName == "" && !hasWebhookSink {
+		return usagef("watch: --target, --webhook-target, or --webhook-url is required")
 	}
-	hasWebhookOpt := *webhookMethod != "" || len(webhookHeaders) > 0 || len(webhookSecretHeaders) > 0 ||
-		*webhookBearer != "" || *webhookSecret != "" || *webhookSigHeader != "" ||
-		*webhookBody != "" || *webhookExpireBody != ""
-	if *webhookURL == "" && hasWebhookOpt {
-		return usagef("watch: --webhook-* options require --webhook-url")
+	hasWebhookOpt := *webhookMethod != "" || len(webhookHeaders) > 0 || *webhookBody != "" || *webhookExpireBody != ""
+	if !hasWebhookSink && hasWebhookOpt {
+		return usagef("watch: --webhook-* options require --webhook-target or --webhook-url")
+	}
+	if *targetName != "" && *targetName == *webhookTarget {
+		return usagef("watch: --target and --webhook-target cannot both be %q", *targetName)
 	}
 	if *ttl != "" && *expiresAt != "" {
 		return usagef("watch: set --ttl or --expires-at, not both")
@@ -141,19 +139,14 @@ func watch(ctx context.Context, c *api.Client, args []string, out io.Writer) err
 		ExpiresAt:   *expiresAt,
 		OnceDone:    *onceDone,
 	}
-	if *webhookURL != "" {
+	if hasWebhookSink {
 		wb := &target.WebhookSpec{
-			URL:             *webhookURL,
-			Method:          *webhookMethod,
-			Bearer:          *webhookBearer,
-			Secret:          *webhookSecret,
-			SignatureHeader: *webhookSigHeader,
+			Target: *webhookTarget,
+			URL:    *webhookURL,
+			Method: *webhookMethod,
 		}
 		if wb.Headers, err = pairs(webhookHeaders, ":"); err != nil {
 			return usagef("--webhook-header: %v", err)
-		}
-		if wb.SecretHeaders, err = pairs(webhookSecretHeaders, ":"); err != nil {
-			return usagef("--webhook-header-secret: %v", err)
 		}
 		if *webhookBody != "" {
 			if !json.Valid([]byte(*webhookBody)) {
@@ -255,7 +248,14 @@ func watchTargetLabel(spec api.WatchSpec) string {
 		parts = append(parts, spec.Target)
 	}
 	if spec.Webhook != nil {
-		parts = append(parts, "webhook("+spec.Webhook.URL+")")
+		switch {
+		case spec.Webhook.Target != "" && spec.Webhook.URL != "":
+			parts = append(parts, spec.Webhook.Target+"("+spec.Webhook.URL+")")
+		case spec.Webhook.Target != "":
+			parts = append(parts, spec.Webhook.Target)
+		default:
+			parts = append(parts, "webhook("+spec.Webhook.URL+")")
+		}
 	}
 	if len(parts) == 0 {
 		return "-"
@@ -356,7 +356,14 @@ func show(ctx context.Context, c *api.Client, args []string, out io.Writer) erro
 		if method == "" {
 			method = http.MethodPost
 		}
-		fmt.Fprintf(out, "webhook     %s %s\n", method, w.Spec.Webhook.URL)
+		switch {
+		case w.Spec.Webhook.Target != "" && w.Spec.Webhook.URL != "":
+			fmt.Fprintf(out, "webhook     %s %s %s\n", w.Spec.Webhook.Target, method, w.Spec.Webhook.URL)
+		case w.Spec.Webhook.Target != "":
+			fmt.Fprintf(out, "webhook     %s %s\n", w.Spec.Webhook.Target, method)
+		default:
+			fmt.Fprintf(out, "webhook     %s %s\n", method, w.Spec.Webhook.URL)
+		}
 	}
 	if !w.ExpiresAt.IsZero() {
 		fmt.Fprintf(out, "expires_at  %s\n", w.ExpiresAt.UTC().Format(time.RFC3339))
@@ -388,7 +395,7 @@ func unwatch(ctx context.Context, c *api.Client, args []string, out io.Writer) e
 	fs, asJSON := jsonFlag("unwatch")
 	ref := fs.String("ref", "", "")
 	ifExists := fs.Bool("if-exists", false, "")
-	pos, err := parseFlagsMinMax(fs, args, 0, 1)
+	pos, err := parseFlagsRange(fs, args, 0, 1)
 	if err != nil {
 		return err
 	}
@@ -439,26 +446,6 @@ func unwatch(ctx context.Context, c *api.Client, args []string, out io.Writer) e
 	}
 	fmt.Fprintf(out, "removed %s\n", pos[0])
 	return nil
-}
-
-func parseFlagsMinMax(fs *flag.FlagSet, args []string, minPos, maxPos int) ([]string, error) {
-	var pos []string
-	for {
-		if err := fs.Parse(args); errors.Is(err, flag.ErrHelp) {
-			return nil, errHelp
-		} else if err != nil {
-			return nil, usageError{err}
-		}
-		if fs.NArg() == 0 {
-			break
-		}
-		pos = append(pos, fs.Arg(0))
-		args = fs.Args()[1:]
-	}
-	if len(pos) < minPos || len(pos) > maxPos {
-		return nil, usagef("%s: got %d argument(s)", fs.Name(), len(pos))
-	}
-	return pos, nil
 }
 
 func status(ctx context.Context, c *api.Client, args []string, out io.Writer) error {

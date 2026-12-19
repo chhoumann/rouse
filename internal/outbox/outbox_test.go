@@ -487,12 +487,13 @@ func TestInlineWebhookRetriesWithDeterministicIdempotencyAndRuntimeSecretResolut
 		t.Fatalf("InsertWatch: ok=%v err=%v", ok, err)
 	}
 	if _, err := s.Apply(ctx, now, store.Batch{Updates: []store.Update{{
-		Stream:   store.WatchStream("w_cb"),
-		Subject:  "http.json:https://example.com/item",
-		WatchID:  "w_cb",
-		WatchRef: "corr-77",
-		Targets:  []string{store.InlineWebhookTarget},
-		Webhook:  specBytes,
+		Stream:        store.WatchStream("w_cb"),
+		Subject:       "http.json:https://example.com/item",
+		WatchID:       "w_cb",
+		WatchRef:      "corr-77",
+		Targets:       []string{target.InlineWebhookName},
+		WebhookTarget: target.InlineWebhookName,
+		Webhook:       specBytes,
 		Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
 			return transition.Evaluate(prev, transition.Observation{"status": "done"}, emitInitialPolicy, now)
 		},

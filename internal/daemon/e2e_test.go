@@ -687,7 +687,7 @@ watches:
 
 	checkListMasked := func(h *harness) api.Watch {
 		t.Helper()
-		ws, err := h.client.Watches(context.Background())
+		ws, err := h.client.WatchesFiltered(context.Background(), api.WatchListOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2406,7 +2406,7 @@ func TestRegistrationVerificationFailsFastAndRedactsSecrets(t *testing.T) {
 	}
 
 	// None of the failed registrations persisted a watch.
-	watches, err := h.client.Watches(context.Background())
+	watches, err := h.client.WatchesFiltered(context.Background(), api.WatchListOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

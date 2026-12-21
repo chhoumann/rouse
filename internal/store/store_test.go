@@ -1656,9 +1656,9 @@ func TestWatchesByRefAndIdempotentDeleteByRef(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	byRef, err := s.WatchesByRef(ctx, "corr-a")
+	byRef, err := s.WatchesFiltered(ctx, "corr-a", "")
 	if err != nil || len(byRef) != 3 {
-		t.Fatalf("WatchesByRef(corr-a) = %d, err %v; want 3", len(byRef), err)
+		t.Fatalf("WatchesFiltered(corr-a) = %d, err %v; want 3", len(byRef), err)
 	}
 
 	ids, err := s.DeleteWatchesByRef(ctx, "corr-a")

@@ -836,9 +836,9 @@ targets:
 		t.Fatal(err)
 	}
 
-	byRef, err := httpClient.WatchesByRef(ctx, "batch-1")
+	byRef, err := httpClient.WatchesFiltered(ctx, api.WatchListOptions{Ref: "batch-1"})
 	if err != nil || len(byRef) != 1 || byRef[0].ID != w1.ID {
-		t.Fatalf("WatchesByRef(batch-1) = %+v (err %v)", byRef, err)
+		t.Fatalf("WatchesFiltered(batch-1) = %+v (err %v)", byRef, err)
 	}
 
 	eventually(t, "w1 actively polling", func() bool { return pollsA.Load() >= 2 })

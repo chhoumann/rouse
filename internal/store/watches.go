@@ -226,19 +226,6 @@ func (s *Store) Watch(ctx context.Context, id string) (Watch, error) {
 	return w, err
 }
 
-// Watches lists every watch, oldest first.
-func (s *Store) Watches(ctx context.Context) ([]Watch, error) {
-	return s.WatchesFiltered(ctx, "", "")
-}
-
-// WatchesByRef lists every watch matching ref, oldest first.
-func (s *Store) WatchesByRef(ctx context.Context, ref string) ([]Watch, error) {
-	if ref == "" {
-		return []Watch{}, nil
-	}
-	return s.WatchesFiltered(ctx, ref, "")
-}
-
 // WatchesFiltered lists watches oldest first, optionally filtered by external
 // ref and/or status.
 func (s *Store) WatchesFiltered(ctx context.Context, ref, status string) ([]Watch, error) {

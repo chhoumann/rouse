@@ -331,17 +331,17 @@ func TestClientTypedMethods(t *testing.T) {
 		t.Fatalf("AddWatchWithOptions(NoVerify) = %+v (query %q), %v", addedNoVerify, gotAddWatchQuery, err)
 	}
 
-	ws, err := c.Watches(ctx)
+	ws, err := c.WatchesFiltered(ctx, WatchListOptions{})
 	if err != nil || len(ws) != 2 || ws[0].ID != "w_1" {
-		t.Fatalf("Watches = %+v, %v", ws, err)
+		t.Fatalf("WatchesFiltered({}) = %+v, %v", ws, err)
 	}
-	byRef, err := c.WatchesByRef(ctx, "job-9")
+	byRef, err := c.WatchesFiltered(ctx, WatchListOptions{Ref: "job-9"})
 	if err != nil || len(byRef) != 1 || byRef[0].Ref != "job-9" {
-		t.Fatalf("WatchesByRef = %+v, %v", byRef, err)
+		t.Fatalf("WatchesFiltered(ref) = %+v, %v", byRef, err)
 	}
 	byStatus, err := c.WatchesFiltered(ctx, WatchListOptions{Ref: "job-9", Status: "active"})
 	if err != nil || len(byStatus) != 1 || byStatus[0].Ref != "job-9" || byStatus[0].Status != "active" {
-		t.Fatalf("WatchesFiltered = %+v, %v", byStatus, err)
+		t.Fatalf("WatchesFiltered(ref, status) = %+v, %v", byStatus, err)
 	}
 	cancelled, err := c.DeleteWatchByRef(ctx, "job-9")
 	if err != nil || cancelled.Ref != "job-9" || cancelled.Cancelled != 2 || len(cancelled.IDs) != 2 {

@@ -304,14 +304,6 @@ type WatchListOptions struct {
 	Status string
 }
 
-func (c *Client) Watches(ctx context.Context) ([]Watch, error) {
-	return c.WatchesFiltered(ctx, WatchListOptions{})
-}
-
-func (c *Client) WatchesByRef(ctx context.Context, ref string) ([]Watch, error) {
-	return c.WatchesFiltered(ctx, WatchListOptions{Ref: ref})
-}
-
 func (c *Client) WatchesFiltered(ctx context.Context, opts WatchListOptions) ([]Watch, error) {
 	q := url.Values{}
 	if opts.Ref != "" {

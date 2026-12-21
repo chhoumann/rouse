@@ -933,7 +933,7 @@ func sortedAny(list []string) []any {
 }
 
 // Token resolves a GitHub token from GITHUB_TOKEN, GH_TOKEN, or `gh auth
-// token`, and caches it until Reset. After a miss it looks again at most once
+// token`, and caches it until ResetIf. After a miss it looks again at most once
 // per default poll interval, so a later login is picked up without running gh
 // on every poll.
 type Token struct {
@@ -965,12 +965,6 @@ func (t *Token) Get(ctx context.Context) string {
 		}
 	}
 	return t.token
-}
-
-func (t *Token) Reset() {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.rejected, t.token, t.retryAt = t.token, "", time.Time{}
 }
 
 // ResetIf clears the cached token only when it still matches failed, so a

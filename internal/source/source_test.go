@@ -1313,3 +1313,107 @@ func TestPRParallelFetchBoundedConcurrencyAndDeterminism(t *testing.T) {
 		t.Fatalf("warm parallel PR poll: changed=%v err=%v, want changed=false", changed, err)
 	}
 }
+
+func TestRepoCommentNumberAndAuthorPreservation(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		etag := `"` + r.URL.Path + `"`
+		if r.Header.Get("If-None-Match") == etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/repos/acme/app":
+			w.Write([]byte(`{"default_branch":"main"}`))
+		case "/repos/acme/app/actions/runs":
+			w.Write([]byte(`{"workflow_runs":[]}`))
+		case "/repos/acme/app/issues", "/repos/acme/app/pulls":
+			w.Write([]byte(`[]`))
+		case "/repos/acme/app/issues/comments":
+			w.Write([]byte(`[
+				{
+					"id": 101,
+					"body": "from html_url fallback",
+					"created_at": "2026-12-20T10:03:00Z",
+					"html_url": "https://github.com/acme/app/issues/2351#issuecomment-101",
+					"user": {"login": "lai0602-real", "type": "User"}
+				},
+				{
+					"id": 102,
+					"body": "already suffixed bot",
+					"created_at": "2026-12-20T10:02:00Z",
+					"issue_url": "https://api.github.com/repos/acme/app/issues/2352",
+					"user": {"login": "coderabbitai[bot]", "type": "Bot"}
+				},
+				{
+					"id": 103,
+					"body": "unsuffixed bot keeps raw login",
+					"created_at": "2026-12-20T10:01:00Z",
+					"issue_url": "https://api.github.com/repos/acme/app/issues/2353/",
+					"user": {"login": "Copilot", "type": "Bot"}
+				},
+				{
+					"id": 104,
+					"body": "deleted user",
+					"created_at": "2026-12-20T10:00:00Z",
+					"issue_url": "https://api.github.com/repos/acme/app/issues/2354",
+					"user": null
+				},
+				{
+					"id": 105,
+					"body": "bogus issue_url parent falls back to html_url",
+					"created_at": "2026-12-20T09:59:00Z",
+					"issue_url": "https://api.github.com/repos/acme/app/comments/99999",
+					"html_url": "https://github.com/acme/app/issues/2355#issuecomment-105",
+					"user": {"login": "alice", "type": "User"}
+				}
+			]`))
+		case "/repos/acme/app/pulls/comments":
+			w.Write([]byte(`[
+				{
+					"id": 201,
+					"body": "review from html_url fallback",
+					"path": "main.go",
+					"created_at": "2026-12-20T10:04:00Z",
+					"html_url": "https://github.com/acme/app/pull/2352#discussion_r201",
+					"user": {"login": "coderabbitai[bot]", "type": "Bot"}
+				}
+			]`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	g := &GitHub{BaseURL: srv.URL, Fetcher: fetcher(), Token: &Token{token: "test"}}
+	r := Ref{Owner: "acme", Repo: "app"}
+
+	c := (*Cache)(nil).Next()
+	obs, cur, changed, err := g.Repo(ctx, c, RepoCursor{}, r)
+	if err != nil || !changed {
+		t.Fatalf("first poll: changed=%v err=%v", changed, err)
+	}
+	c.Seal()
+
+	want := `[{"author":"lai0602-real","body":"from html_url fallback","created_at":"2026-12-20T10:03:00Z","id":101,"kind":"comment","number":2351},` +
+		`{"author":"coderabbitai[bot]","body":"already suffixed bot","created_at":"2026-12-20T10:02:00Z","id":102,"kind":"comment","number":2352},` +
+		`{"author":"Copilot","body":"unsuffixed bot keeps raw login","created_at":"2026-12-20T10:01:00Z","id":103,"kind":"comment","number":2353},` +
+		`{"author":"","body":"deleted user","created_at":"2026-12-20T10:00:00Z","id":104,"kind":"comment","number":2354},` +
+		`{"author":"alice","body":"bogus issue_url parent falls back to html_url","created_at":"2026-12-20T09:59:00Z","id":105,"kind":"comment","number":2355},` +
+		`{"author":"coderabbitai[bot]","body":"review from html_url fallback","created_at":"2026-12-20T10:04:00Z","id":201,"kind":"review_comment","number":2352,"path":"main.go"}]`
+	if got := transition.String(obs["comments"]); got != want {
+		t.Fatalf("comments = %s\nwant       %s", got, want)
+	}
+
+	// Verify no extra HTTP endpoints were added and warm poll hits 304 cleanly.
+	firstHits := hits.Load()
+	if _, _, changed, err := g.Repo(ctx, c.Next(), cur, r); err != nil || changed {
+		t.Fatalf("second poll: changed=%v err=%v, want changed=false", changed, err)
+	}
+	if secondHits := hits.Load() - firstHits; secondHits != firstHits {
+		t.Fatalf("second poll sent %d requests, first sent %d", secondHits, firstHits)
+	}
+}

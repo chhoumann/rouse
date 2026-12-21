@@ -40,11 +40,12 @@ type Status struct {
 // seconds after a fixed time, or ID seconds without an At, so a higher ID is
 // newer.
 type Comment struct {
-	ID    int64
-	User  string
-	Body  string
-	State string
-	At    int64
+	ID       int64
+	User     string
+	UserType string
+	Body     string
+	State    string
+	At       int64
 }
 
 type PR struct {
@@ -573,7 +574,11 @@ func comments(list []Comment) []any {
 	out := []any{}
 	for _, c := range list {
 		at := stamp(cmp.Or(c.At, c.ID))
-		m := map[string]any{"id": c.ID, "body": c.Body, "user": map[string]any{"login": c.User}, "created_at": at}
+		user := map[string]any{"login": c.User}
+		if c.UserType != "" {
+			user["type"] = c.UserType
+		}
+		m := map[string]any{"id": c.ID, "body": c.Body, "user": user, "created_at": at}
 		if c.State != "" {
 			m["state"], m["submitted_at"] = c.State, at
 		}

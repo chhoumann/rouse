@@ -13,7 +13,6 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"path"
 	"regexp"
 	"slices"
 	"strconv"
@@ -827,11 +826,59 @@ func settled(run any) bool {
 func repoComments(items []any, kind, link string) []any {
 	out := projectComments(items, kind)
 	for i, c := range out {
-		n, _ := strconv.ParseInt(path.Base(str(items[i], link)), 10, 64)
+		n := commentNumber(items[i], link)
 		c.(map[string]any)["number"] = json.Number(strconv.FormatInt(n, 10))
 		c.(map[string]any)["created_at"] = str(items[i], "created_at")
 	}
 	return out
+}
+
+func commentNumber(item any, link string) int64 {
+	if n := urlTailNumber(str(item, link)); n > 0 {
+		return n
+	}
+	return htmlURLNumber(str(item, "html_url"))
+}
+
+func urlTailNumber(raw string) int64 {
+	if raw == "" {
+		return 0
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return 0
+	}
+	segs := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(segs) < 2 {
+		return 0
+	}
+	switch segs[len(segs)-2] {
+	case "issues", "pulls":
+		if n, err := strconv.ParseInt(segs[len(segs)-1], 10, 64); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 0
+}
+
+func htmlURLNumber(raw string) int64 {
+	if raw == "" {
+		return 0
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return 0
+	}
+	segs := strings.Split(strings.Trim(u.Path, "/"), "/")
+	for i := len(segs) - 2; i >= 0; i-- {
+		switch segs[i] {
+		case "issues", "pull", "pulls":
+			if n, err := strconv.ParseInt(segs[i+1], 10, 64); err == nil && n > 0 {
+				return n
+			}
+		}
+	}
+	return 0
 }
 
 func labelNames(v any) []any {

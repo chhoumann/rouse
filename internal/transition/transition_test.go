@@ -585,3 +585,228 @@ func TestExpiredTransitionSummary(t *testing.T) {
 		t.Fatalf("summary = %q, want %q", got, want)
 	}
 }
+
+func repoComment(id int, kind string, number int, author, body string) map[string]any {
+	return map[string]any{
+		"id":         json.Number(itoa(id)),
+		"kind":       kind,
+		"number":     json.Number(itoa(number)),
+		"author":     author,
+		"body":       body,
+		"created_at": "2026-12-20T10:00:00Z",
+	}
+}
+
+func TestSummaryNamesChangedRepoCommentTargetsAndAuthors(t *testing.T) {
+	prObj := func(sha string) map[string]any { return map[string]any{"head_sha": sha} }
+	cases := map[string]struct {
+		tr   Transition
+		want string
+	}{
+		"incident comment on issue alongside unrelated PR update": {
+			tr: Transition{
+				Kind:    Substantive,
+				Changed: []string{"comments", "prs"},
+				Before: map[string]any{
+					"comments": []any{repoComment(10, "comment", 2350, "alice", "earlier")},
+					"prs":      map[string]any{"#2352": prObj("a1")},
+				},
+				State: map[string]any{
+					"comments": []any{
+						repoComment(11, "comment", 2351, "lai0602-real", "still broken"),
+						repoComment(10, "comment", 2350, "alice", "earlier"),
+					},
+					"prs": map[string]any{"#2352": prObj("a2")},
+				},
+			},
+			want: "github.repo:acme/app: comments changed (#2351 by lai0602-real), prs changed (~#2352)",
+		},
+		"multiple targets and bot vs human authors sorted deterministically": {
+			tr: Transition{
+				Kind:       Noisy,
+				NoisyWakes: 1,
+				Changed:    []string{"comments"},
+				Before:     map[string]any{"comments": []any{}},
+				State: map[string]any{
+					"comments": []any{
+						repoComment(21, "review_comment", 2352, "coderabbitai[bot]", "nit 1"),
+						repoComment(22, "review_comment", 2352, "coderabbitai[bot]", "nit 2"),
+						repoComment(23, "comment", 2351, "lai0602-real", "repro steps"),
+						repoComment(24, "comment", 2351, "alice", "confirmed"),
+					},
+				},
+			},
+			want: "github.repo:acme/app: comments changed (#2351 by alice, #2351 by lai0602-real, #2352 by coderabbitai[bot]) (noisy wake 1)",
+		},
+		"duplicate burst on one target does not crowd out another target": {
+			tr: Transition{
+				Kind:       Noisy,
+				NoisyWakes: 1,
+				Changed:    []string{"comments"},
+				Before:     map[string]any{"comments": []any{}},
+				State: map[string]any{
+					"comments": []any{
+						repoComment(1, "review_comment", 2352, "coderabbitai[bot]", "c1"),
+						repoComment(2, "review_comment", 2352, "coderabbitai[bot]", "c2"),
+						repoComment(3, "review_comment", 2352, "coderabbitai[bot]", "c3"),
+						repoComment(4, "review_comment", 2352, "coderabbitai[bot]", "c4"),
+						repoComment(5, "review_comment", 2352, "coderabbitai[bot]", "c5"),
+						repoComment(6, "comment", 2351, "lai0602-real", "human comment"),
+					},
+				},
+			},
+			want: "github.repo:acme/app: comments changed (#2351 by lai0602-real, #2352 by coderabbitai[bot]) (noisy wake 1)",
+		},
+		"bursty storm caps summary with +N more": {
+			tr: Transition{
+				Kind:       Noisy,
+				NoisyWakes: 1,
+				Changed:    []string{"comments"},
+				Before:     map[string]any{"comments": []any{}},
+				State: map[string]any{
+					"comments": []any{
+						repoComment(6, "comment", 106, "frank", "hi"),
+						repoComment(5, "comment", 105, "erin", "hi"),
+						repoComment(4, "comment", 104, "dave", "hi"),
+						repoComment(3, "comment", 103, "carol", "hi"),
+						repoComment(2, "comment", 102, "bob", "hi"),
+						repoComment(1, "comment", 101, "alice", "hi"),
+					},
+				},
+			},
+			want: "github.repo:acme/app: comments changed (#101 by alice, #102 by bob, #103 by carol, #104 by dave, +2 more) (noisy wake 1)",
+		},
+		"sliding window eviction does not report evicted comment": {
+			tr: Transition{
+				Kind:       Noisy,
+				NoisyWakes: 1,
+				Changed:    []string{"comments"},
+				Before: map[string]any{
+					"comments": []any{
+						repoComment(2, "comment", 10, "bob", "keep"),
+						repoComment(1, "comment", 9, "alice", "evicted"),
+					},
+				},
+				State: map[string]any{
+					"comments": []any{
+						repoComment(3, "comment", 2351, "lai0602-real", "new"),
+						repoComment(2, "comment", 10, "bob", "keep"),
+					},
+				},
+			},
+			want: "github.repo:acme/app: comments changed (#2351 by lai0602-real) (noisy wake 1)",
+		},
+		"edited comment reports target and author": {
+			tr: Transition{
+				Kind:       Noisy,
+				NoisyWakes: 1,
+				Changed:    []string{"comments"},
+				Before: map[string]any{
+					"comments": []any{
+						repoComment(10, "comment", 2351, "lai0602-real", "typo"),
+						repoComment(9, "comment", 2350, "alice", "unchanged"),
+					},
+				},
+				State: map[string]any{
+					"comments": []any{
+						repoComment(10, "comment", 2351, "lai0602-real", "fixed body"),
+						repoComment(9, "comment", 2350, "alice", "unchanged"),
+					},
+				},
+			},
+			want: "github.repo:acme/app: comments changed (#2351 by lai0602-real) (noisy wake 1)",
+		},
+		"same numeric id across comment and review_comment stays distinct": {
+			tr: Transition{
+				Kind:       Noisy,
+				NoisyWakes: 1,
+				Changed:    []string{"comments"},
+				Before: map[string]any{
+					"comments": []any{repoComment(50, "comment", 100, "alice", "issue comment")},
+				},
+				State: map[string]any{
+					"comments": []any{
+						repoComment(50, "review_comment", 2352, "bob", "review comment"),
+						repoComment(50, "comment", 100, "alice", "issue comment"),
+					},
+				},
+			},
+			want: "github.repo:acme/app: comments changed (#2352 by bob) (noisy wake 1)",
+		},
+		"removed only comment names target with minus prefix": {
+			tr: Transition{
+				Kind:       Noisy,
+				NoisyWakes: 1,
+				Changed:    []string{"comments"},
+				Before: map[string]any{
+					"comments": []any{repoComment(10, "comment", 2351, "bob", "old")},
+				},
+				State: map[string]any{"comments": []any{}},
+			},
+			want: "github.repo:acme/app: comments changed (-#2351 by bob) (noisy wake 1)",
+		},
+		"deleted author omits trailing by": {
+			tr: Transition{
+				Kind:       Noisy,
+				NoisyWakes: 1,
+				Changed:    []string{"comments"},
+				Before:     map[string]any{"comments": []any{}},
+				State: map[string]any{
+					"comments": []any{repoComment(10, "comment", 2351, "", "ghost")},
+				},
+			},
+			want: "github.repo:acme/app: comments changed (#2351) (noisy wake 1)",
+		},
+		"legacy or malformed before snapshot does not panic": {
+			tr: Transition{
+				Kind:       Noisy,
+				NoisyWakes: 1,
+				Changed:    []string{"comments"},
+				Before: map[string]any{
+					"comments": []any{"unexpected-string", map[string]any{"id": json.Number("1"), "author": "old"}},
+				},
+				State: map[string]any{
+					"comments": []any{
+						repoComment(11, "comment", 2351, "lai0602-real", "new"),
+						map[string]any{"id": json.Number("1"), "author": "old"},
+					},
+				},
+			},
+			want: "github.repo:acme/app: comments changed (#2351 by lai0602-real) (noisy wake 1)",
+		},
+		"numeric sort puts #2 before #10": {
+			tr: Transition{
+				Kind:       Noisy,
+				NoisyWakes: 1,
+				Changed:    []string{"comments"},
+				Before:     map[string]any{"comments": []any{}},
+				State: map[string]any{
+					"comments": []any{
+						repoComment(1, "comment", 10, "alice", "a"),
+						repoComment(2, "comment", 2, "bob", "b"),
+					},
+				},
+			},
+			want: "github.repo:acme/app: comments changed (#2 by bob, #10 by alice) (noisy wake 1)",
+		},
+		"control chars in author stay one line": {
+			tr: Transition{
+				Kind:       Noisy,
+				NoisyWakes: 1,
+				Changed:    []string{"comments"},
+				Before:     map[string]any{"comments": []any{}},
+				State: map[string]any{
+					"comments": []any{repoComment(1, "comment", 2351, "evil\nuser", "hi")},
+				},
+			},
+			want: `github.repo:acme/app: comments changed (#2351 by evil\nuser) (noisy wake 1)`,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			if got := Summary("github.repo:acme/app", tc.tr); got != tc.want {
+				t.Fatalf("summary = %q\nwant      %q", got, tc.want)
+			}
+		})
+	}
+}

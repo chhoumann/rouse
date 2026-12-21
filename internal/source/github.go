@@ -827,11 +827,57 @@ func settled(run any) bool {
 func repoComments(items []any, kind, link string) []any {
 	out := projectComments(items, kind)
 	for i, c := range out {
-		n, _ := strconv.ParseInt(path.Base(str(items[i], link)), 10, 64)
+		n := commentNumber(items[i], link)
 		c.(map[string]any)["number"] = json.Number(strconv.FormatInt(n, 10))
 		c.(map[string]any)["created_at"] = str(items[i], "created_at")
 	}
 	return out
+}
+
+func commentNumber(item any, link string) int64 {
+	if n := urlTailNumber(str(item, link)); n > 0 {
+		return n
+	}
+	return htmlURLNumber(str(item, "html_url"))
+}
+
+func urlTailNumber(raw string) int64 {
+	if raw == "" {
+		return 0
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return 0
+	}
+	p := strings.TrimRight(u.Path, "/")
+	if p == "" {
+		return 0
+	}
+	n, err := strconv.ParseInt(path.Base(p), 10, 64)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
+}
+
+func htmlURLNumber(raw string) int64 {
+	if raw == "" {
+		return 0
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return 0
+	}
+	segs := strings.Split(strings.Trim(u.Path, "/"), "/")
+	for i := len(segs) - 2; i >= 0; i-- {
+		switch segs[i] {
+		case "issues", "pull", "pulls":
+			if n, err := strconv.ParseInt(segs[i+1], 10, 64); err == nil && n > 0 {
+				return n
+			}
+		}
+	}
+	return 0
 }
 
 func labelNames(v any) []any {
@@ -903,13 +949,21 @@ func ChecksState(checks map[string]any) string {
 func projectComments(items []any, kind string) []any {
 	out := make([]any, 0, len(items))
 	for _, c := range items {
-		item := map[string]any{"id": at(c, "id"), "kind": kind, "author": str(c, "user.login"), "body": str(c, "body")}
+		item := map[string]any{"id": at(c, "id"), "kind": kind, "author": commentAuthor(c), "body": str(c, "body")}
 		if file := str(c, "path"); file != "" {
 			item["path"] = file
 		}
 		out = append(out, item)
 	}
 	return out
+}
+
+func commentAuthor(c any) string {
+	login := str(c, "user.login")
+	if login != "" && strings.EqualFold(str(c, "user.type"), "Bot") && !strings.HasSuffix(login, "[bot]") {
+		return login + "[bot]"
+	}
+	return login
 }
 
 func str(v any, path string) string {

@@ -1463,7 +1463,10 @@ type repoState struct {
 	State struct {
 		Comments []struct {
 			ID           json.Number
+			Kind         string
+			Number       json.Number
 			Author, Body string
+			CreatedAt    string `json:"created_at"`
 		}
 		Reviews []struct {
 			ID            json.Number
@@ -1595,7 +1598,7 @@ func TestRepoWatchNeverWakesOnAnIgnoredActor(t *testing.T) {
 	})
 	h.polled(w.ID)
 	events := h.events(subject)
-	wantEvents(t, events, "noisy: github.repo:acme/app: comments changed (noisy wake 1)")
+	wantEvents(t, events, "noisy: github.repo:acme/app: comments changed (#1 by carol) (noisy wake 1)")
 	state := repoEvent(t, events[0]).State
 	var ids []string
 	for _, c := range state.Comments {
@@ -1642,12 +1645,12 @@ func TestRepoCommentsAndReviewsSpendTheNoisyBudget(t *testing.T) {
 	})
 	h.polled(w.ID)
 	wantEvents(t, h.events("github.repo:acme/app"),
-		"noisy: github.repo:acme/app: comments changed (noisy wake 1)",
-		"noisy: github.repo:acme/app: comments changed (noisy wake 2)",
-		"noisy: github.repo:acme/app: comments changed (noisy wake 3)",
+		"noisy: github.repo:acme/app: comments changed (#1 by bob) (noisy wake 1)",
+		"noisy: github.repo:acme/app: comments changed (#1 by bob) (noisy wake 2)",
+		"noisy: github.repo:acme/app: comments changed (#1 by bob) (noisy wake 3)",
 		"substantive: github.repo:acme/app: issues changed (+#3)",
 		"noisy: github.repo:acme/app: reviews changed (noisy wake 1)",
-		"noisy: github.repo:acme/app: comments changed (noisy wake 2)",
+		"noisy: github.repo:acme/app: comments changed (#2 by carol) (noisy wake 2)",
 	)
 }
 
@@ -1871,7 +1874,7 @@ func TestRepoCommentInTheSecondOfTheLastReadOneWakes(t *testing.T) {
 	})
 	h.polled(w.ID)
 	events := h.events(w.Subject)
-	wantEvents(t, events, "noisy: github.repo:acme/app: comments changed (noisy wake 1)")
+	wantEvents(t, events, "noisy: github.repo:acme/app: comments changed (#1 by carol) (noisy wake 1)")
 	if c := repoEvent(t, events[0]).State.Comments; len(c) != 2 || c[0].Author != "carol" {
 		t.Fatalf("comments = %+v, want carol's then alice's", c)
 	}
@@ -1933,7 +1936,7 @@ func TestRepoCommentBeforeABurstOfIgnoredOnesWakes(t *testing.T) {
 	})
 	h.polled(w.ID)
 	events := h.events(w.Subject)
-	wantEvents(t, events, "noisy: github.repo:acme/app: comments changed (noisy wake 1)")
+	wantEvents(t, events, "noisy: github.repo:acme/app: comments changed (#1 by carol) (noisy wake 1)")
 	if c := repoEvent(t, events[0]).State.Comments; len(c) != 1 || c[0].Author != "carol" {
 		t.Fatalf("comments = %+v, want carol's", c)
 	}
@@ -2023,6 +2026,186 @@ func TestFailedRepoPollStillReportsTheChangeLater(t *testing.T) {
 	if gh.FullResponses() != full || gh.NotModified() == notModified {
 		t.Fatalf("unchanged polls got %d full responses and %d 304s, want only 304s", gh.FullResponses()-full, gh.NotModified()-notModified)
 	}
+}
+
+// A comment on one issue arriving alongside an update to another PR explicitly
+// names the commented issue and author so downstream automation cannot confuse
+// it with traffic on the PR.
+func TestRepoCommentSummaryNamesTargetAndAuthorWithPRUpdateAndBursts(t *testing.T) {
+	gh := fakegithub.New()
+	defer gh.Close()
+	gh.SetRepo("acme/app", func(*fakegithub.Repo) {})
+	gh.SetIssue("acme/app#2351", func(i *fakegithub.Issue) { i.Title, i.User = "regression", "lai0602-real" })
+	gh.SetPR("acme/app#2352", func(p *fakegithub.PR) { p.Title, p.User, p.HeadSHA = "fix", "dev", "a1" })
+	h := startGitHub(t, gh)
+	w := h.watch(api.WatchSpec{Kind: "github.repo", Ref: "acme/app", Target: "a", Interval: "20ms"})
+	subject := "github.repo:acme/app"
+	h.polled(w.ID)
+
+	// (a) Human comment on #2351 alongside PR #2352 push.
+	gh.SetIssue("acme/app#2351", func(i *fakegithub.Issue) {
+		i.Comments = append(i.Comments, fakegithub.Comment{ID: 10, User: "lai0602-real", UserType: "User", Body: "still happens"})
+	})
+	gh.SetPR("acme/app#2352", func(p *fakegithub.PR) { p.HeadSHA = "a2" })
+	h.polled(w.ID)
+
+	// (b) Multiple comments across #2351 and #2352, including repeated bot
+	// review comments (already suffixed [bot] + unsuffixed type=Bot).
+	gh.SetIssue("acme/app#2351", func(i *fakegithub.Issue) {
+		i.Comments = append(i.Comments,
+			fakegithub.Comment{ID: 20, User: "lai0602-real", UserType: "User", Body: "follow-up 1"},
+			fakegithub.Comment{ID: 21, User: "lai0602-real", UserType: "User", Body: "follow-up 2"},
+		)
+	})
+	gh.SetPR("acme/app#2352", func(p *fakegithub.PR) {
+		p.ReviewComments = append(p.ReviewComments,
+			fakegithub.Comment{ID: 30, User: "coderabbitai[bot]", UserType: "Bot", Body: "nit 1"},
+			fakegithub.Comment{ID: 31, User: "coderabbitai[bot]", UserType: "Bot", Body: "nit 2"},
+			fakegithub.Comment{ID: 32, User: "ci-helper", UserType: "Bot", Body: "checked"},
+		)
+	})
+	h.polled(w.ID)
+
+	// (c) Bursty comment storm across 25 issues: stored state stays bounded at
+	// recentItems (20) and summary stays bounded with +N more.
+	for n := 1; n <= 25; n++ {
+		n := n
+		gh.SetIssue(fmt.Sprintf("acme/app#%d", n), func(i *fakegithub.Issue) {
+			i.Title, i.User = fmt.Sprintf("issue %d", n), "alice"
+			i.Comments = append(i.Comments, fakegithub.Comment{
+				ID: int64(100 + n), User: fmt.Sprintf("user%02d", n), UserType: "User", Body: "burst",
+			})
+		})
+	}
+	h.polled(w.ID)
+
+	// (d) Quiet polls after burst stay 100% 304 Not Modified.
+	full, notModified := gh.FullResponses(), gh.NotModified()
+	h.polled(w.ID)
+	h.polled(w.ID)
+	if gh.FullResponses() != full || gh.NotModified() == notModified {
+		t.Fatalf("quiet polls got %d full responses and %d 304s, want only 304s", gh.FullResponses()-full, gh.NotModified()-notModified)
+	}
+
+	events := h.events(subject)
+	if len(events) != 3 {
+		t.Fatalf("got %d events (%v), want 3", len(events), summaries(events))
+	}
+	wantEvents(t, events[:2],
+		"substantive: github.repo:acme/app: comments changed (#2351 by lai0602-real), prs changed (~#2352)",
+		"noisy: github.repo:acme/app: comments changed (#2351 by lai0602-real, #2352 by ci-helper[bot], #2352 by coderabbitai[bot]) (noisy wake 1)",
+	)
+	first := repoEvent(t, events[0]).State.Comments
+	if len(first) != 1 || first[0].Number.String() != "2351" || first[0].Author != "lai0602-real" || first[0].Kind != "comment" {
+		t.Fatalf("first event structured comments = %+v", first)
+	}
+	storm := events[2]
+	if !strings.Contains(storm.Summary, "comments changed (#6 by user06, #7 by user07, #8 by user08, #9 by user09, +16 more)") {
+		t.Fatalf("storm summary = %q, want bounded +16 more comment hints", storm.Summary)
+	}
+	if got := len(repoEvent(t, storm).State.Comments); got != recentItems {
+		t.Fatalf("storm stored %d comments, want bounded %d", got, recentItems)
+	}
+}
+
+// Upgrading from a persisted v0.4.0 SQLite snapshot emits zero spurious wakes
+// when the repository is unchanged, and formats the first new comment cleanly.
+func TestRepoLiveUpgradeFromV040Snapshot(t *testing.T) {
+	gh := fakegithub.New()
+	defer gh.Close()
+	gh.SetRepo("acme/app", func(*fakegithub.Repo) {})
+	gh.SetIssue("acme/app#2350", func(i *fakegithub.Issue) {
+		i.Title, i.User = "existing", "alice"
+		i.Comments = []fakegithub.Comment{{ID: 10, User: "alice", UserType: "User", Body: "hi", At: 10}}
+	})
+	gh.SetIssue("acme/app#2351", func(i *fakegithub.Issue) { i.Title, i.User = "bug", "lai0602-real" })
+	gh.SetPR("acme/app#2352", func(p *fakegithub.PR) {
+		p.Title, p.User, p.HeadSHA = "fix", "dev", "a1"
+		p.ReviewComments = []fakegithub.Comment{{ID: 9, User: "coderabbitai[bot]", UserType: "Bot", Body: "summary", At: 9}}
+	})
+
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "rouse.db")
+	s, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed an exact v0.4.0 watch + snapshot + cursor directly in SQLite.
+	v040Fields := map[string]any{
+		"issues": map[string]any{
+			"#2350": map[string]any{"author": "alice", "labels": []any{}, "title": "existing"},
+			"#2351": map[string]any{"author": "lai0602-real", "labels": []any{}, "title": "bug"},
+		},
+		"prs": map[string]any{
+			"#2352": map[string]any{"author": "dev", "draft": false, "head_sha": "a1", "labels": []any{}, "title": "fix"},
+		},
+		"comments": []any{
+			map[string]any{
+				"author": "alice", "body": "hi", "created_at": "2023-11-14T22:13:30Z",
+				"id": json.Number("10"), "kind": "comment", "number": json.Number("2350"),
+			},
+			map[string]any{
+				"author": "coderabbitai[bot]", "body": "summary", "created_at": "2023-11-14T22:13:29Z",
+				"id": json.Number("9"), "kind": "review_comment", "number": json.Number("2352"), "path": "main.go",
+			},
+		},
+		"reviews":         []any{},
+		"workflows":       map[string]any{},
+		"workflows_state": "none",
+	}
+	fp, err := transition.Fingerprint(v040Fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v040Cursor := json.RawMessage(`{"polled":true,"comment_mark":"2023-11-14T22:13:30Z","review_comment_mark":"2023-11-14T22:13:29Z","window_reviews":{"2352":[]}}`)
+	spec := api.WatchSpec{ID: "repo-v040", Kind: "github.repo", Ref: "acme/app", Target: "a", Interval: "20ms"}
+	specRaw, _ := json.Marshal(spec)
+	now := time.Now().UTC()
+	if _, err := s.InsertWatch(context.Background(), store.Watch{
+		ID: "repo-v040", Subject: "github.repo:acme/app", ResetKey: "acme/app",
+		Spec: specRaw, Origin: store.OriginConfig, Interval: 20 * time.Millisecond, CreatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Apply(context.Background(), now, store.Batch{
+		Updates: []store.Update{{
+			Stream: store.WatchStream("repo-v040"), Subject: "github.repo:acme/app", WatchID: "repo-v040",
+			Cursor: v040Cursor,
+			Eval: func(transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
+				return transition.Snapshot{Fields: v040Fields, Fingerprint: fp}, nil, nil
+			},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("GITHUB_TOKEN", "test-token")
+	cfg := fmt.Sprintf(`
+github_api_url: %s
+targets:
+  a: {type: exec, command: ["true"]}
+watches:
+  - {id: repo-v040, kind: github.repo, ref: acme/app, target: a, interval: 20ms}
+`, gh.URL)
+	h := startIn(t, dir, cfg, quiet())
+	subject := "github.repo:acme/app"
+
+	// Multiple cold-then-warm polls with no new activity must emit zero wakes.
+	h.polled("repo-v040")
+	h.polled("repo-v040")
+	if ev := h.events(subject); len(ev) != 0 {
+		t.Fatalf("upgraded daemon emitted spurious wake on unchanged v0.4.0 snapshot: %v", summaries(ev))
+	}
+
+	// First new comment after upgrade wakes cleanly with target and author.
+	gh.SetIssue("acme/app#2351", func(i *fakegithub.Issue) {
+		i.Comments = append(i.Comments, fakegithub.Comment{ID: 11, User: "lai0602-real", UserType: "User", Body: "repro", At: 20})
+	})
+	h.polled("repo-v040")
+	wantEvents(t, h.events(subject), "noisy: github.repo:acme/app: comments changed (#2351 by lai0602-real) (noisy wake 1)")
 }
 
 // A daemon starting after a crash recovers any outbox rows left delivering
@@ -2333,7 +2516,7 @@ watches:
 	h = startIn(t, dir, cfg, quiet())
 	h.polled("repo")
 	events := h.events(subject)
-	wantEvents(t, events, "noisy: github.repo:acme/app: comments changed (noisy wake 1)")
+	wantEvents(t, events, "noisy: github.repo:acme/app: comments changed (#1 by carol) (noisy wake 1)")
 	var ids []string
 	for _, c := range repoEvent(t, events[0]).State.Comments {
 		ids = append(ids, c.Author+":"+c.ID.String())

@@ -63,7 +63,7 @@ The wake carries a one-line summary, such as `github.pr:owner/repo#123: checks_s
 ## Housekeeping
 
 ```sh
-rouse list [--ref <key>]      # your watches and their last poll (--json for JSON)
+rouse list [--status S] [--ref <key>]  # your watches (active|completed|expired; --json for JSON)
 rouse show <id>               # inspect a single watch (--json for JSON)
 rouse events --subject github.pr:owner/repo#123
 rouse unwatch <id> [--if-exists]

@@ -287,18 +287,11 @@ func jsonFlag(name string) (*flag.FlagSet, *bool) {
 func list(ctx context.Context, c *api.Client, args []string, out io.Writer) error {
 	fs, asJSON := jsonFlag("list")
 	ref := fs.String("ref", "", "")
+	statusFilter := fs.String("status", "", "")
 	if _, err := parseFlags(fs, args, 0); err != nil {
 		return err
 	}
-	var (
-		watches []api.Watch
-		err     error
-	)
-	if *ref != "" {
-		watches, err = c.WatchesByRef(ctx, *ref)
-	} else {
-		watches, err = c.Watches(ctx)
-	}
+	watches, err := c.WatchesFiltered(ctx, api.WatchListOptions{Ref: *ref, Status: *statusFilter})
 	if err != nil {
 		return err
 	}

@@ -633,6 +633,24 @@ targets:
 		t.Fatalf("unwatch --if-exists = %q", out)
 	}
 
+	// list --status filters watches by status and rejects unknown statuses.
+	var completedList, expiredList, activeList []api.Watch
+	json.Unmarshal([]byte(must("list", "--status", "completed", "--json")), &completedList)
+	json.Unmarshal([]byte(must("list", "--status", "expired", "--json")), &expiredList)
+	json.Unmarshal([]byte(must("list", "--status", "active", "--json")), &activeList)
+	if len(completedList) != 1 || completedList[0].ID != jobWatch.ID {
+		t.Fatalf("list --status completed = %+v, want [%s]", completedList, jobWatch.ID)
+	}
+	if len(expiredList) != 1 || expiredList[0].ID != ttlWatch.ID {
+		t.Fatalf("list --status expired = %+v, want [%s]", expiredList, ttlWatch.ID)
+	}
+	if len(activeList) != 0 {
+		t.Fatalf("list --status active = %+v, want empty", activeList)
+	}
+	if out, code := rouse("list", "--status", "bogus"); code != 1 || !strings.Contains(out, "unknown status") {
+		t.Fatalf("list --status bogus: exit %d %q", code, out)
+	}
+
 	serve.Process.Signal(syscall.SIGTERM)
 	select {
 	case err := <-served:

@@ -28,7 +28,7 @@ Usage:
   rouse watch run <owner/repo#run_id> (--target <name> | --webhook-target <name> | --webhook-url <url>) [options]
   rouse watch repo <owner/repo> (--target <name> | --webhook-target <name> | --webhook-url <url>) [options]
   rouse watch http <url> --field <name=path>... (--target <name> | --webhook-target <name> | --webhook-url <url>) [options]
-  rouse list [--ref <key>] [--json]
+  rouse list [--status S] [--ref <key>] [--json]
   rouse show <id> [--json]
   rouse status | routes [--json]
   rouse unwatch <id> [--if-exists] [--json]

@@ -96,7 +96,7 @@ rouse serve [--config rouse.yaml] [--listen addr] [--unix-socket path] [--db pat
 rouse watch pr|issue|run <owner/repo#number> (--target <name> | --webhook-target <name> | --webhook-url <url>) [options]
 rouse watch repo <owner/repo> (--target <name> | --webhook-target <name> | --webhook-url <url>) [options]
 rouse watch http <url> --field <name=path>... (--target <name> | --webhook-target <name> | --webhook-url <url>) [options]
-rouse list [--ref <key>] [--json]
+rouse list [--status S] [--ref <key>] [--json]
 rouse show <id> [--json]
 rouse status | routes [--json]
 rouse unwatch <id> [--if-exists] [--json]
@@ -133,7 +133,7 @@ db: ~/.rouse/rouse.db
 api_token_env: ROUSE_TOKEN
 github_api_url: https://api.github.com
 dedupe_ttl: 24h               # how long webhook delivery IDs are remembered
-retention: 30d                # how long delivered/dead outbox rows and old events are kept (off or 0s disables)
+retention: 30d                # how long delivered/dead outbox rows, events, retired API watches, and idle snapshots are kept (off or 0s disables)
 
 defaults:                     # layered under every watch of a kind
   github.pr:
@@ -194,7 +194,7 @@ A policy has these keys: `noisy`, `quiet`, `ignore`, `emit_initial` (default `fa
 
 A delivery with an ID seen within `dedupe_ttl` changes nothing. A delivery without one is always evaluated, and a repeat of the stored state wakes no one, so an alert that fires, resolves and fires again wakes each time. An `hmac-sha256` signature covers the body and not the `delivery_header`, so a captured delivery replayed under a fresh header ID is evaluated again. When the signed payload carries an ID, use `delivery_field` instead.
 
-Delivered and dead outbox rows, along with unreferenced events, are pruned hourly once older than `retention` (default `30d`; accepts Go durations like `720h` or `<N>d`, and `off`, `0s`, or `0` to keep history indefinitely). Pending and delivering outbox rows and their events are never pruned.
+Delivered and dead outbox rows, unreferenced events, retired API watches (completed or expired), dead snapshots for retired watches, and idle webhook route snapshots are pruned hourly once older than `retention` (default `30d`; accepts Go durations like `720h` or `<N>d`, and `off`, `0s`, or `0` to keep history indefinitely). Active watches, config watches, actively reminded webhook route subjects, and pending or delivering outbox rows and their events are never pruned.
 
 ## Wake envelope
 

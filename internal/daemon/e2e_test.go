@@ -2937,3 +2937,152 @@ watches:
 		seen[w.NextPollAt] = id
 	}
 }
+
+// Regression test: outbox.created_at and events.created_at for poll-driven
+// transitions must be stamped when the poll completes and enqueues the wake,
+// not backdated to poll start before network I/O ran. watches.last_poll_at
+// must still reflect poll start.
+func TestPollOutboxCreatedAtExcludesPollFetchDuration(t *testing.T) {
+	const simulatedFetch = 10 * time.Second
+	var mu sync.Mutex
+	clock := time.Date(2026, 12, 21, 3, 0, 0, 0, time.UTC)
+	val := "v1"
+	now := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return clock
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		clock = clock.Add(simulatedFetch)
+		v := val
+		mu.Unlock()
+		fmt.Fprintf(w, `{"status":%q}`, v)
+	}))
+	defer srv.Close()
+
+	agent := newWakeRecorder(t)
+	opts := quiet()
+	opts.Now = now
+	h := startIn(t, t.TempDir(), fmt.Sprintf(`
+targets:
+  agent: {type: webhook, url: %s}
+`, agent.srv.URL), opts)
+
+	// 1. Initial verify poll that immediately emits (emit_initial=true):
+	// watches.last_poll_at is stamped at poll start, while outbox.created_at is
+	// stamped post-fetch (excluding the simulated 10s fetch duration).
+	initStart := now()
+	emitInit := true
+	w1 := h.watch(api.WatchSpec{
+		Kind: "http.json", Ref: srv.URL + "/init", Fields: map[string]string{"status": "status"},
+		Target: "agent", Interval: "1h", Policy: api.PolicySpec{EmitInitial: &emitInit},
+	})
+	var rows []api.OutboxRow
+	eventually(t, "initial wake recorded delivered", func() bool {
+		var err error
+		rows, err = h.client.Outbox(context.Background(), store.Delivered, 10)
+		return err == nil && len(rows) == 1
+	})
+	if !w1.LastPollAt.Equal(initStart) {
+		t.Fatalf("initial watch last_poll_at = %v, want poll start %v", w1.LastPollAt, initStart)
+	}
+	wantInitCreated := initStart.Add(simulatedFetch)
+	if !rows[0].CreatedAt.Equal(wantInitCreated) {
+		t.Fatalf("initial outbox created_at = %v, want post-fetch %v (backdated by %s)",
+			rows[0].CreatedAt, wantInitCreated, wantInitCreated.Sub(rows[0].CreatedAt))
+	}
+	if lag := rows[0].DeliveredAt.Sub(rows[0].CreatedAt); lag != 0 {
+		t.Fatalf("initial poll outbox lag = %s, want 0 (created=%v delivered=%v)", lag, rows[0].CreatedAt, rows[0].DeliveredAt)
+	}
+
+	// 2. Subsequent background poll transition:
+	// watches.last_poll_at stays at poll start, while outbox.created_at is post-fetch.
+	w2 := h.watch(api.WatchSpec{
+		Kind: "http.json", Ref: srv.URL + "/poll", Fields: map[string]string{"status": "status"},
+		Target: "agent", Interval: "1m",
+	})
+	mu.Lock()
+	val = "v2"
+	clock = clock.Add(2 * time.Minute)
+	pollStart := clock
+	mu.Unlock()
+	signal(h.d.pollWake)
+
+	eventually(t, "poll transition wake recorded delivered", func() bool {
+		var err error
+		rows, err = h.client.Outbox(context.Background(), store.Delivered, 10)
+		return err == nil && len(rows) == 2
+	})
+	// Newest row is rows[0].
+	pollRow := rows[0]
+	w2After := h.get(w2.ID)
+	if !w2After.LastPollAt.Equal(pollStart) {
+		t.Fatalf("watch last_poll_at = %v, want poll start %v", w2After.LastPollAt, pollStart)
+	}
+	wantPollCreated := pollStart.Add(simulatedFetch)
+	if !pollRow.CreatedAt.Equal(wantPollCreated) {
+		t.Fatalf("poll outbox created_at = %v, want post-fetch %v (backdated by %s)",
+			pollRow.CreatedAt, wantPollCreated, wantPollCreated.Sub(pollRow.CreatedAt))
+	}
+	if lag := pollRow.DeliveredAt.Sub(pollRow.CreatedAt); lag != 0 {
+		t.Fatalf("poll outbox lag = %s, want 0 (created=%v delivered=%v)", lag, pollRow.CreatedAt, pollRow.DeliveredAt)
+	}
+}
+
+func TestAPIWatchesStatusFilter(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/done" {
+			w.Write([]byte(`{"s":"done"}`))
+			return
+		}
+		w.Write([]byte(`{"s":"open"}`))
+	}))
+	defer srv.Close()
+
+	h := start(t, "targets:\n  a: {type: exec, command: [\"true\"]}\n")
+	active := h.watch(api.WatchSpec{
+		Kind: "http.json", Ref: srv.URL + "/open", ExternalRef: "grp",
+		Fields: map[string]string{"s": "s"}, Target: "a", Interval: "1h",
+	})
+	completed := h.watch(api.WatchSpec{
+		Kind: "http.json", Ref: srv.URL + "/done", ExternalRef: "grp",
+		Fields: map[string]string{"s": "s"}, Target: "a", Interval: "1h",
+		Policy: api.PolicySpec{AutoComplete: transition.Match{"s": {In: []string{"done"}}}},
+	})
+	expired := h.watch(api.WatchSpec{
+		Kind: "http.json", Ref: srv.URL + "/exp", ExternalRef: "other",
+		Fields: map[string]string{"s": "s"}, Target: "a", Interval: "1h", TTL: "80ms",
+	})
+	eventually(t, "expired watch retired", func() bool { return h.get(expired.ID).Status == store.Expired })
+
+	ctx := context.Background()
+	check := func(opts api.WatchListOptions, wantIDs ...string) {
+		t.Helper()
+		ws, err := h.client.WatchesFiltered(ctx, opts)
+		if err != nil {
+			t.Fatalf("WatchesFiltered(%+v): %v", opts, err)
+		}
+		var got []string
+		for _, w := range ws {
+			got = append(got, w.ID)
+		}
+		if !slices.Equal(got, wantIDs) {
+			t.Fatalf("WatchesFiltered(%+v) = %v, want %v", opts, got, wantIDs)
+		}
+	}
+	check(api.WatchListOptions{}, active.ID, completed.ID, expired.ID)
+	check(api.WatchListOptions{Status: store.Active}, active.ID)
+	check(api.WatchListOptions{Status: store.Completed}, completed.ID)
+	check(api.WatchListOptions{Status: store.Expired}, expired.ID)
+	check(api.WatchListOptions{Ref: "grp"}, active.ID, completed.ID)
+	check(api.WatchListOptions{Ref: "grp", Status: store.Active}, active.ID)
+	check(api.WatchListOptions{Ref: "grp", Status: store.Completed}, completed.ID)
+	check(api.WatchListOptions{Ref: "grp", Status: store.Expired})
+
+	_, err := h.client.WatchesFiltered(ctx, api.WatchListOptions{Status: "bogus"})
+	var apiErr *api.APIError
+	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusBadRequest {
+		t.Fatalf("invalid status: err = %v, want 400", err)
+	}
+}

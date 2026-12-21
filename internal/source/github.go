@@ -381,13 +381,31 @@ func (g *GitHub) PR(ctx context.Context, cache *Cache, r Ref) (transition.Observ
 		} `json:"head"`
 	}
 	p.object(g.repoURL(r, "/pulls/%d", r.Number), &pull)
+	if p.failed() {
+		return p.result(nil)
+	}
 	sha := pull.Head.SHA
-	runs := p.list(g.repoURL(r, "/commits/%s/check-runs", sha), "check_runs")
-	statuses := p.list(g.repoURL(r, "/commits/%s/status", sha), "statuses")
-	// Workflow runs from forks that wait for maintainer approval show up only
-	// here, as conclusion action_required, before any check run exists. With
-	// Actions disabled, this endpoint answers 404.
-	workflows := p.optionalList(g.repoURL(r, "/actions/runs?head_sha=%s", sha), "workflow_runs")
+
+	var (
+		runs, statuses, workflows              []any
+		reviews, issueComments, reviewComments []any
+	)
+	p.runBounded(repoConcurrency,
+		func() { runs = p.list(g.repoURL(r, "/commits/%s/check-runs", sha), "check_runs") },
+		func() { statuses = p.list(g.repoURL(r, "/commits/%s/status", sha), "statuses") },
+		func() {
+			// Workflow runs from forks that wait for maintainer approval show up only
+			// here, as conclusion action_required, before any check run exists. With
+			// Actions disabled, this endpoint answers 404.
+			workflows = p.optionalList(g.repoURL(r, "/actions/runs?head_sha=%s", sha), "workflow_runs")
+		},
+		func() { reviews = p.list(g.repoURL(r, "/pulls/%d/reviews", r.Number), "") },
+		func() { issueComments = p.list(g.repoURL(r, "/issues/%d/comments", r.Number), "") },
+		func() { reviewComments = p.list(g.repoURL(r, "/pulls/%d/comments", r.Number), "") },
+	)
+	if p.failed() {
+		return p.result(nil)
+	}
 
 	checks := map[string]any{}
 	for _, c := range runs {
@@ -398,9 +416,8 @@ func (g *GitHub) PR(ctx context.Context, cache *Cache, r Ref) (transition.Observ
 	}
 	addWorkflows(checks, workflows)
 
-	reviews := p.list(g.repoURL(r, "/pulls/%d/reviews", r.Number), "")
-	comments := projectComments(p.list(g.repoURL(r, "/issues/%d/comments", r.Number), ""), "comment")
-	comments = append(comments, projectComments(p.list(g.repoURL(r, "/pulls/%d/comments", r.Number), ""), "review_comment")...)
+	comments := projectComments(issueComments, "comment")
+	comments = append(comments, projectComments(reviewComments, "review_comment")...)
 	reviewStates := map[string]any{}
 	for _, rv := range reviews {
 		login, state, body := str(rv, "user.login"), str(rv, "state"), str(rv, "body")
@@ -485,8 +502,15 @@ func (g *GitHub) Issue(ctx context.Context, cache *Cache, r Ref) (transition.Obs
 			Login string `json:"login"`
 		} `json:"assignees"`
 	}
-	p.object(g.repoURL(r, "/issues/%d", r.Number), &issue)
-	comments := projectComments(p.list(g.repoURL(r, "/issues/%d/comments", r.Number), ""), "comment")
+	var rawComments []any
+	p.runBounded(2,
+		func() { p.object(g.repoURL(r, "/issues/%d", r.Number), &issue) },
+		func() { rawComments = p.list(g.repoURL(r, "/issues/%d/comments", r.Number), "") },
+	)
+	if p.failed() {
+		return p.result(nil)
+	}
+	comments := projectComments(rawComments, "comment")
 
 	var labels, assignees []string
 	for _, l := range issue.Labels {

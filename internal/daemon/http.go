@@ -162,15 +162,15 @@ func (d *Daemon) apiAddWatch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *Daemon) apiWatches(w http.ResponseWriter, r *http.Request) {
-	var (
-		watches []store.Watch
-		err     error
-	)
-	if ref := r.URL.Query().Get("ref"); ref != "" {
-		watches, err = d.store.WatchesByRef(r.Context(), ref)
-	} else {
-		watches, err = d.store.Watches(r.Context())
+	status := r.URL.Query().Get("status")
+	switch status {
+	case "", store.Active, store.Completed, store.Expired:
+	default:
+		writeError(w, http.StatusBadRequest, fmt.Errorf("unknown status %q (want %s, %s, %s)",
+			status, store.Active, store.Completed, store.Expired))
+		return
 	}
+	watches, err := d.store.WatchesFiltered(r.Context(), r.URL.Query().Get("ref"), status)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return

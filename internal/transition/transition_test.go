@@ -801,6 +801,43 @@ func TestSummaryNamesChangedRepoCommentTargetsAndAuthors(t *testing.T) {
 			},
 			want: `github.repo:acme/app: comments changed (#2351 by evil\nuser) (noisy wake 1)`,
 		},
+		"unhintable addition evicting old comment does not report eviction as removal": {
+			tr: Transition{
+				Kind:       Noisy,
+				NoisyWakes: 1,
+				Changed:    []string{"comments"},
+				Before: map[string]any{
+					"comments": []any{
+						repoComment(2, "comment", 10, "bob", "keep"),
+						repoComment(1, "comment", 9, "alice", "evicted"),
+					},
+				},
+				State: map[string]any{
+					"comments": []any{
+						repoComment(3, "comment", 0, "carol", "missing url"),
+						repoComment(2, "comment", 10, "bob", "keep"),
+					},
+				},
+			},
+			want: "github.repo:acme/app: comments changed (noisy wake 1)",
+		},
+		"non-string author object in generic list does not render raw JSON": {
+			tr: Transition{
+				Kind:    Substantive,
+				Changed: []string{"items"},
+				Before:  map[string]any{"items": []any{}},
+				State: map[string]any{
+					"items": []any{
+						map[string]any{
+							"id":     json.Number("1"),
+							"number": json.Number("42"),
+							"author": map[string]any{"name": "alice"},
+						},
+					},
+				},
+			},
+			want: "github.repo:acme/app: items changed",
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {

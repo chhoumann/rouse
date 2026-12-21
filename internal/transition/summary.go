@@ -122,6 +122,7 @@ func listHints(before, after any) string {
 	}
 	beforeByID := indexItems(b)
 	var changed []itemHint
+	sawAddedOrUpdated := false
 	for _, raw := range a {
 		m, ok := raw.(map[string]any)
 		if !ok {
@@ -134,12 +135,13 @@ func listHints(before, after any) string {
 		if prev, exists := beforeByID[key]; exists && sameValue(m, prev) {
 			continue
 		}
+		sawAddedOrUpdated = true
 		if h, ok := extractItemHint(m); ok {
 			changed = append(changed, h)
 		}
 	}
 	prefix := ""
-	if len(changed) == 0 {
+	if !sawAddedOrUpdated {
 		afterByID := indexItems(a)
 		for _, raw := range b {
 			m, ok := raw.(map[string]any)
@@ -219,6 +221,14 @@ func extractItemHint(m map[string]any) (itemHint, bool) {
 	if !hasAuthor {
 		return itemHint{}, false
 	}
+	var author string
+	if authorVal != nil {
+		s, ok := authorVal.(string)
+		if !ok {
+			return itemHint{}, false
+		}
+		author = s
+	}
 	numVal, hasNum := m["number"]
 	if !hasNum || numVal == nil {
 		return itemHint{}, false
@@ -227,7 +237,7 @@ func extractItemHint(m map[string]any) (itemHint, bool) {
 	if err != nil || n <= 0 {
 		return itemHint{}, false
 	}
-	return itemHint{number: n, author: String(authorVal)}, true
+	return itemHint{number: n, author: author}, true
 }
 
 // sameValue compares two values the fingerprint already encoded.

@@ -2050,7 +2050,7 @@ func TestRepoCommentSummaryNamesTargetAndAuthorWithPRUpdateAndBursts(t *testing.
 	h.polled(w.ID)
 
 	// (b) Multiple comments across #2351 and #2352, including repeated bot
-	// review comments (already suffixed [bot] + unsuffixed type=Bot).
+	// review comments (already suffixed [bot] + unsuffixed type=Bot like Copilot).
 	gh.SetIssue("acme/app#2351", func(i *fakegithub.Issue) {
 		i.Comments = append(i.Comments,
 			fakegithub.Comment{ID: 20, User: "lai0602-real", UserType: "User", Body: "follow-up 1"},
@@ -2061,7 +2061,7 @@ func TestRepoCommentSummaryNamesTargetAndAuthorWithPRUpdateAndBursts(t *testing.
 		p.ReviewComments = append(p.ReviewComments,
 			fakegithub.Comment{ID: 30, User: "coderabbitai[bot]", UserType: "Bot", Body: "nit 1"},
 			fakegithub.Comment{ID: 31, User: "coderabbitai[bot]", UserType: "Bot", Body: "nit 2"},
-			fakegithub.Comment{ID: 32, User: "ci-helper", UserType: "Bot", Body: "checked"},
+			fakegithub.Comment{ID: 32, User: "Copilot", UserType: "Bot", Body: "checked"},
 		)
 	})
 	h.polled(w.ID)
@@ -2093,7 +2093,7 @@ func TestRepoCommentSummaryNamesTargetAndAuthorWithPRUpdateAndBursts(t *testing.
 	}
 	wantEvents(t, events[:2],
 		"substantive: github.repo:acme/app: comments changed (#2351 by lai0602-real), prs changed (~#2352)",
-		"noisy: github.repo:acme/app: comments changed (#2351 by lai0602-real, #2352 by ci-helper[bot], #2352 by coderabbitai[bot]) (noisy wake 1)",
+		"noisy: github.repo:acme/app: comments changed (#2351 by lai0602-real, #2352 by Copilot, #2352 by coderabbitai[bot]) (noisy wake 1)",
 	)
 	first := repoEvent(t, events[0]).State.Comments
 	if len(first) != 1 || first[0].Number.String() != "2351" || first[0].Author != "lai0602-real" || first[0].Kind != "comment" {
@@ -2121,7 +2121,10 @@ func TestRepoLiveUpgradeFromV040Snapshot(t *testing.T) {
 	gh.SetIssue("acme/app#2351", func(i *fakegithub.Issue) { i.Title, i.User = "bug", "lai0602-real" })
 	gh.SetPR("acme/app#2352", func(p *fakegithub.PR) {
 		p.Title, p.User, p.HeadSHA = "fix", "dev", "a1"
-		p.ReviewComments = []fakegithub.Comment{{ID: 9, User: "coderabbitai[bot]", UserType: "Bot", Body: "summary", At: 9}}
+		p.ReviewComments = []fakegithub.Comment{
+			{ID: 9, User: "coderabbitai[bot]", UserType: "Bot", Body: "summary", At: 9},
+			{ID: 8, User: "Copilot", UserType: "Bot", Body: "suggestion", At: 8},
+		}
 	})
 
 	dir := t.TempDir()
@@ -2130,7 +2133,8 @@ func TestRepoLiveUpgradeFromV040Snapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Seed an exact v0.4.0 watch + snapshot + cursor directly in SQLite.
+	// Seed an exact v0.4.0 watch + snapshot + cursor directly in SQLite,
+	// including an unsuffixed type=Bot account (Copilot).
 	v040Fields := map[string]any{
 		"issues": map[string]any{
 			"#2350": map[string]any{"author": "alice", "labels": []any{}, "title": "existing"},
@@ -2147,6 +2151,10 @@ func TestRepoLiveUpgradeFromV040Snapshot(t *testing.T) {
 			map[string]any{
 				"author": "coderabbitai[bot]", "body": "summary", "created_at": "2023-11-14T22:13:29Z",
 				"id": json.Number("9"), "kind": "review_comment", "number": json.Number("2352"), "path": "main.go",
+			},
+			map[string]any{
+				"author": "Copilot", "body": "suggestion", "created_at": "2023-11-14T22:13:28Z",
+				"id": json.Number("8"), "kind": "review_comment", "number": json.Number("2352"), "path": "main.go",
 			},
 		},
 		"reviews":         []any{},

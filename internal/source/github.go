@@ -13,7 +13,6 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"path"
 	"regexp"
 	"slices"
 	"strconv"
@@ -849,15 +848,17 @@ func urlTailNumber(raw string) int64 {
 	if err != nil {
 		return 0
 	}
-	p := strings.TrimRight(u.Path, "/")
-	if p == "" {
+	segs := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(segs) < 2 {
 		return 0
 	}
-	n, err := strconv.ParseInt(path.Base(p), 10, 64)
-	if err != nil || n <= 0 {
-		return 0
+	switch segs[len(segs)-2] {
+	case "issues", "pulls":
+		if n, err := strconv.ParseInt(segs[len(segs)-1], 10, 64); err == nil && n > 0 {
+			return n
+		}
 	}
-	return n
+	return 0
 }
 
 func htmlURLNumber(raw string) int64 {
@@ -949,21 +950,13 @@ func ChecksState(checks map[string]any) string {
 func projectComments(items []any, kind string) []any {
 	out := make([]any, 0, len(items))
 	for _, c := range items {
-		item := map[string]any{"id": at(c, "id"), "kind": kind, "author": commentAuthor(c), "body": str(c, "body")}
+		item := map[string]any{"id": at(c, "id"), "kind": kind, "author": str(c, "user.login"), "body": str(c, "body")}
 		if file := str(c, "path"); file != "" {
 			item["path"] = file
 		}
 		out = append(out, item)
 	}
 	return out
-}
-
-func commentAuthor(c any) string {
-	login := str(c, "user.login")
-	if login != "" && strings.EqualFold(str(c, "user.type"), "Bot") && !strings.HasSuffix(login, "[bot]") {
-		return login + "[bot]"
-	}
-	return login
 }
 
 func str(v any, path string) string {

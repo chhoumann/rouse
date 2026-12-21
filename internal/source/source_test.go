@@ -1314,7 +1314,7 @@ func TestPRParallelFetchBoundedConcurrencyAndDeterminism(t *testing.T) {
 	}
 }
 
-func TestRepoCommentNumberAndBotAuthorNormalization(t *testing.T) {
+func TestRepoCommentNumberAndAuthorPreservation(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
@@ -1350,10 +1350,10 @@ func TestRepoCommentNumberAndBotAuthorNormalization(t *testing.T) {
 				},
 				{
 					"id": 103,
-					"body": "unsuffixed bot",
+					"body": "unsuffixed bot keeps raw login",
 					"created_at": "2026-12-20T10:01:00Z",
 					"issue_url": "https://api.github.com/repos/acme/app/issues/2353/",
-					"user": {"login": "custom-ci", "type": "Bot"}
+					"user": {"login": "Copilot", "type": "Bot"}
 				},
 				{
 					"id": 104,
@@ -1361,6 +1361,14 @@ func TestRepoCommentNumberAndBotAuthorNormalization(t *testing.T) {
 					"created_at": "2026-12-20T10:00:00Z",
 					"issue_url": "https://api.github.com/repos/acme/app/issues/2354",
 					"user": null
+				},
+				{
+					"id": 105,
+					"body": "bogus issue_url parent falls back to html_url",
+					"created_at": "2026-12-20T09:59:00Z",
+					"issue_url": "https://api.github.com/repos/acme/app/comments/99999",
+					"html_url": "https://github.com/acme/app/issues/2355#issuecomment-105",
+					"user": {"login": "alice", "type": "User"}
 				}
 			]`))
 		case "/repos/acme/app/pulls/comments":
@@ -1392,8 +1400,9 @@ func TestRepoCommentNumberAndBotAuthorNormalization(t *testing.T) {
 
 	want := `[{"author":"lai0602-real","body":"from html_url fallback","created_at":"2026-12-20T10:03:00Z","id":101,"kind":"comment","number":2351},` +
 		`{"author":"coderabbitai[bot]","body":"already suffixed bot","created_at":"2026-12-20T10:02:00Z","id":102,"kind":"comment","number":2352},` +
-		`{"author":"custom-ci[bot]","body":"unsuffixed bot","created_at":"2026-12-20T10:01:00Z","id":103,"kind":"comment","number":2353},` +
+		`{"author":"Copilot","body":"unsuffixed bot keeps raw login","created_at":"2026-12-20T10:01:00Z","id":103,"kind":"comment","number":2353},` +
 		`{"author":"","body":"deleted user","created_at":"2026-12-20T10:00:00Z","id":104,"kind":"comment","number":2354},` +
+		`{"author":"alice","body":"bogus issue_url parent falls back to html_url","created_at":"2026-12-20T09:59:00Z","id":105,"kind":"comment","number":2355},` +
 		`{"author":"coderabbitai[bot]","body":"review from html_url fallback","created_at":"2026-12-20T10:04:00Z","id":201,"kind":"review_comment","number":2352,"path":"main.go"}]`
 	if got := transition.String(obs["comments"]); got != want {
 		t.Fatalf("comments = %s\nwant       %s", got, want)

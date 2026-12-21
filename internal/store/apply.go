@@ -22,6 +22,9 @@ type Batch struct {
 	// Poll records a successful poll of this watch. Its next poll stays where
 	// claiming it put it, or where a fold nudged it since.
 	Poll string
+	// PollStarted, when non-zero, is recorded as watches.last_poll_at while now
+	// timestamps the resulting snapshot, event, and outbox rows.
+	PollStarted time.Time
 }
 
 type Update struct {
@@ -92,8 +95,12 @@ func (s *Store) Apply(ctx context.Context, now time.Time, b Batch) (Applied, err
 		if b.Poll == "" {
 			return nil
 		}
+		lastPoll := now
+		if !b.PollStarted.IsZero() {
+			lastPoll = b.PollStarted
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE watches SET last_poll_at = ?, last_error = '', consecutive_failures = 0, error_woken = 0 WHERE id = ?`,
-			ms(now), b.Poll); err != nil {
+			ms(lastPoll), b.Poll); err != nil {
 			return err
 		}
 		status, err := watchStatus(ctx, tx, b.Poll)
@@ -212,6 +219,12 @@ func applyUpdate(ctx context.Context, tx *sql.Tx, now, commitAt time.Time, u Upd
 			INSERT INTO snapshots (stream, subject, state, cursor, updated_at) VALUES (?, ?, ?, ?, ?)
 			ON CONFLICT(stream) DO UPDATE SET state = excluded.state, cursor = excluded.cursor, updated_at = excluded.updated_at`,
 			u.Stream, u.Subject, string(state), nextCursor, ms(now)); err != nil {
+			return err
+		}
+	} else if u.Route != "" && raw != "" {
+		// Refresh updated_at on unchanged webhook route deliveries (e.g. firing
+		// alert reminders) so active subjects are never pruned as idle.
+		if _, err := tx.ExecContext(ctx, `UPDATE snapshots SET updated_at = MAX(updated_at, ?) WHERE stream = ?`, ms(now), u.Stream); err != nil {
 			return err
 		}
 	}

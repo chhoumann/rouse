@@ -298,16 +298,27 @@ func (c *Client) AddWatchWithOptions(ctx context.Context, spec WatchSpec, opts A
 	return out, err
 }
 
+// WatchListOptions filters GET /api/v1/watches.
+type WatchListOptions struct {
+	Ref    string
+	Status string
+}
+
 func (c *Client) Watches(ctx context.Context) ([]Watch, error) {
-	var out []Watch
-	err := c.do(ctx, http.MethodGet, "/api/v1/watches", nil, nil, &out)
-	return out, err
+	return c.WatchesFiltered(ctx, WatchListOptions{})
 }
 
 func (c *Client) WatchesByRef(ctx context.Context, ref string) ([]Watch, error) {
+	return c.WatchesFiltered(ctx, WatchListOptions{Ref: ref})
+}
+
+func (c *Client) WatchesFiltered(ctx context.Context, opts WatchListOptions) ([]Watch, error) {
 	q := url.Values{}
-	if ref != "" {
-		q.Set("ref", ref)
+	if opts.Ref != "" {
+		q.Set("ref", opts.Ref)
+	}
+	if opts.Status != "" {
+		q.Set("status", opts.Status)
 	}
 	var out []Watch
 	err := c.do(ctx, http.MethodGet, "/api/v1/watches", q, nil, &out)

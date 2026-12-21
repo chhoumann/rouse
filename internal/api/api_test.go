@@ -257,8 +257,9 @@ func TestClientTypedMethods(t *testing.T) {
 	})
 	mux.HandleFunc("GET /api/v1/watches", func(w http.ResponseWriter, r *http.Request) {
 		checkAuth(r)
-		if ref := r.URL.Query().Get("ref"); ref != "" {
-			json.NewEncoder(w).Encode([]Watch{{ID: "w_ref", Ref: ref}})
+		q := r.URL.Query()
+		if ref, st := q.Get("ref"), q.Get("status"); ref != "" || st != "" {
+			json.NewEncoder(w).Encode([]Watch{{ID: "w_ref", Ref: ref, Status: st}})
 			return
 		}
 		json.NewEncoder(w).Encode([]Watch{{ID: "w_1"}, {ID: "w_2"}})
@@ -337,6 +338,10 @@ func TestClientTypedMethods(t *testing.T) {
 	byRef, err := c.WatchesByRef(ctx, "job-9")
 	if err != nil || len(byRef) != 1 || byRef[0].Ref != "job-9" {
 		t.Fatalf("WatchesByRef = %+v, %v", byRef, err)
+	}
+	byStatus, err := c.WatchesFiltered(ctx, WatchListOptions{Ref: "job-9", Status: "active"})
+	if err != nil || len(byStatus) != 1 || byStatus[0].Ref != "job-9" || byStatus[0].Status != "active" {
+		t.Fatalf("WatchesFiltered = %+v, %v", byStatus, err)
 	}
 	cancelled, err := c.DeleteWatchByRef(ctx, "job-9")
 	if err != nil || cancelled.Ref != "job-9" || cancelled.Cancelled != 2 || len(cancelled.IDs) != 2 {

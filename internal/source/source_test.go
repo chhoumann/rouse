@@ -1216,3 +1216,100 @@ func TestTokenResetIfAndRefresh(t *testing.T) {
 		t.Fatalf("stale ResetIf wiped fresh token: got %q, want tok-2", got)
 	}
 }
+
+// PR polls run the 6 independent post-head endpoints (checks, statuses,
+// workflow runs, reviews, issue comments, review comments) in parallel with
+// bounded concurrency while preserving deterministic observation output.
+func TestPRParallelFetchBoundedConcurrencyAndDeterminism(t *testing.T) {
+	gh := fakegithub.New()
+	defer gh.Close()
+	gh.SetPR("acme/app#7", func(p *fakegithub.PR) {
+		p.HeadSHA = "abc"
+		p.CheckRuns = []fakegithub.Check{{Name: "lint", Status: "completed", Conclusion: "success"}}
+		p.Statuses = []fakegithub.Status{{Context: "ci/build", State: "success"}}
+		p.WorkflowRuns = []fakegithub.Check{{Name: "CI", Status: "completed", Conclusion: "success", WorkflowID: 1, RunNumber: 1}}
+		p.Reviews = []fakegithub.Comment{
+			{ID: 1, User: "bob", State: "APPROVED", Body: "ship it"},
+		}
+		p.Comments = []fakegithub.Comment{{ID: 10, User: "alice", Body: "issue comment"}}
+		p.ReviewComments = []fakegithub.Comment{{ID: 20, User: "carol", Body: "inline comment"}}
+	})
+
+	var inFlight, maxInFlight atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cur := inFlight.Add(1)
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		defer inFlight.Add(-1)
+
+		// Stagger endpoints differently so later-declared fetches finish before
+		// earlier ones, proving comment/check assembly stays deterministic.
+		switch {
+		case strings.Contains(r.URL.Path, "/check-runs"):
+			time.Sleep(45 * time.Millisecond)
+		case strings.Contains(r.URL.Path, "/status"):
+			time.Sleep(35 * time.Millisecond)
+		case strings.Contains(r.URL.Path, "/actions/runs"):
+			time.Sleep(30 * time.Millisecond)
+		case strings.Contains(r.URL.Path, "/reviews"):
+			time.Sleep(25 * time.Millisecond)
+		case strings.Contains(r.URL.Path, "/issues/"):
+			time.Sleep(20 * time.Millisecond)
+		case strings.Contains(r.URL.Path, "/pulls/7/comments"):
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		req, _ := http.NewRequestWithContext(r.Context(), r.Method, gh.URL+r.URL.RequestURI(), nil)
+		for k, vs := range r.Header {
+			req.Header[k] = vs
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		for k, vs := range resp.Header {
+			w.Header()[k] = vs
+		}
+		w.WriteHeader(resp.StatusCode)
+		io.Copy(w, resp.Body)
+	}))
+	defer proxy.Close()
+
+	g := &GitHub{BaseURL: proxy.URL, Fetcher: fetcher(), Token: &Token{token: "test"}}
+	r := Ref{Owner: "acme", Repo: "app", Number: 7}
+
+	c1 := (*Cache)(nil).Next()
+	obs1, changed, err := g.PR(ctx, c1, r)
+	if err != nil || !changed {
+		t.Fatalf("first parallel PR poll: changed=%v err=%v", changed, err)
+	}
+	c1.Seal()
+
+	peak := maxInFlight.Load()
+	if peak < 2 || peak > repoConcurrency {
+		t.Fatalf("PR poll peak in-flight requests = %d, want in [2, %d]", peak, repoConcurrency)
+	}
+
+	// Comments must stay in deterministic order: issue comments, review comments, review bodies.
+	wantObs := transition.String(obs1)
+	for i := range 3 {
+		obs, _, err := g.PR(ctx, (*Cache)(nil).Next(), r)
+		if err != nil {
+			t.Fatalf("repeat %d: %v", i, err)
+		}
+		if got := transition.String(obs); got != wantObs {
+			t.Fatalf("repeat %d produced non-deterministic PR observation:\ngot:  %s\nwant: %s", i, got, wantObs)
+		}
+	}
+
+	// Warm 304 fast path with sealed cache returns changed=false.
+	if _, changed, err := g.PR(ctx, c1.Next(), r); err != nil || changed {
+		t.Fatalf("warm parallel PR poll: changed=%v err=%v, want changed=false", changed, err)
+	}
+}

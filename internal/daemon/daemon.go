@@ -588,6 +588,7 @@ func (d *Daemon) addWatch(ctx context.Context, spec api.WatchSpec, w store.Watch
 		k          Kind
 		policy     transition.Policy
 		started    time.Time
+		observed   time.Time
 		obs        transition.Observation
 		nextCursor json.RawMessage
 		changed    bool
@@ -614,6 +615,7 @@ func (d *Daemon) addWatch(ctx context.Context, spec api.WatchSpec, w store.Watch
 			msg := fmt.Sprintf("verify watch %s: %s", w.Subject, redact.Secrets(err.Error()))
 			return api.Watch{}, &verifyError{code: verifyErrorCode(err), msg: msg, err: err}
 		}
+		observed = d.now()
 		w.LastPollAt = started
 	}
 	w.Origin = store.OriginAPI
@@ -632,10 +634,10 @@ func (d *Daemon) addWatch(ctx context.Context, spec api.WatchSpec, w store.Watch
 		}
 		if !noVerify && (changed || len(nextCursor) > 0) {
 			initial.Eval = func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
-				return evaluateWatch(k, prev, obs, policy, started)
+				return evaluateWatch(k, prev, obs, policy, observed)
 			}
 		}
-		ok, res, err := d.store.InsertWatchWithBaseline(ctx, w, started, initial)
+		ok, res, err := d.store.InsertWatchWithBaseline(ctx, w, observed, initial)
 		if err != nil {
 			return api.Watch{}, err
 		}
@@ -945,7 +947,8 @@ func (d *Daemon) pollOnce(ctx context.Context, w store.Watch, p *poller) bool {
 		d.recordPollFailure(ctx, w, spec, started, err, isPermanentPollError(err))
 		return false
 	}
-	batch := store.Batch{Poll: w.ID}
+	observed := d.now()
+	batch := store.Batch{Poll: w.ID, PollStarted: started}
 	if changed {
 		targets, webhookTarget, webhook, err := watchDelivery(spec)
 		if err != nil {
@@ -956,11 +959,11 @@ func (d *Daemon) pollOnce(ctx context.Context, w store.Watch, p *poller) bool {
 			Stream: stream, Subject: w.Subject, WatchID: w.ID, WatchRef: w.Ref,
 			Targets: targets, Args: spec.Args, WebhookTarget: webhookTarget, Webhook: webhook, Cursor: nextCursor,
 			Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
-				return evaluateWatch(k, prev, obs, policy, started)
+				return evaluateWatch(k, prev, obs, policy, observed)
 			},
 		}}
 	}
-	res, err := d.store.Apply(ctx, started, batch)
+	res, err := d.store.Apply(ctx, observed, batch)
 	if err != nil {
 		if ctx.Err() == nil {
 			d.log.Error("apply poll", "watch", w.ID, "err", err)
@@ -1081,11 +1084,11 @@ func (d *Daemon) pruneOnce(ctx context.Context) {
 		d.log.Error("prune deliveries", "err", err)
 	}
 	if d.retention > 0 {
-		outboxDel, eventsDel, err := d.store.PruneHistory(ctx, now.Add(-d.retention))
+		st, err := d.store.PruneHistory(ctx, now.Add(-d.retention))
 		if err != nil && ctx.Err() == nil {
 			d.log.Error("prune history", "err", err)
-		} else if outboxDel > 0 || eventsDel > 0 {
-			d.log.Info("pruned history", "outbox", outboxDel, "events", eventsDel)
+		} else if st.Outbox > 0 || st.Events > 0 || st.Watches > 0 || st.Snapshots > 0 {
+			d.log.Info("pruned history", "outbox", st.Outbox, "events", st.Events, "watches", st.Watches, "snapshots", st.Snapshots)
 		}
 	}
 	if err := d.store.Optimize(ctx); err != nil && ctx.Err() == nil {

@@ -27,8 +27,9 @@ type Config struct {
 	GitHubAPIURL string `json:"github_api_url"`
 	// DedupeTTL is how long webhook delivery IDs are remembered. Default 24h.
 	DedupeTTL string `json:"dedupe_ttl"`
-	// Retention is how long delivered/dead outbox rows and unreferenced events
-	// are kept. Default 30d (720h). Set to "0", "0s", or "off" to disable.
+	// Retention is how long delivered/dead outbox rows, unreferenced events,
+	// retired API watches, and idle snapshots are kept. Default 30d (720h).
+	// Set to "0", "0s", or "off" to disable.
 	Retention string `json:"retention"`
 	// Defaults layer under every watch's policy, by kind.
 	Defaults       map[string]api.PolicySpec `json:"defaults"`

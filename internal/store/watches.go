@@ -97,6 +97,17 @@ func (s *Store) Reconcile(ctx context.Context, routes []string, watches []Watch,
 		if _, err := tx.ExecContext(ctx, `DELETE FROM webhook_routes WHERE name NOT IN (SELECT value FROM json_each(?))`, string(keep)); err != nil {
 			return err
 		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM seen_deliveries WHERE route NOT IN (SELECT value FROM json_each(?))`, string(keep)); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM snapshots
+			WHERE stream LIKE '["route",%'
+			  AND json_valid(stream)
+			  AND json_extract(stream, '$[0]') = 'route'
+			  AND json_extract(stream, '$[1]') NOT IN (SELECT value FROM json_each(?))`, string(keep)); err != nil {
+			return err
+		}
 		for _, name := range routes {
 			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO webhook_routes (name) VALUES (?)`, name); err != nil {
 				return err
@@ -217,20 +228,7 @@ func (s *Store) Watch(ctx context.Context, id string) (Watch, error) {
 
 // Watches lists every watch, oldest first.
 func (s *Store) Watches(ctx context.Context) ([]Watch, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+watchColumns+` FROM watches ORDER BY created_at, id`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Watch
-	for rows.Next() {
-		w, err := scanWatch(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, w)
-	}
-	return out, rows.Err()
+	return s.WatchesFiltered(ctx, "", "")
 }
 
 // WatchesByRef lists every watch matching ref, oldest first.
@@ -238,7 +236,30 @@ func (s *Store) WatchesByRef(ctx context.Context, ref string) ([]Watch, error) {
 	if ref == "" {
 		return []Watch{}, nil
 	}
-	rows, err := s.db.QueryContext(ctx, watchesByRefQuery, ref)
+	return s.WatchesFiltered(ctx, ref, "")
+}
+
+// WatchesFiltered lists watches oldest first, optionally filtered by external
+// ref and/or status.
+func (s *Store) WatchesFiltered(ctx context.Context, ref, status string) ([]Watch, error) {
+	var (
+		query string
+		args  []any
+	)
+	switch {
+	case ref != "" && status != "":
+		query = `SELECT ` + watchColumns + ` FROM watches WHERE ref = ? AND ref != '' AND status = ? ORDER BY created_at, id`
+		args = []any{ref, status}
+	case ref != "":
+		query = watchesByRefQuery
+		args = []any{ref}
+	case status != "":
+		query = `SELECT ` + watchColumns + ` FROM watches WHERE status = ? ORDER BY created_at, id`
+		args = []any{status}
+	default:
+		query = `SELECT ` + watchColumns + ` FROM watches ORDER BY created_at, id`
+	}
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -586,7 +607,7 @@ func (s *Store) RecordPollFailure(ctx context.Context, f PollFailure) (bool, err
 				Kind:  transition.Error,
 				State: state,
 				Error: msg,
-				At:    f.Started,
+				At:    commitAt,
 			}
 			u := Update{
 				Stream:        WatchStream(f.WatchID),
@@ -598,7 +619,7 @@ func (s *Store) RecordPollFailure(ctx context.Context, f PollFailure) (bool, err
 				WebhookTarget: f.WebhookTarget,
 				Webhook:       f.Webhook,
 			}
-			if err := insertEvent(ctx, tx, f.Started, u, tr); err != nil {
+			if err := insertEvent(ctx, tx, commitAt, u, tr); err != nil {
 				return err
 			}
 			emitted = true

@@ -1060,14 +1060,14 @@ func TestPruneHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	outboxDel, eventsDel, err := s.PruneHistory(ctx, cutoff)
+	st, err := s.PruneHistory(ctx, cutoff)
 	if err != nil {
 		t.Fatalf("PruneHistory: %v", err)
 	}
 	// Pruned outbox rows: old-delivered, old-dead, shared-event(done) = 3.
 	// Pruned events: old-delivered, old-dead, no-targets-old = 3.
-	if outboxDel != 3 || eventsDel != 3 {
-		t.Fatalf("PruneHistory deleted (%d outbox, %d events), want (3, 3)", outboxDel, eventsDel)
+	if st.Outbox != 3 || st.Events != 3 {
+		t.Fatalf("PruneHistory deleted %+v, want 3 outbox, 3 events", st)
 	}
 
 	remainingOutbox, err := s.Outbox(ctx, "", 50)
@@ -1113,8 +1113,8 @@ func TestPruneHistory(t *testing.T) {
 	}
 
 	// Second prune at the same cutoff is a no-op.
-	if o2, e2, err := s.PruneHistory(ctx, cutoff); err != nil || o2 != 0 || e2 != 0 {
-		t.Fatalf("second PruneHistory = (%d, %d, %v), want (0, 0, nil)", o2, e2, err)
+	if st2, err := s.PruneHistory(ctx, cutoff); err != nil || st2 != (PruneStats{}) {
+		t.Fatalf("second PruneHistory = (%+v, %v), want zero", st2, err)
 	}
 
 	if err := s.Optimize(ctx); err != nil {
@@ -1145,12 +1145,12 @@ func TestPruneHistoryBatchesLargeBacklog(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	outboxDel, eventsDel, err := s.PruneHistory(ctx, cutoff)
+	st, err := s.PruneHistory(ctx, cutoff)
 	if err != nil {
 		t.Fatalf("PruneHistory: %v", err)
 	}
-	if outboxDel != total || eventsDel != total {
-		t.Fatalf("PruneHistory = (%d, %d), want (%d, %d)", outboxDel, eventsDel, total, total)
+	if st.Outbox != total || st.Events != total {
+		t.Fatalf("PruneHistory = %+v, want (%d, %d)", st, total, total)
 	}
 	counts, err := s.Counts(ctx)
 	if err != nil {
@@ -1181,11 +1181,11 @@ func TestPruneHistoryDoesNotStarveConcurrentWriters(t *testing.T) {
 	}
 
 	pruneDone := make(chan struct{})
-	var pruneOutbox, pruneEvents int64
+	var pruneStats PruneStats
 	var pruneErr error
 	go func() {
 		defer close(pruneDone)
-		pruneOutbox, pruneEvents, pruneErr = s.PruneHistory(ctx, cutoff)
+		pruneStats, pruneErr = s.PruneHistory(ctx, cutoff)
 	}()
 
 	const writers = 3
@@ -1230,8 +1230,8 @@ func TestPruneHistoryDoesNotStarveConcurrentWriters(t *testing.T) {
 	if pruneErr != nil {
 		t.Fatalf("PruneHistory: %v", pruneErr)
 	}
-	if pruneOutbox != aged || pruneEvents != aged {
-		t.Fatalf("PruneHistory = (%d, %d), want (%d, %d)", pruneOutbox, pruneEvents, aged, aged)
+	if pruneStats.Outbox != aged || pruneStats.Events != aged {
+		t.Fatalf("PruneHistory = %+v, want (%d, %d)", pruneStats, aged, aged)
 	}
 	wantLive := int(applied.Load())
 	if wantLive < writers*5 {
@@ -2036,5 +2036,206 @@ func TestReconcileConfigTTLUpdates(t *testing.T) {
 	w, _ = s.Watch(ctx, "cfg-w")
 	if !w.ExpiresAt.IsZero() {
 		t.Fatalf("cleared TTL: got %v, want zero", w.ExpiresAt)
+	}
+}
+
+func TestPruneHistoryCleansRetiredWatchesAndStaleSnapshots(t *testing.T) {
+	s := open(t, tempDB(t))
+	clock := t0
+	s.SetNow(func() time.Time { return clock })
+
+	cutoff := t0.Add(30 * 24 * time.Hour)
+	oldTime := cutoff.Add(-2 * time.Hour)
+	newTime := cutoff.Add(2 * time.Hour)
+
+	completePolicy := mustCompilePolicy(transition.PolicyConfig{
+		EmitInitial:  true,
+		AutoComplete: transition.Match{"state": {In: []string{"done"}}},
+	})
+	routePolicy := mustCompilePolicy(transition.PolicyConfig{EmitInitial: true})
+
+	// Reconcile two routes: "alerts" and "oneshot", plus one config watch that will complete.
+	cfgWatch := Watch{
+		ID: "cfg-done", Subject: "http.json:http://cfg", ResetKey: "http://cfg",
+		Spec: json.RawMessage(`{}`), Interval: time.Minute,
+	}
+	if err := s.Reconcile(ctx, []string{"alerts", "oneshot"}, []Watch{cfgWatch}, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	// API watches:
+	// 1. api-old-completed: completed before cutoff, outbox delivered -> pruned (watch + snapshot).
+	// 2. api-old-pending: completed before cutoff, outbox still pending -> KEPT (watch + snapshot).
+	// 3. api-old-expired: expired before cutoff, outbox delivered -> pruned (watch + snapshot).
+	// 4. api-new-completed: completed after cutoff -> KEPT.
+	// 5. api-active: still active since before cutoff -> NEVER pruned.
+	for _, w := range []Watch{
+		{ID: "api-old-completed", Subject: "x:1", Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Minute, NextPollAt: oldTime, CreatedAt: oldTime},
+		{ID: "api-old-pending", Subject: "x:2", Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Minute, NextPollAt: oldTime, CreatedAt: oldTime},
+		{ID: "api-old-expired", Subject: "x:3", Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Minute, ExpiresAt: oldTime.Add(time.Minute), NextPollAt: oldTime, CreatedAt: oldTime},
+		{ID: "api-new-completed", Subject: "x:4", Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Minute, NextPollAt: newTime, CreatedAt: oldTime},
+		{ID: "api-active", Subject: "x:5", Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Minute, NextPollAt: oldTime, CreatedAt: oldTime},
+	} {
+		insert(t, s, w)
+	}
+
+	applyObs := func(at time.Time, id, subj, state, target string) {
+		t.Helper()
+		clock = at
+		_, err := s.Apply(ctx, at, Batch{
+			Poll: id,
+			Updates: []Update{{
+				Stream: WatchStream(id), Subject: subj, WatchID: id, Targets: []string{target},
+				Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
+					return transition.Evaluate(prev, transition.Observation{"state": state}, completePolicy, at)
+				},
+			}},
+		})
+		if err != nil {
+			t.Fatalf("apply %s: %v", id, err)
+		}
+	}
+
+	applyObs(oldTime, "cfg-done", "http.json:http://cfg", "done", "bot")
+	applyObs(oldTime, "api-old-completed", "x:1", "done", "bot")
+	applyObs(oldTime, "api-old-pending", "x:2", "done", "stuck")
+	applyObs(oldTime, "api-old-expired", "x:3", "open", "bot")
+	applyObs(oldTime, "api-active", "x:5", "open", "bot")
+	applyObs(newTime, "api-new-completed", "x:4", "done", "bot")
+
+	// Expire api-old-expired before cutoff.
+	clock = oldTime.Add(2 * time.Minute)
+	if exp, err := s.ExpireWatches(ctx, clock, func(w Watch) (ExpireResolution, error) {
+		return ExpireResolution{Targets: []string{"bot"}}, nil
+	}); err != nil || len(exp) != 1 {
+		t.Fatalf("ExpireWatches = %+v, err %v", exp, err)
+	}
+
+	// Webhook route snapshots:
+	// 1. oneshot:item-1 seen before cutoff, never seen again -> snapshot pruned.
+	// 2. alerts:disk seen before cutoff (firing), then reminded with IDENTICAL state after cutoff -> snapshot KEPT!
+	sendRoute := func(at time.Time, route, subj, status string) {
+		t.Helper()
+		clock = at
+		_, err := s.Apply(ctx, at, Batch{
+			Route: route,
+			Updates: []Update{{
+				Stream: RouteStream(route, subj), Subject: subj, Route: route, Targets: []string{"bot"},
+				Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
+					return transition.Evaluate(prev, transition.Observation{"status": status}, routePolicy, at)
+				},
+			}},
+		})
+		if err != nil {
+			t.Fatalf("route %s/%s: %v", route, subj, err)
+		}
+	}
+	sendRoute(oldTime, "oneshot", "item-1", "created")
+	sendRoute(oldTime, "alerts", "disk:/var", "firing")
+
+	// Deliver all "bot" outbox rows (leaving api-old-pending on "stuck" pending).
+	for {
+		c, err := s.Claim(ctx, "bot", newTime.Add(time.Minute), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c == nil {
+			break
+		}
+		deliveredAt := oldTime.Add(4 * time.Minute)
+		if c.Stream == WatchStream("api-new-completed") {
+			deliveredAt = newTime.Add(time.Minute)
+		}
+		if err := s.Delivered(ctx, c, deliveredAt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Reminder for alerts:disk:/var with IDENTICAL state after cutoff refreshes updated_at.
+	sendRoute(newTime, "alerts", "disk:/var", "firing")
+
+	st, err := s.PruneHistory(ctx, cutoff)
+	if err != nil {
+		t.Fatalf("PruneHistory: %v", err)
+	}
+	if st.Watches != 2 || st.Snapshots != 4 {
+		t.Fatalf("PruneHistory = %+v, want 2 watches and 4 snapshots (2 retired API + 1 retired config + 1 idle route)", st)
+	}
+
+	hasWatch := func(id string) bool {
+		_, err := s.Watch(ctx, id)
+		return err == nil
+	}
+	hasSnap := func(stream string) bool {
+		var n int
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM snapshots WHERE stream = ?`, stream).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n > 0
+	}
+
+	// Retired API watches past cutoff with no pending outbox must be pruned (watch + snapshot).
+	for _, id := range []string{"api-old-completed", "api-old-expired"} {
+		if hasWatch(id) {
+			t.Errorf("retired API watch %s was not pruned", id)
+		}
+		if hasSnap(WatchStream(id)) {
+			t.Errorf("snapshot for pruned watch %s still exists", id)
+		}
+	}
+	// Retired API watch with pending outbox, recently retired API watch, and active API watch stay.
+	for _, id := range []string{"api-old-pending", "api-new-completed", "api-active"} {
+		if !hasWatch(id) {
+			t.Errorf("watch %s should have been preserved", id)
+		}
+		if !hasSnap(WatchStream(id)) {
+			t.Errorf("snapshot for %s should have been preserved", id)
+		}
+	}
+	// Retired config watch row MUST stay (so Reconcile never resurrects it), while its dead snapshot is pruned.
+	if !hasWatch("cfg-done") {
+		t.Errorf("retired config watch cfg-done was deleted (would resurrect on restart)")
+	}
+	if hasSnap(WatchStream("cfg-done")) {
+		t.Errorf("dead snapshot for retired config watch cfg-done was not pruned")
+	}
+	// Idle one-shot route snapshot must be pruned; reminded alert route snapshot must stay.
+	if hasSnap(RouteStream("oneshot", "item-1")) {
+		t.Errorf("idle route snapshot oneshot:item-1 was not pruned")
+	}
+	if !hasSnap(RouteStream("alerts", "disk:/var")) {
+		t.Errorf("actively reminded route snapshot alerts:disk:/var was pruned")
+	}
+}
+
+func TestReconcileRemovesDroppedRouteSnapshots(t *testing.T) {
+	s := open(t, tempDB(t))
+	routePolicy := mustCompilePolicy(transition.PolicyConfig{EmitInitial: true})
+	if err := s.Reconcile(ctx, []string{"keep", "drop"}, nil, t0); err != nil {
+		t.Fatal(err)
+	}
+	for _, rt := range []string{"keep", "drop"} {
+		_, err := s.Apply(ctx, t0, Batch{
+			Route: rt, DeliveryID: "d-" + rt,
+			Updates: []Update{{
+				Stream: RouteStream(rt, "subj"), Subject: "subj", Route: rt, Targets: []string{"bot"},
+				Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
+					return transition.Evaluate(prev, transition.Observation{"v": 1}, routePolicy, t0)
+				},
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := s.Reconcile(ctx, []string{"keep"}, nil, t0.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	var dropSnaps, keepSnaps, dropSeen int
+	s.db.QueryRow(`SELECT COUNT(*) FROM snapshots WHERE stream = ?`, RouteStream("drop", "subj")).Scan(&dropSnaps)
+	s.db.QueryRow(`SELECT COUNT(*) FROM snapshots WHERE stream = ?`, RouteStream("keep", "subj")).Scan(&keepSnaps)
+	s.db.QueryRow(`SELECT COUNT(*) FROM seen_deliveries WHERE route = 'drop'`).Scan(&dropSeen)
+	if dropSnaps != 0 || dropSeen != 0 || keepSnaps != 1 {
+		t.Fatalf("after removing route 'drop': dropSnaps=%d dropSeen=%d keepSnaps=%d, want 0, 0, 1", dropSnaps, dropSeen, keepSnaps)
 	}
 }

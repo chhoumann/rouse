@@ -133,90 +133,247 @@ func waitYield(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// PruneHistory deletes delivered and dead outbox rows older than cutoff, then
-// deletes events older than cutoff that no remaining outbox row references.
-// Delivered rows age from delivered_at (falling back to MAX(created_at,
+// PruneStats reports the number of rows deleted by each phase of PruneHistory.
+type PruneStats struct {
+	Outbox    int64
+	Events    int64
+	Watches   int64
+	Snapshots int64
+}
+
+// PruneHistory deletes aged history older than cutoff in bounded transactions:
+//   - delivered and dead outbox rows (pending and delivering rows are never deleted);
+//   - unreferenced events;
+//   - retired API watches (completed or expired, never config watches) with no
+//     pending or delivering outbox rows, together with their snapshots;
+//   - dead snapshots for retired config watches, orphaned watch snapshots, and
+//     idle webhook route snapshots with no pending or delivering outbox rows.
+//
+// Delivered outbox rows age from delivered_at (falling back to MAX(created_at,
 // next_attempt_at)) and dead rows age from MAX(created_at, next_attempt_at) so
-// a wake that died after retries keeps its full retention window. Active
-// pending and delivering outbox rows and their referenced events are never
-// deleted. Work runs in bounded transactions with a brief cancellable yield
-// between batches so large backlogs do not starve concurrent writers.
-func (s *Store) PruneHistory(ctx context.Context, cutoff time.Time) (outboxDeleted, eventsDeleted int64, err error) {
+// a wake that died after retries keeps its full retention window. Work runs in
+// bounded transactions with a brief cancellable yield between batches so large
+// backlogs do not starve concurrent writers.
+func (s *Store) PruneHistory(ctx context.Context, cutoff time.Time) (PruneStats, error) {
+	var st PruneStats
 	cutoffMS := ms(cutoff)
-	for {
-		if err := ctx.Err(); err != nil {
-			return outboxDeleted, eventsDeleted, err
-		}
-		var n int64
-		err := s.tx(ctx, func(tx *sql.Tx) error {
-			res, err := tx.ExecContext(ctx, `
-				DELETE FROM outbox WHERE id IN (
-					SELECT id FROM outbox
-					WHERE status IN (?, ?)
-					  AND CASE
-					        WHEN status = ? AND delivered_at > 0 THEN delivered_at
-					        ELSE MAX(created_at, next_attempt_at)
-					      END < ?
-					LIMIT ?
-				)`, Delivered, Dead, Delivered, cutoffMS, pruneBatchSize)
-			if err != nil {
-				return err
+
+	runBatches := func(fn func(tx *sql.Tx) (int64, error)) (int64, error) {
+		var total int64
+		for {
+			if err := ctx.Err(); err != nil {
+				return total, err
 			}
-			n, err = res.RowsAffected()
-			return err
-		})
+			var n int64
+			err := s.tx(ctx, func(tx *sql.Tx) error {
+				var err error
+				n, err = fn(tx)
+				return err
+			})
+			if err != nil {
+				return total, err
+			}
+			total += n
+			if n < pruneBatchSize {
+				return total, nil
+			}
+			if err := waitYield(ctx, pruneBatchYield); err != nil {
+				return total, err
+			}
+		}
+	}
+
+	yieldBetween := func(didWork bool) error {
+		if !didWork {
+			return nil
+		}
+		return waitYield(ctx, pruneBatchYield)
+	}
+
+	var err error
+	st.Outbox, err = runBatches(func(tx *sql.Tx) (int64, error) {
+		res, err := tx.ExecContext(ctx, `
+			DELETE FROM outbox WHERE id IN (
+				SELECT id FROM outbox
+				WHERE status IN (?, ?)
+				  AND CASE
+				        WHEN status = ? AND delivered_at > 0 THEN delivered_at
+				        ELSE MAX(created_at, next_attempt_at)
+				      END < ?
+				LIMIT ?
+			)`, Delivered, Dead, Delivered, cutoffMS, pruneBatchSize)
 		if err != nil {
-			return outboxDeleted, eventsDeleted, err
+			return 0, err
 		}
-		outboxDeleted += n
-		if n < pruneBatchSize {
-			break
-		}
-		if err := waitYield(ctx, pruneBatchYield); err != nil {
-			return outboxDeleted, eventsDeleted, err
-		}
+		return res.RowsAffected()
+	})
+	if err != nil {
+		return st, err
 	}
-	if outboxDeleted > 0 {
-		if err := waitYield(ctx, pruneBatchYield); err != nil {
-			return outboxDeleted, eventsDeleted, err
-		}
+	if err := yieldBetween(st.Outbox > 0); err != nil {
+		return st, err
 	}
-	for {
-		if err := ctx.Err(); err != nil {
-			return outboxDeleted, eventsDeleted, err
+
+	st.Events, err = runBatches(func(tx *sql.Tx) (int64, error) {
+		res, err := tx.ExecContext(ctx, `
+			DELETE FROM events WHERE id IN (
+				SELECT id FROM events
+				WHERE created_at < ?
+				  AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.event_id = events.id)
+				LIMIT ?
+			)`, cutoffMS, pruneBatchSize)
+		if err != nil {
+			return 0, err
 		}
-		var n int64
-		err := s.tx(ctx, func(tx *sql.Tx) error {
+		return res.RowsAffected()
+	})
+	if err != nil {
+		return st, err
+	}
+	if err := yieldBetween(st.Events > 0); err != nil {
+		return st, err
+	}
+
+	// Prune retired API watches (never config watches, which Reconcile would
+	// recreate as active on restart) along with their snapshots.
+	var watchSnaps int64
+	st.Watches, err = runBatches(func(tx *sql.Tx) (int64, error) {
+		rows, err := tx.QueryContext(ctx, `
+			SELECT w.id FROM watches w
+			WHERE w.origin = ?
+			  AND w.status IN (?, ?)
+			  AND CASE
+			        WHEN w.status = ? AND w.expires_at > 0 THEN MAX(w.expires_at, w.last_poll_at, w.created_at)
+			        ELSE MAX(w.last_poll_at, w.created_at, COALESCE((SELECT s.updated_at FROM snapshots s WHERE s.stream = json_array('watch', w.id)), 0))
+			      END < ?
+			  AND NOT EXISTS (
+			        SELECT 1 FROM outbox o INDEXED BY outbox_active_group
+			        WHERE o.stream = json_array('watch', w.id) AND o.`+activeOutbox+`
+			      )
+			LIMIT ?`, OriginAPI, Completed, Expired, Expired, cutoffMS, pruneBatchSize)
+		if err != nil {
+			return 0, err
+		}
+		var ids []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return 0, err
+			}
+			ids = append(ids, id)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return 0, err
+		}
+		var batchSnaps int64
+		for _, id := range ids {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM watches WHERE id = ?`, id); err != nil {
+				return 0, err
+			}
+			res, err := tx.ExecContext(ctx, `DELETE FROM snapshots WHERE stream = ?`, WatchStream(id))
+			if err != nil {
+				return 0, err
+			}
+			if sn, _ := res.RowsAffected(); sn > 0 {
+				batchSnaps += sn
+			}
+		}
+		watchSnaps += batchSnaps
+		return int64(len(ids)), nil
+	})
+	if err != nil {
+		return st, err
+	}
+	st.Snapshots += watchSnaps
+	if err := yieldBetween(st.Watches > 0); err != nil {
+		return st, err
+	}
+
+	// Prune dead snapshots for retired watches still in watches (config watches),
+	// orphaned watch snapshots, and idle webhook route snapshots.
+	for _, deleteSnap := range []func(*sql.Tx) (int64, error){
+		func(tx *sql.Tx) (int64, error) {
 			res, err := tx.ExecContext(ctx, `
-				DELETE FROM events WHERE id IN (
-					SELECT id FROM events
-					WHERE created_at < ?
-					  AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.event_id = events.id)
+				DELETE FROM snapshots WHERE stream IN (
+					SELECT s.stream FROM snapshots s
+					JOIN watches w ON s.stream = json_array('watch', w.id)
+					WHERE w.status IN (?, ?)
+					  AND CASE
+					        WHEN w.status = ? AND w.expires_at > 0 THEN MAX(w.expires_at, w.last_poll_at, w.created_at)
+					        ELSE MAX(w.last_poll_at, w.created_at, s.updated_at)
+					      END < ?
+					  AND NOT EXISTS (
+					        SELECT 1 FROM outbox o INDEXED BY outbox_active_group
+					        WHERE o.stream = s.stream AND o.`+activeOutbox+`
+					      )
+					LIMIT ?
+				)`, Completed, Expired, Expired, cutoffMS, pruneBatchSize)
+			if err != nil {
+				return 0, err
+			}
+			return res.RowsAffected()
+		},
+		func(tx *sql.Tx) (int64, error) {
+			res, err := tx.ExecContext(ctx, `
+				DELETE FROM snapshots WHERE stream IN (
+					SELECT s.stream FROM snapshots s
+					WHERE s.stream LIKE '["watch",%'
+					  AND json_valid(s.stream)
+					  AND json_extract(s.stream, '$[0]') = 'watch'
+					  AND NOT EXISTS (SELECT 1 FROM watches w WHERE w.id = json_extract(s.stream, '$[1]'))
+					  AND NOT EXISTS (
+					        SELECT 1 FROM outbox o INDEXED BY outbox_active_group
+					        WHERE o.stream = s.stream AND o.`+activeOutbox+`
+					      )
+					LIMIT ?
+				)`, pruneBatchSize)
+			if err != nil {
+				return 0, err
+			}
+			return res.RowsAffected()
+		},
+		func(tx *sql.Tx) (int64, error) {
+			res, err := tx.ExecContext(ctx, `
+				DELETE FROM snapshots WHERE stream IN (
+					SELECT s.stream FROM snapshots s
+					WHERE s.stream LIKE '["route",%'
+					  AND json_valid(s.stream)
+					  AND json_extract(s.stream, '$[0]') = 'route'
+					  AND s.updated_at < ?
+					  AND NOT EXISTS (
+					        SELECT 1 FROM outbox o INDEXED BY outbox_active_group
+					        WHERE o.stream = s.stream AND o.`+activeOutbox+`
+					      )
 					LIMIT ?
 				)`, cutoffMS, pruneBatchSize)
 			if err != nil {
-				return err
+				return 0, err
 			}
-			n, err = res.RowsAffected()
-			return err
-		})
+			return res.RowsAffected()
+		},
+	} {
+		n, err := runBatches(deleteSnap)
+		st.Snapshots += n
 		if err != nil {
-			return outboxDeleted, eventsDeleted, err
+			return st, err
 		}
-		eventsDeleted += n
-		if n < pruneBatchSize {
-			break
-		}
-		if err := waitYield(ctx, pruneBatchYield); err != nil {
-			return outboxDeleted, eventsDeleted, err
+		if err := yieldBetween(n > 0); err != nil {
+			return st, err
 		}
 	}
-	return outboxDeleted, eventsDeleted, nil
+
+	return st, nil
 }
 
 // Optimize asks SQLite to refresh query planner statistics for tables whose
-// distribution has changed significantly.
+// distribution has changed significantly and runs a non-blocking PASSIVE WAL
+// checkpoint.
 func (s *Store) Optimize(ctx context.Context) error {
-	_, err := s.execWrite(ctx, `PRAGMA optimize`)
+	if _, err := s.execWrite(ctx, `PRAGMA optimize`); err != nil {
+		return err
+	}
+	_, err := s.execWrite(ctx, `PRAGMA wal_checkpoint(PASSIVE)`)
 	return err
 }

@@ -251,13 +251,6 @@ func extractItemHint(m map[string]any) (itemHint, bool) {
 	return itemHint{number: n, author: author}, true
 }
 
-// sameValue compares two values the fingerprint already encoded.
-func sameValue(a, b any) bool {
-	ak, _ := valueKey(a)
-	bk, _ := valueKey(b)
-	return string(ak) == string(bk)
-}
-
 func isScalar(v any) bool {
 	switch v.(type) {
 	case map[string]any, []any:

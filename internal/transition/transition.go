@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"sync"
 	"time"
 )
 
@@ -24,6 +25,12 @@ type Snapshot struct {
 	NoisyWakes    int            `json:"noisy_wakes"`
 	LastNoisyWake time.Time      `json:"last_noisy_wake,omitzero"`
 	Completed     bool           `json:"completed,omitempty"`
+}
+
+// Same reports whether s and prev hold one evaluated state, by fingerprint.
+func (s Snapshot) Same(prev Snapshot) bool {
+	return s.Fingerprint != "" && s.Fingerprint == prev.Fingerprint && s.NoisyWakes == prev.NoisyWakes &&
+		s.LastNoisyWake.Equal(prev.LastNoisyWake) && s.Completed == prev.Completed
 }
 
 type Kind string
@@ -195,9 +202,7 @@ func Compare(prev Snapshot, fields Observation, p Policy, now time.Time) (Snapsh
 	if prev.Fingerprint == "" {
 		kind, wake = Initial, p.emitInitial || snap.Completed
 	} else {
-		if changed, err = changedFields(prev.Fields, fields); err != nil {
-			return prev, nil, err
-		}
+		changed = changedFields(prev.Fields, fields)
 		switch {
 		case snap.Completed || slices.ContainsFunc(changed, p.substantive):
 			kind, wake = Substantive, true
@@ -262,8 +267,10 @@ func (p Policy) Filter(next Observation) Observation {
 			out[f.field] = kept
 		case map[string]any:
 			kept := make(map[string]any, len(v))
+			entry := make(map[string]any, 2)
 			for k, e := range v {
-				if !f.match.Holds(map[string]any{"key": k, "value": e}) {
+				entry["key"], entry["value"] = k, e
+				if !f.match.Holds(entry) {
 					kept[k] = e
 				}
 			}
@@ -282,23 +289,10 @@ func predicateEnv(fields, prev map[string]any) map[string]any {
 	return env
 }
 
-func changedFields(a, b map[string]any) ([]string, error) {
+func changedFields(a, b map[string]any) []string {
 	var out []string
 	for k, av := range a {
-		bv, ok := b[k]
-		if !ok {
-			out = append(out, k)
-			continue
-		}
-		ak, err := valueKey(av)
-		if err != nil {
-			return nil, err
-		}
-		bk, err := valueKey(bv)
-		if err != nil {
-			return nil, err
-		}
-		if string(ak) != string(bk) {
+		if bv, ok := b[k]; !ok || !sameValue(av, bv) {
 			out = append(out, k)
 		}
 	}
@@ -308,16 +302,22 @@ func changedFields(a, b map[string]any) ([]string, error) {
 		}
 	}
 	slices.Sort(out)
-	return out, nil
+	return out
 }
+
+// keyBuffers recycles the canonical JSON Fingerprint only hashes.
+var keyBuffers = sync.Pool{New: func() any { return new([]byte) }}
 
 // Fingerprint is the hex SHA-256 of v's canonical JSON with numbers compared
 // by value, so 1, 1.0 and 1e0 fingerprint alike.
 func Fingerprint(v any) (string, error) {
-	b, err := valueKey(v)
+	buf := keyBuffers.Get().(*[]byte)
+	defer keyBuffers.Put(buf)
+	b, err := appendKey((*buf)[:0], v)
 	if err != nil {
 		return "", err
 	}
+	*buf = b
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:]), nil
 }

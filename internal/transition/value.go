@@ -24,46 +24,123 @@ func Canonical(v any) ([]byte, error) {
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
 
-// valueKey is the canonical JSON of v with every number spelled by value, so
-// equal values have equal keys.
-func valueKey(v any) ([]byte, error) {
-	return Canonical(byValue(v))
-}
-
-// byValue keeps a nil list or map nil, so it encodes as the null the store
-// writes for it.
-func byValue(v any) any {
+// appendKey appends the canonical JSON of v to b with every number spelled by
+// value, so equal values have equal keys. It writes decoded JSON directly,
+// byte for byte what Canonical writes, since stored fingerprints hash it. A
+// nil list or map is the null the store writes for it.
+func appendKey(b []byte, v any) ([]byte, error) {
+	var err error
 	switch x := v.(type) {
+	case nil:
+		return append(b, "null"...), nil
+	case bool:
+		return strconv.AppendBool(b, x), nil
+	case string:
+		return appendString(b, x)
 	case json.Number:
-		return json.Number(normalNumber(string(x)))
+		if plainInteger(string(x)) {
+			return append(b, x...), nil
+		}
+		v = json.Number(normalNumber(string(x)))
 	case Observation:
-		return byValue(map[string]any(x))
+		return appendKey(b, map[string]any(x))
 	case map[string]any:
 		if x == nil {
-			return x
+			return append(b, "null"...), nil
 		}
-		out := make(map[string]any, len(x))
-		for k, e := range x {
-			out[k] = byValue(e)
+		b = append(b, '{')
+		keys := slices.AppendSeq(make([]string, 0, len(x)), maps.Keys(x))
+		slices.Sort(keys)
+		for i, k := range keys {
+			if i > 0 {
+				b = append(b, ',')
+			}
+			if b, err = appendString(b, k); err != nil {
+				return nil, err
+			}
+			if b, err = appendKey(append(b, ':'), x[k]); err != nil {
+				return nil, err
+			}
 		}
-		return out
+		return append(b, '}'), nil
 	case []any:
 		if x == nil {
-			return x
+			return append(b, "null"...), nil
 		}
-		out := make([]any, len(x))
+		b = append(b, '[')
 		for i, e := range x {
-			out[i] = byValue(e)
+			if i > 0 {
+				b = append(b, ',')
+			}
+			if b, err = appendKey(b, e); err != nil {
+				return nil, err
+			}
 		}
-		return out
+		return append(b, ']'), nil
 	}
-	return v
+	raw, err := Canonical(v)
+	return append(b, raw...), err
+}
+
+// appendString copies printable ASCII with nothing to escape, and leaves the
+// rest to encoding/json.
+func appendString(b []byte, s string) ([]byte, error) {
+	for i := range len(s) {
+		if c := s[i]; c < ' ' || c > '~' || c == '"' || c == '\\' {
+			raw, err := Canonical(s)
+			return append(b, raw...), err
+		}
+	}
+	return append(append(append(b, '"'), s...), '"'), nil
+}
+
+// sameValue reports whether a and b, which the fingerprint already encoded,
+// have the same key. It encodes only leaves that differ in spelling.
+func sameValue(a, b any) bool {
+	switch x := a.(type) {
+	case string:
+		if y, ok := b.(string); ok && x == y {
+			return true
+		}
+	case json.Number:
+		if y, ok := b.(json.Number); ok && x == y {
+			return true
+		}
+	case map[string]any:
+		if y, ok := b.(map[string]any); ok && x != nil && y != nil {
+			return maps.EqualFunc(x, y, sameValue)
+		}
+	case []any:
+		if y, ok := b.([]any); ok && x != nil && y != nil {
+			return slices.EqualFunc(x, y, sameValue)
+		}
+	}
+	ak, _ := appendKey(nil, a)
+	bk, _ := appendKey(nil, b)
+	return bytes.Equal(ak, bk)
+}
+
+// plainInteger reports whether normalNumber(s) is s: a non-negative integer
+// below 1e21 without leading zeros, such as an ID.
+func plainInteger(s string) bool {
+	if s == "" || len(s) > 21 || (s[0] == '0' && len(s) > 1) {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // normalNumber spells a JSON number exactly, the way encoding/json spells a
 // float64: no exponent unless the magnitude is below 1e-6 or at least 1e21.
 // Digits are never rounded, so large integer IDs stay distinct.
 func normalNumber(s string) string {
+	if plainInteger(s) {
+		return s
+	}
 	body, neg := strings.CutPrefix(s, "-")
 	mant, expText, hasExp := strings.Cut(strings.ToLower(body), "e")
 	exp := 0
@@ -120,7 +197,7 @@ func Lookup(v any, path string) (any, bool) {
 	if path == "" || path == "." {
 		return v, true
 	}
-	for _, seg := range strings.Split(path, ".") {
+	for seg := range strings.SplitSeq(path, ".") {
 		switch node := v.(type) {
 		case map[string]any:
 			next, ok := node[seg]

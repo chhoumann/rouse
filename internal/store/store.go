@@ -22,7 +22,8 @@ var ErrNotFound = errors.New("not found")
 
 // Store is a handle on the rouse database. It is safe for concurrent use.
 type Store struct {
-	db *sql.DB
+	db    *sql.DB
+	stmts statements
 	// writeSem serializes in-process writers in Go's FIFO channel wait queue so
 	// concurrent writes (Apply, Claim, PruneHistory) do not starve each other
 	// under SQLite's non-fair busy_timeout backoff. WAL readers do not acquire it.
@@ -95,7 +96,65 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate %s: %w", path, err)
 	}
+	if err := s.prepare(context.Background()); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("prepare %s: %w", path, err)
+	}
 	return s, nil
+}
+
+// statements are the ones every poll, webhook delivery and wake runs. Compiling
+// them costs more than running them, so they are prepared once per connection.
+// SQLite recompiles them itself when the schema or its statistics change.
+type statements struct {
+	cursor, watchState, finishPoll                 *sql.Stmt
+	insertDelivery, countDelivery                  *sql.Stmt
+	snapshot, putSnapshot, touchSnapshot           *sql.Stmt
+	insertEvent, insertOutbox                      *sql.Stmt
+	claimHead, claimRow, claimStream               *sql.Stmt
+	claimedRow, claimedStream, delivered, nextHead *sql.Stmt
+}
+
+func (s *Store) prepare(ctx context.Context) error {
+	for _, p := range []struct {
+		stmt  **sql.Stmt
+		query string
+	}{
+		{&s.stmts.cursor, `SELECT cursor FROM snapshots WHERE stream = ?`},
+		{&s.stmts.watchState, `SELECT status, expires_at FROM watches WHERE id = ?`},
+		{&s.stmts.finishPoll, `UPDATE watches SET last_poll_at = ?, last_error = '', consecutive_failures = 0, error_woken = 0 WHERE id = ? RETURNING status`},
+		{&s.stmts.insertDelivery, `INSERT INTO seen_deliveries (route, delivery_id, seen_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING`},
+		{&s.stmts.countDelivery, `UPDATE webhook_routes SET deliveries = deliveries + 1, last_delivery_at = ? WHERE name = ?`},
+		{&s.stmts.snapshot, `SELECT state, cursor FROM snapshots WHERE stream = ?`},
+		{&s.stmts.putSnapshot, `
+			INSERT INTO snapshots (stream, subject, state, cursor, updated_at) VALUES (?, ?, ?, ?, ?)
+			ON CONFLICT(stream) DO UPDATE SET state = excluded.state, cursor = excluded.cursor, updated_at = excluded.updated_at`},
+		{&s.stmts.touchSnapshot, `UPDATE snapshots SET updated_at = MAX(updated_at, ?) WHERE stream = ?`},
+		{&s.stmts.insertEvent, `
+			INSERT INTO events (stream, subject, watch_id, watch_ref, route, kind, summary, transition, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`},
+		{&s.stmts.insertOutbox, `
+			INSERT INTO outbox (event_id, stream, target, args, webhook, status, next_attempt_at, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`},
+		{&s.stmts.claimHead, claimQuery},
+		{&s.stmts.claimRow, `UPDATE outbox SET status = ?, attempts = attempts + 1 WHERE id = ? AND status = ?`},
+		{&s.stmts.claimStream, `UPDATE outbox INDEXED BY outbox_active_group
+			SET status = ?, attempts = attempts + 1
+			WHERE stream = ? AND target = ? AND ` + activeOutbox + ` AND status = '` + Pending + `'`},
+		{&s.stmts.claimedRow, `SELECT ` + outboxColumns + ` FROM outbox o JOIN events e ON e.id = o.event_id WHERE o.id = ? AND o.status = ?`},
+		{&s.stmts.claimedStream, `SELECT ` + outboxColumns + ` FROM outbox o INDEXED BY outbox_active_group JOIN events e ON e.id = o.event_id
+			WHERE o.stream = ? AND o.target = ? AND o.` + activeOutbox + ` AND o.status = '` + Delivering + `' ORDER BY o.id`},
+		{&s.stmts.delivered, `UPDATE outbox INDEXED BY outbox_active_group
+			SET status = ?, delivered_at = ?, last_error = ''
+			WHERE stream = ? AND target = ? AND ` + activeOutbox + ` AND status = '` + Delivering + `'`},
+		{&s.stmts.nextHead, nextAttemptQuery},
+	} {
+		var err error
+		if *p.stmt, err = s.db.PrepareContext(ctx, p.query); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // SetNow configures the clock sampled inside serialized write transactions

@@ -447,7 +447,7 @@ func (s *Store) ExpireWatches(ctx context.Context, resolve func(Watch) (ExpireRe
 				WebhookTarget: dest.WebhookTarget,
 				Webhook:       dest.Webhook,
 			}
-			if err := insertEvent(ctx, tx, now, u, tr); err != nil {
+			if err := s.insertEvent(ctx, tx, now, u, tr); err != nil {
 				return err
 			}
 			w.Status = Expired
@@ -582,7 +582,7 @@ func (s *Store) RecordPollFailure(ctx context.Context, f PollFailure) (bool, err
 				WebhookTarget: f.WebhookTarget,
 				Webhook:       f.Webhook,
 			}
-			if err := insertEvent(ctx, tx, commitAt, u, tr); err != nil {
+			if err := s.insertEvent(ctx, tx, commitAt, u, tr); err != nil {
 				return err
 			}
 			emitted = true
@@ -652,7 +652,7 @@ func (s *Store) InsertWatchWithBaseline(ctx context.Context, w Watch, observedAt
 					State: map[string]any{},
 					At:    commitAt,
 				}
-				if err := insertEvent(ctx, tx, commitAt, *initial, tr); err != nil {
+				if err := s.insertEvent(ctx, tx, commitAt, *initial, tr); err != nil {
 					return err
 				}
 				out.Transitions = 1
@@ -660,7 +660,7 @@ func (s *Store) InsertWatchWithBaseline(ctx context.Context, w Watch, observedAt
 			return nil
 		}
 		if initial != nil && initial.Eval != nil {
-			if err := applyUpdate(ctx, tx, observedAt, commitAt, *initial, &out); err != nil {
+			if err := s.applyUpdate(ctx, tx, observedAt, commitAt, *initial, &out); err != nil {
 				return err
 			}
 		}

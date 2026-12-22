@@ -1,7 +1,6 @@
 package daemon
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -309,7 +308,10 @@ func topRecent(v any, path string) []any {
 		out = []any{}
 	}
 	slices.SortFunc(out, func(a, b any) int {
-		return cmp.Or(strings.Compare(field(b, path), field(a, path)), strings.Compare(itemID(b), itemID(a)))
+		if c := strings.Compare(field(b, path), field(a, path)); c != 0 {
+			return c
+		}
+		return strings.Compare(itemID(b), itemID(a))
 	})
 	return out[:min(len(out), recentItems)]
 }

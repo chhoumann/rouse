@@ -673,13 +673,13 @@ func TestClaimAndNextAttemptAtUsePartialIndexes(t *testing.T) {
 			{
 				name:       "Claim",
 				query:      claimQuery,
-				args:       pendingHeadsArgs("bot", int64(total+100)),
+				args:       []any{"bot", int64(total + 100)},
 				forbidSort: true,
 			},
 			{
 				name:  "NextAttemptAt",
 				query: nextAttemptQuery,
-				args:  pendingHeadsArgs("bot"),
+				args:  []any{"bot"},
 			},
 		} {
 			plan := explainPlan(t, s, tc.query, tc.args...)
@@ -775,8 +775,8 @@ func TestClaimAndNextAttemptAtResistStaleAnalyzeStats(t *testing.T) {
 		args       []any
 		forbidSort bool
 	}{
-		{name: "Claim", query: claimQuery, args: pendingHeadsArgs("bot", ms(t0)+1000), forbidSort: true},
-		{name: "NextAttemptAt", query: nextAttemptQuery, args: pendingHeadsArgs("bot")},
+		{name: "Claim", query: claimQuery, args: []any{"bot", ms(t0) + 1000}, forbidSort: true},
+		{name: "NextAttemptAt", query: nextAttemptQuery, args: []any{"bot"}},
 	} {
 		plan := explainPlan(t, s, tc.query, tc.args...)
 		joined := strings.Join(plan, "\n")

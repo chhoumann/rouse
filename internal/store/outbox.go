@@ -14,10 +14,6 @@ const (
 	Delivering = "delivering"
 	Delivered  = "delivered"
 	Dead       = "dead"
-	// Folded wakes wait for a watch on their subject to report the change
-	// itself. A poll that succeeds later deletes them. If no watch is left to
-	// make one, they become pending.
-	Folded = "folded"
 )
 
 type OutboxRow struct {

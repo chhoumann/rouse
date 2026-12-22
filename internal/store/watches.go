@@ -88,6 +88,9 @@ func (s *Store) Reconcile(ctx context.Context, routes []string, watches []Watch,
 		if _, err := tx.ExecContext(ctx, `DELETE FROM seen_deliveries WHERE route NOT IN (SELECT value FROM json_each(?))`, string(keep)); err != nil {
 			return err
 		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM folds WHERE route NOT IN (SELECT value FROM json_each(?))`, string(keep)); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `
 			DELETE FROM snapshots
 			WHERE stream LIKE '["route",%'
@@ -155,7 +158,7 @@ func (s *Store) Reconcile(ctx context.Context, routes []string, watches []Watch,
 				return err
 			}
 		}
-		return releaseFolded(ctx, tx, now)
+		return s.releaseFolds(ctx, tx, now)
 	})
 }
 
@@ -257,7 +260,7 @@ func (s *Store) DeleteWatch(ctx context.Context, id string) error {
 		if err := deleteWatch(ctx, tx, id); err != nil {
 			return err
 		}
-		return releaseFolded(ctx, tx, s.now())
+		return s.releaseFolds(ctx, tx, s.now())
 	})
 }
 
@@ -292,7 +295,7 @@ func (s *Store) DeleteWatchesByRef(ctx context.Context, ref string) ([]string, e
 				return err
 			}
 		}
-		return releaseFolded(ctx, tx, s.now())
+		return s.releaseFolds(ctx, tx, s.now())
 	})
 	return ids, err
 }
@@ -459,7 +462,7 @@ func (s *Store) ExpireWatches(ctx context.Context, resolve func(Watch) (ExpireRe
 				WebhookTarget: dest.WebhookTarget,
 				Webhook:       dest.Webhook,
 			}
-			if err := s.insertEvent(ctx, tx, now, u, tr, Pending); err != nil {
+			if err := s.insertEvent(ctx, tx, now, u, tr); err != nil {
 				return err
 			}
 			w.Status = Expired
@@ -468,7 +471,7 @@ func (s *Store) ExpireWatches(ctx context.Context, resolve func(Watch) (ExpireRe
 		if len(expired) == 0 {
 			return nil
 		}
-		return releaseFolded(ctx, tx, now)
+		return s.releaseFolds(ctx, tx, now)
 	})
 	return expired, err
 }
@@ -486,7 +489,7 @@ func (s *Store) RecordPoll(ctx context.Context, id string, started, after time.T
 			ms(started), ms(after), ms(after), truncate(errMsg), id, ms(commitAt)); err != nil {
 			return err
 		}
-		return releaseFolded(ctx, tx, commitAt)
+		return s.releaseFolds(ctx, tx, commitAt)
 	})
 }
 
@@ -594,12 +597,12 @@ func (s *Store) RecordPollFailure(ctx context.Context, f PollFailure) (bool, err
 				WebhookTarget: f.WebhookTarget,
 				Webhook:       f.Webhook,
 			}
-			if err := s.insertEvent(ctx, tx, commitAt, u, tr, Pending); err != nil {
+			if err := s.insertEvent(ctx, tx, commitAt, u, tr); err != nil {
 				return err
 			}
 			emitted = true
 		}
-		return releaseFolded(ctx, tx, commitAt)
+		return s.releaseFolds(ctx, tx, commitAt)
 	})
 	if err != nil {
 		return false, err
@@ -665,7 +668,7 @@ func (s *Store) InsertWatchWithBaseline(ctx context.Context, w Watch, observedAt
 					State: map[string]any{},
 					At:    commitAt,
 				}
-				if err := s.insertEvent(ctx, tx, commitAt, *initial, tr, Pending); err != nil {
+				if err := s.insertEvent(ctx, tx, commitAt, *initial, tr); err != nil {
 					return err
 				}
 				out.Transitions = 1

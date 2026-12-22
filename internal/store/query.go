@@ -74,6 +74,7 @@ type Counts struct {
 	Watches map[string]int
 	Outbox  map[string]int
 	Events  int
+	Folds   int
 }
 
 func (s *Store) Counts(ctx context.Context) (Counts, error) {
@@ -97,7 +98,7 @@ func (s *Store) Counts(ctx context.Context) (Counts, error) {
 			return c, err
 		}
 	}
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM events`).Scan(&c.Events)
+	err := s.db.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM events), (SELECT COUNT(*) FROM folds)`).Scan(&c.Events, &c.Folds)
 	return c, err
 }
 
@@ -143,7 +144,8 @@ type PruneStats struct {
 //   - retired API watches (completed or expired, never config watches) with no
 //     pending or delivering outbox rows, together with their snapshots;
 //   - dead snapshots for retired config watches, orphaned watch snapshots, and
-//     idle webhook route snapshots with no pending or delivering outbox rows.
+//     idle webhook route snapshots with no pending or delivering outbox rows
+//     and no folded delivery waiting.
 //
 // Delivered outbox rows age from delivered_at (falling back to MAX(created_at,
 // next_attempt_at)) and dead rows age from MAX(created_at, next_attempt_at) so
@@ -338,6 +340,7 @@ func (s *Store) PruneHistory(ctx context.Context, cutoff time.Time) (PruneStats,
 					  AND json_valid(s.stream)
 					  AND json_extract(s.stream, '$[0]') = 'route'
 					  AND s.updated_at < ?
+					  AND NOT EXISTS (SELECT 1 FROM folds f WHERE f.route = json_extract(s.stream, '$[1]') AND f.subject = s.subject)
 					  AND NOT EXISTS (
 					        SELECT 1 FROM outbox o INDEXED BY outbox_active_group
 					        WHERE o.stream = s.stream AND o.`+activeOutbox+`

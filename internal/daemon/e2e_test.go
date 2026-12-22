@@ -793,8 +793,8 @@ routes:
 		t.Fatalf("nudge: %d %v", code, out)
 	}
 	close(release)
-	eventually(t, "the change seen by a second poll", func() bool { return len(h.events(w.Subject)) == 2 })
-	wantEvents(t, h.events(w.Subject), "initial: "+w.Subject+": first observation", "substantive: "+w.Subject+": s A -> B")
+	eventually(t, "the change seen by a second poll", func() bool { return len(h.events(w.Subject)) == 1 })
+	wantEvents(t, h.events(w.Subject), "substantive: "+w.Subject+": s A -> B")
 }
 
 func TestDeletedWatchDropsItsPoller(t *testing.T) {

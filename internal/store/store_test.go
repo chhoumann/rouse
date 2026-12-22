@@ -179,9 +179,67 @@ func TestFoldNudgesWatchesOnTheSubject(t *testing.T) {
 	if due, _ := s.ClaimDuePolls(ctx, t0); len(due) != 1 {
 		t.Fatal("the nudged watch is not due")
 	}
-	u.Subject, u.Stream = "acme/app#2", "route:gh:acme/app#2"
+	u.Subject = "acme/app#2"
 	if got, _ := s.Apply(ctx, t0, Batch{Updates: []Update{u}}); got.Transitions != 1 {
 		t.Fatalf("fold with no watch on the subject: %+v", got)
+	}
+}
+
+func unfoldBot(route, subject string, obs transition.Observation, at time.Time) Update {
+	u := observe(RouteStream(route, subject), obs, "bot")
+	u.Subject, u.Route, u.Observation = subject, route, obs
+	return u
+}
+
+// A poll holds on to the last fold it covers while another drops that fold. The
+// next fold must not take over its id.
+func TestFoldIDsAreNotReused(t *testing.T) {
+	s := open(t, tempDB(t))
+	insert(t, s, Watch{ID: "w1", Subject: "x", Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Hour, NextPollAt: t0, CreatedAt: t0})
+	fold := unfoldBot("r", "x", transition.Observation{"v": 1}, t0)
+	fold.Fold = true
+	for _, want := range []int64{1, 2} {
+		if _, err := s.Apply(ctx, t0, Batch{Updates: []Update{fold}}); err != nil {
+			t.Fatal(err)
+		}
+		if id, err := s.LastFold(ctx); err != nil || id != want {
+			t.Fatalf("fold id %d (err %v), want %d", id, err, want)
+		}
+		if _, err := s.Apply(ctx, t0, Batch{Poll: "w1", Folded: want}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A waiting delivery still has to be compared with the route's last state.
+func TestPruneKeepsTheSnapshotOfAWaitingFold(t *testing.T) {
+	s := open(t, tempDB(t))
+	for _, subject := range []string{"x", "idle"} {
+		if _, err := s.Apply(ctx, t0, Batch{Updates: []Update{unfoldBot("r", subject, transition.Observation{"v": 1}, t0)}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c, err := s.Claim(ctx, "bot", t0, false)
+	for ; err == nil && c != nil; c, err = s.Claim(ctx, "bot", t0, false) {
+		if err := s.Delivered(ctx, c, t0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	insert(t, s, Watch{ID: "w1", Subject: "x", Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Hour, NextPollAt: t0, CreatedAt: t0})
+	fold := unfoldBot("r", "x", transition.Observation{"v": 2}, t0)
+	fold.Fold = true
+	if _, err := s.Apply(ctx, t0, Batch{Updates: []Update{fold}}); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := s.PruneHistory(ctx, t0.Add(time.Hour)); err != nil || st.Snapshots != 1 {
+		t.Fatalf("pruned %+v (err %v), want only the idle snapshot gone", st, err)
+	}
+	var left string
+	if err := s.db.QueryRow(`SELECT subject FROM snapshots`).Scan(&left); err != nil || left != "x" {
+		t.Fatalf("kept the snapshot of %q (err %v), want x", left, err)
 	}
 }
 
@@ -204,43 +262,46 @@ func TestInsertWatchWithADeadlineInTheSameMillisecond(t *testing.T) {
 	}
 }
 
-// A folded wake waits only for a poll that can still report its change.
-func TestFoldedWakes(t *testing.T) {
+// A folded delivery waits only for a poll that can still report its change.
+func TestFolds(t *testing.T) {
 	at := func(n int) time.Time { return t0.Add(time.Duration(n) * time.Second) }
 	backoff := func(time.Duration, int) time.Duration { return time.Hour }
 	for name, tc := range map[string]struct {
 		poll func(s *Store) error
-		want string // the wake's status afterwards, "" once deleted
+		want string
 	}{
-		"a poll started later succeeds": {want: "", poll: func(s *Store) error {
-			_, err := s.Apply(ctx, at(3), Batch{Poll: "w1", PollStarted: at(2)})
+		"a poll started later succeeds": {want: "dropped", poll: func(s *Store) error {
+			_, err := s.Apply(ctx, at(3), Batch{Poll: "w1", Folded: 1})
 			return err
 		}},
-		"a poll started earlier succeeds": {want: Folded, poll: func(s *Store) error {
-			_, err := s.Apply(ctx, at(3), Batch{Poll: "w1", PollStarted: t0})
+		"a poll started earlier succeeds": {want: "waiting", poll: func(s *Store) error {
+			_, err := s.Apply(ctx, at(3), Batch{Poll: "w1"})
 			return err
 		}},
-		"a poll started earlier completes the watch": {want: Pending, poll: func(s *Store) error {
+		"a poll started earlier completes the watch": {want: "evaluated", poll: func(s *Store) error {
 			done := observe(WatchStream("w1"), transition.Observation{"v": 0})
 			done.WatchID, done.Eval = "w1", func(transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
 				return transition.Snapshot{Completed: true}, nil, nil
 			}
-			_, err := s.Apply(ctx, at(3), Batch{Poll: "w1", PollStarted: t0, Updates: []Update{done}})
+			_, err := s.Apply(ctx, at(3), Batch{Poll: "w1", Updates: []Update{done}})
 			return err
 		}},
-		"another subject's watch polls": {want: Folded, poll: func(s *Store) error {
-			_, err := s.Apply(ctx, at(3), Batch{Poll: "other", PollStarted: at(2)})
+		"another subject's watch polls": {want: "waiting", poll: func(s *Store) error {
+			_, err := s.Apply(ctx, at(3), Batch{Poll: "other", Folded: 1})
 			return err
 		}},
-		"a poll fails in passing": {want: Folded, poll: func(s *Store) error {
+		"the route leaves the config": {want: "dropped", poll: func(s *Store) error {
+			return s.Reconcile(ctx, nil, nil, at(3))
+		}},
+		"a poll fails in passing": {want: "waiting", poll: func(s *Store) error {
 			_, err := s.RecordPollFailure(ctx, PollFailure{WatchID: "w1", Started: at(2), Threshold: 5, Backoff: backoff})
 			return err
 		}},
-		"the watch backs off": {want: Pending, poll: func(s *Store) error {
+		"the watch backs off": {want: "evaluated", poll: func(s *Store) error {
 			_, err := s.RecordPollFailure(ctx, PollFailure{WatchID: "w1", Started: at(2), Permanent: true, Backoff: backoff})
 			return err
 		}},
-		"the upstream asks to wait": {want: Pending, poll: func(s *Store) error {
+		"the upstream asks to wait": {want: "evaluated", poll: func(s *Store) error {
 			return s.RecordPoll(ctx, "w1", at(2), at(3600), "rate limited")
 		}},
 	} {
@@ -250,10 +311,14 @@ func TestFoldedWakes(t *testing.T) {
 			for id, subject := range map[string]string{"w1": "x", "other": "y"} {
 				insert(t, s, Watch{ID: id, Subject: subject, Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Hour, NextPollAt: t0, CreatedAt: t0})
 			}
-			fold := observe(RouteStream("r", "x"), transition.Observation{"v": 1}, "bot")
-			fold.Subject, fold.Route, fold.Fold = "x", "r", true
+			fold := unfoldBot("r", "x", transition.Observation{"v": 1}, at(1))
+			fold.Fold = true
+			s.Unfold = unfoldBot
 			if got, err := s.Apply(ctx, at(1), Batch{Updates: []Update{fold}}); err != nil || got.Nudged != 1 || got.Transitions != 0 {
 				t.Fatalf("fold: %+v %v", got, err)
+			}
+			if last, err := s.LastFold(ctx); err != nil || last != 1 {
+				t.Fatalf("last fold %d (err %v), want 1", last, err)
 			}
 			if err := tc.poll(s); err != nil {
 				t.Fatal(err)
@@ -262,12 +327,13 @@ func TestFoldedWakes(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got := ""
-			if len(rows) > 0 {
-				got = rows[0].Status
+			c, err := s.Counts(ctx)
+			if err != nil {
+				t.Fatal(err)
 			}
-			if got != tc.want || len(rows) > 1 {
-				t.Fatalf("the folded wake is %q in %+v, want %q", got, rows, tc.want)
+			got := map[[2]int]string{{1, 0}: "waiting", {0, 1}: "evaluated", {0, 0}: "dropped"}[[2]int{c.Folds, len(rows)}]
+			if got != tc.want {
+				t.Fatalf("%d folds and %d wakes, want the delivery %s", c.Folds, len(rows), tc.want)
 			}
 		})
 	}
@@ -902,6 +968,54 @@ func TestRecordPollFailurePermanentTransientAndRecovery(t *testing.T) {
 	evs, _ = s.Events(ctx, "http.json:http://x", 10)
 	if len(evs) != 1 || evs[0].Kind != string(transition.Error) {
 		t.Fatalf("transient events = %+v, want 1 error event", evs)
+	}
+}
+
+// Version 7 kept a rate limit or backoff only in next_poll_at. A fold must not
+// cut one short after the upgrade.
+func TestMigrationKeepsV7Holds(t *testing.T) {
+	path := tempDB(t)
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := raw.Exec(query, args...); err != nil {
+			raw.Close()
+			t.Fatal(err)
+		}
+	}
+	for _, m := range migrations[:7] {
+		exec(m)
+	}
+	exec(`PRAGMA user_version = 7`)
+	// What version 7 leaves after each poll, with the next one an hour away.
+	next := t0.Add(time.Hour)
+	for _, w := range []struct {
+		id, lastErr     string
+		failures, woken int
+	}{
+		{id: "healthy"},
+		{id: "transient", lastErr: "GET http://x: 502 bad gateway", failures: 2},
+		{id: "limited", lastErr: "rate limited until 2026-06-01T13:00:00Z"},
+		{id: "limited in an outage", lastErr: "rate limited until 2026-06-01T13:00:00Z", failures: 2},
+		{id: "backing off", lastErr: "GET http://x: 404 not found", failures: 1, woken: 1},
+	} {
+		exec(`INSERT INTO watches (id, subject, spec, origin, status, interval_ms, next_poll_at, last_poll_at, last_error, consecutive_failures, error_woken, created_at)
+			VALUES (?, ?, '{}', 'api', 'active', 3600000, ?, ?, ?, ?, ?, ?)`, w.id, w.id, ms(next), ms(t0), w.lastErr, w.failures, w.woken, ms(t0))
+	}
+	raw.Close()
+
+	s := open(t, path)
+	s.SetNow(func() time.Time { return t0 })
+	for id, want := range map[string]int{"healthy": 1, "transient": 1, "limited": 0, "limited in an outage": 0, "backing off": 0} {
+		fold := observe(RouteStream("r", id), transition.Observation{"v": 1}, "bot")
+		fold.Subject, fold.Route, fold.Fold = id, "r", true
+		got, err := s.Apply(ctx, t0, Batch{Updates: []Update{fold}})
+		if err != nil || got.Nudged != want {
+			t.Errorf("%s: a fold nudged %d watches (err %v), want %d", id, got.Nudged, err, want)
+		}
 	}
 }
 

@@ -231,6 +231,7 @@ func New(cfg Config, opts Options) (*Daemon, error) {
 		return nil, err
 	}
 	d.store.SetNow(d.now)
+	d.store.Unfold = d.routeUpdate
 	if err := d.store.Reconcile(context.Background(), routeNames, watches, d.now()); err != nil {
 		d.Close()
 		return nil, err
@@ -790,19 +791,7 @@ func (d *Daemon) pollLoop(ctx context.Context) {
 			d.log.Error("claim polls", "err", err)
 		}
 		for _, w := range due {
-			d.mu.Lock()
-			p := d.pollers[w.ID]
-			if p == nil {
-				p = &poller{}
-				d.pollers[w.ID] = p
-			}
-			start := !p.polling
-			p.polling, p.rerun = true, p.rerun || !start
-			d.mu.Unlock()
-			if start {
-				d.polls.Add(1)
-				go d.poll(ctx, w, p)
-			}
+			d.startPoll(ctx, w)
 		}
 		wait := time.Hour
 		now := d.now()
@@ -822,6 +811,24 @@ func (d *Daemon) pollLoop(ctx context.Context) {
 		}
 		timer.Stop()
 	}
+}
+
+// startPoll polls a claimed watch, after the poll it already has running if any.
+func (d *Daemon) startPoll(ctx context.Context, w store.Watch) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	p := d.pollers[w.ID]
+	if p == nil {
+		p = &poller{}
+		d.pollers[w.ID] = p
+	}
+	if p.polling {
+		p.rerun = true
+		return
+	}
+	p.polling = true
+	d.polls.Add(1)
+	go d.poll(ctx, w, p)
 }
 
 func (d *Daemon) expireDueWatches(ctx context.Context) {
@@ -871,7 +878,7 @@ func (d *Daemon) poll(ctx context.Context, w store.Watch, p *poller) {
 		d.mu.Unlock()
 		if !again {
 			d.dropRetired(ctx, w.ID)
-			d.outbox.Notify() // Retiring or holding a watch releases its folded wakes.
+			d.outbox.Notify() // Retiring or holding a watch releases its folds.
 		}
 		if !rerun {
 			return
@@ -958,6 +965,11 @@ func (d *Daemon) pollOnce(ctx context.Context, w store.Watch, p *poller) bool {
 		d.recordPollFailure(ctx, w, spec, started, err, false)
 		return false
 	}
+	folded, err := d.store.LastFold(ctx)
+	if err != nil {
+		d.recordPollFailure(ctx, w, spec, started, err, false)
+		return false
+	}
 	obs, nextCursor, changed, cache, err := d.pollWatch(ctx, k, p.cache, cursor, spec)
 	if err != nil {
 		var limited *source.RateLimitError
@@ -969,7 +981,7 @@ func (d *Daemon) pollOnce(ctx context.Context, w store.Watch, p *poller) bool {
 		return false
 	}
 	observed := d.now()
-	batch := store.Batch{Poll: w.ID, PollStarted: started}
+	batch := store.Batch{Poll: w.ID, PollStarted: started, Folded: folded}
 	if changed {
 		targets, webhookTarget, webhook, err := watchDelivery(spec)
 		if err != nil {
@@ -1042,6 +1054,9 @@ func (d *Daemon) recordRateLimit(ctx context.Context, w store.Watch, started, af
 		return
 	}
 	d.log.Warn("poll failed", "watch", w.ID, "subject", w.Subject, "err", pollErr)
+	if after.IsZero() { // The upstream did not say how long.
+		after = d.now().Add(w.Interval)
+	}
 	if err := d.store.RecordPoll(ctx, w.ID, started, after, pollErr.Error()); err != nil && ctx.Err() == nil {
 		d.log.Error("record poll", "watch", w.ID, "err", err)
 	}

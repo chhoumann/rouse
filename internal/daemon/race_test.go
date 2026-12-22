@@ -9,7 +9,6 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/chhoumann/rouse/internal/api"
 	"github.com/chhoumann/rouse/internal/store"
@@ -128,7 +127,8 @@ func TestFoldLeavesAHeldWatchAlone(t *testing.T) {
 			w.Header().Set("Retry-After", "3600")
 			w.WriteHeader(http.StatusTooManyRequests)
 		},
-		"backing off": func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNotFound) },
+		"rate limited for no stated time": func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusTooManyRequests) },
+		"backing off":                     func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNotFound) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			src, bot := newFoldSource(t), newWakeRecorder(t)
@@ -189,56 +189,36 @@ func (h *harness) exec(query string, args ...any) {
 	}
 }
 
-// The poll loop holds a claim on a watch whose earlier poll is still running
+// The poll loop may hold a claim on a watch whose earlier poll is still running
 // when the watch is unwatched. The claim must not start a second poll.
 func TestUnwatchDuringAPollKeepsPollsSerial(t *testing.T) {
 	src, bot := newFoldSource(t), newWakeRecorder(t)
 	h := start(t, fmt.Sprintf(foldRoute, bot.srv.URL))
 	w := h.watch(src.spec("1h"))
-	// The loop files claimed watches in due order, taking d.mu for each. The
-	// unwatch, queued on d.mu since before, gets in ahead of the last one.
-	filler := newFoldSource(t)
-	const fillers = 200
-	for range fillers {
-		h.watch(filler.spec("1h"))
-	}
-	var inFlight, most atomic.Int32
 	arrived, release := make(chan struct{}, 2), make(chan struct{})
 	src.set(func(w http.ResponseWriter, r *http.Request) {
-		most.Store(max(most.Load(), inFlight.Add(1)))
-		defer inFlight.Add(-1)
 		arrived <- struct{}{}
 		<-release
 		fmt.Fprint(w, `{"s":"open"}`)
 	})
 	h.makeDue(w.ID)
 	<-arrived
-
-	h.d.mu.Lock()
-	h.exec(`UPDATE watches SET next_poll_at = CASE id WHEN ? THEN 2 ELSE 1 END`, w.ID)
-	signal(h.d.pollWake)
-	eventually(t, "the loop to claim every watch", func() bool { return h.get(w.ID).NextPollAt.Year() > 1970 })
-	unwatched := make(chan error, 1)
-	go func() { unwatched <- h.client.DeleteWatch(context.Background(), w.ID) }()
-	eventually(t, "the unwatch to commit", func() bool {
-		_, err := h.d.store.Watch(context.Background(), w.ID)
-		return err == store.ErrNotFound
-	})
-	time.Sleep(5 * time.Millisecond) // Let it queue on d.mu.
-	h.d.mu.Unlock()
-	if err := <-unwatched; err != nil {
+	claimed, err := h.d.store.Watch(context.Background(), w.ID)
+	if err != nil {
 		t.Fatal(err)
 	}
-	eventually(t, "the loop to file every claim", func() bool { return filler.gets.Load() == 2*fillers })
-	select {
-	case <-arrived:
-	case <-time.After(200 * time.Millisecond):
+	if err := h.client.DeleteWatch(context.Background(), w.ID); err != nil {
+		t.Fatal(err)
 	}
+	h.d.startPoll(context.Background(), claimed) // The loop's next step.
 	close(release)
-	if n := most.Load(); n != 1 {
-		t.Fatalf("%d polls of one watch ran at once", n)
+	h.d.polls.Wait()
+	if n := src.gets.Load(); n != 2 { // The baseline and the poll that was running.
+		t.Fatalf("the source got %d requests, want 2: the claim started a second poll", n)
 	}
-	eventually(t, "the unwatched watch's poller to go", func() bool { return !h.hasPoller(w.ID) })
+	if h.hasPoller(w.ID) {
+		t.Fatal("the unwatched watch kept its poller")
+	}
 }
 
 // A config watch whose lifetime is extended after it ran out watches again,

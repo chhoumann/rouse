@@ -25,6 +25,9 @@ type Batch struct {
 	// PollStarted, when non-zero, is recorded as watches.last_poll_at while now
 	// timestamps the resulting snapshot, event, and outbox rows.
 	PollStarted time.Time
+	// Folded is LastFold from before the poll's request. The poll reports the
+	// changes behind the deliveries folded up to it.
+	Folded int64
 }
 
 type Update struct {
@@ -33,10 +36,11 @@ type Update struct {
 	WatchID  string // set for watches; the update is dropped if the watch is no longer active or has expired
 	WatchRef string // external correlation key (--ref) carried into events and outbound envelopes
 	Route    string
-	// Fold makes the watches on Subject poll now, and holds this update's wakes
-	// back as Folded. With no watch that may poll now, the update evaluates as
-	// usual.
+	// Fold makes the watches on Subject poll now and report the change. The
+	// Observation is kept until one has. With no watch that may poll now, the
+	// update evaluates as usual, after any kept before it.
 	Fold          bool
+	Observation   transition.Observation // what Eval compares; needed only to Fold
 	Targets       []string
 	Args          map[string]string
 	WebhookTarget string          // target name in Targets that receives Webhook JSON
@@ -107,10 +111,10 @@ func (s *Store) Apply(ctx context.Context, now time.Time, b Batch) (Applied, err
 			return err
 		}
 		out.Active = status == Active
-		if _, err := tx.StmtContext(ctx, s.stmts.dropFolded).ExecContext(ctx, ms(lastPoll), b.Poll); err != nil || out.Active {
+		if _, err := tx.StmtContext(ctx, s.stmts.dropFolds).ExecContext(ctx, b.Folded, b.Poll); err != nil || out.Active {
 			return err
 		}
-		return releaseFolded(ctx, tx, commitAt)
+		return s.releaseFolds(ctx, tx, commitAt)
 	})
 	if err != nil {
 		return Applied{}, err
@@ -139,16 +143,50 @@ func (s *Store) Cursor(ctx context.Context, stream string) (json.RawMessage, err
 // current time twice.
 const mayPoll = `status = '` + Active + `' AND (expires_at = 0 OR expires_at > ?) AND hold_until <= ?`
 
-// releaseFolded queues the folded wakes that no watch is left to report. Call
-// it in every transaction that retires or holds a watch.
-func releaseFolded(ctx context.Context, tx *sql.Tx, now time.Time) error {
-	_, err := tx.ExecContext(ctx, `
-		UPDATE outbox INDEXED BY outbox_status SET status = '`+Pending+`', next_attempt_at = ?
-		WHERE status = '`+Folded+`' AND NOT EXISTS (
-			SELECT 1 FROM watches
-			WHERE subject = (SELECT subject FROM events WHERE id = outbox.event_id) AND `+mayPoll+`)`,
-		ms(now), ms(now), ms(now))
-	return err
+// LastFold identifies the newest folded delivery, or is 0 without one.
+func (s *Store) LastFold(ctx context.Context) (id int64, err error) {
+	err = s.stmts.lastFold.QueryRowContext(ctx).Scan(&id)
+	return id, err
+}
+
+// releaseFolds evaluates, in order, the folded deliveries that no watch is left
+// to report. Every transaction that retires or holds a watch needs it.
+func (s *Store) releaseFolds(ctx context.Context, tx *sql.Tx, now time.Time) error {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, route, subject, observation, folded_at FROM folds
+		WHERE NOT EXISTS (SELECT 1 FROM watches WHERE subject = folds.subject AND `+mayPoll+`)
+		ORDER BY id`, ms(now), ms(now))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var ids []int64
+	var updates []Update
+	for rows.Next() {
+		var id, at int64
+		var route, subject, raw string
+		if err := rows.Scan(&id, &route, &subject, &raw, &at); err != nil {
+			return err
+		}
+		var obs transition.Observation
+		if err := transition.Decode([]byte(raw), &obs); err != nil {
+			return err
+		}
+		ids = append(ids, id)
+		updates = append(updates, s.Unfold(route, subject, obs, fromMS(at)))
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for i, u := range updates {
+		if err := s.applyUpdate(ctx, tx, now, now, u, &Applied{}); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM folds WHERE id = ?`, ids[i]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // watchActiveAndUnexpired reports whether watch id exists, is active, and has
@@ -173,7 +211,6 @@ func (s *Store) watchActiveAndUnexpired(ctx context.Context, tx *sql.Tx, id stri
 }
 
 func (s *Store) applyUpdate(ctx context.Context, tx *sql.Tx, now, commitAt time.Time, u Update, out *Applied) error {
-	status := Pending
 	if u.Fold {
 		res, err := tx.ExecContext(ctx, `UPDATE watches SET next_poll_at = ? WHERE subject = ? AND `+mayPoll, ms(now), u.Subject, ms(commitAt), ms(commitAt))
 		if err != nil {
@@ -181,7 +218,15 @@ func (s *Store) applyUpdate(ctx context.Context, tx *sql.Tx, now, commitAt time.
 		}
 		if n, _ := res.RowsAffected(); n > 0 {
 			out.Nudged += int(n)
-			status = Folded
+			raw, err := transition.Canonical(u.Observation)
+			if err != nil {
+				return err
+			}
+			_, err = tx.ExecContext(ctx, `INSERT INTO folds (route, subject, observation, folded_at) VALUES (?, ?, ?, ?)`, u.Route, u.Subject, string(raw), ms(now))
+			return err
+		}
+		if err := s.releaseFolds(ctx, tx, commitAt); err != nil {
+			return err
 		}
 	}
 	if u.WatchID != "" {
@@ -238,12 +283,10 @@ func (s *Store) applyUpdate(ctx context.Context, tx *sql.Tx, now, commitAt time.
 	}
 
 	if t != nil {
-		if err := s.insertEvent(ctx, tx, now, u, t, status); err != nil {
+		if err := s.insertEvent(ctx, tx, now, u, t); err != nil {
 			return err
 		}
-		if status == Pending {
-			out.Transitions++
-		}
+		out.Transitions++
 	}
 	if next.Completed && u.WatchID != "" {
 		if _, err := tx.ExecContext(ctx, `UPDATE watches SET status = ? WHERE id = ?`, Completed, u.WatchID); err != nil {
@@ -253,7 +296,7 @@ func (s *Store) applyUpdate(ctx context.Context, tx *sql.Tx, now, commitAt time.
 	return nil
 }
 
-func (s *Store) insertEvent(ctx context.Context, tx *sql.Tx, now time.Time, u Update, t *transition.Transition, status string) error {
+func (s *Store) insertEvent(ctx context.Context, tx *sql.Tx, now time.Time, u Update, t *transition.Transition) error {
 	body, err := transition.Canonical(t)
 	if err != nil {
 		return err
@@ -279,7 +322,7 @@ func (s *Store) insertEvent(ctx context.Context, tx *sql.Tx, now time.Time, u Up
 			webhook = string(u.Webhook)
 		}
 		if _, err := tx.StmtContext(ctx, s.stmts.insertOutbox).ExecContext(ctx,
-			eventID, u.Stream, target, string(args), webhook, status, ms(now), ms(now)); err != nil {
+			eventID, u.Stream, target, string(args), webhook, Pending, ms(now), ms(now)); err != nil {
 			return err
 		}
 	}

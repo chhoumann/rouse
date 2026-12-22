@@ -1,4 +1,8 @@
-# RouseCore TLA+ spec
+# TLA+ specs
+
+Two modules cover rouse. `RouseCore` checks what each observation does to the wake budget, the dedupe table and several targets at once, with each evaluation as one step. `RouseWatch` follows one watch and one target, and splits polling and delivery into the steps the code commits separately, so that expiry, `unwatch`, a shutdown or a crash can land between them. Each `.spock` file mirrors its `.tla` module.
+
+## RouseCore
 
 `RouseCore.tla` models one subject and multiple targets: the transition engine with its substantive-reset noisy-wake budget and completion, the lease-free transactional outbox with concurrent per-target workers, and webhook dedupe. Polls read the live state. Webhook deliveries carry the state at send time and may arrive any number of times. A delivery has an ID or none. A remembered ID is evaluated once, and IDs expire after the dedupe TTL. A delivery without an ID is evaluated every time, against the stored snapshot. Each evaluation commits snapshot, seen delivery ID, audit event and per-target outbox rows in one step, the way `store.Apply` does in one SQLite transaction. An emit gate (`emit_when`, `suppress_when`) may close on any evaluation. A substantive change resets the noisy budget even when the gate keeps it silent. Each target runs its own concurrent worker: coalescing targets claim every pending row at once, while non-coalescing targets claim only the oldest pending row (FIFO). Single-process ownership (`flock`) eliminates leases: a delivery can fail and retry or go dead, and a daemon crash/restart resets all `delivering` rows across all targets back to `pending` before workers resume.
 
@@ -10,6 +14,8 @@ Checked properties:
 |---|---|---|
 | `NoWakeOnUnchangedState` | invariant | every wake after the baseline is a real change, of the kind it claims; a change that completes is substantive |
 | `NoisyWakesBounded` | invariant | noisy wakes since the last substantive change, woken or silent, never exceed `MaxNoisy` |
+| `BudgetConserved` | invariant | the stored budget counter equals the noisy wakes since the last substantive change, so silent changes never spend it and only a substantive change refunds it |
+| `ChangesWake` | action property | with the gate open, a substantive change always wakes and a noisy one wakes while budget is left; nothing else does |
 | `NoLostTransition` | invariant | every audit event has an outbox row for every target |
 | `FIFOPerTarget` | invariant | delivery preserves FIFO per `(stream, target)` and at most one row is in flight for non-coalescing targets |
 | `DedupWithinTTL` | invariant | a delivery ID is evaluated at most once per TTL window |
@@ -18,23 +24,50 @@ Checked properties:
 | `SettledIsFinal` | action property | a delivered or dead row is never handed out again |
 | `EventuallySettled` | liveness | once the world goes quiet, every wake is delivered or dead |
 
+`RouseCore.cfg` completes the subject on every substantive change. `RouseBudget.cfg` never completes it, so the budget resets and is spent again within one behavior.
+
+## RouseWatch
+
+A poll is claimed and answered in one step and committed in a later one. A delivery is claimed, answered by the target, and recorded in three. An answer may be lost: the target took the wake, but the worker saw an error. A graceful shutdown refunds the attempt it cut short, and a crash does not. An operator may retry a dead or pending row. `RouseWatch.cfg` checks a coalescing target and `RouseWatchFifo.cfg` one that is not.
+
+| Property | Kind | Meaning |
+|---|---|---|
+| `RowPerEvent` | invariant | every wake has its outbox row |
+| `FinalWakeIsLast` | invariant | a watch completes or expires, never both, and no wake follows |
+| `StatusMatchesFinalWake` | invariant | the stored status and the final wake agree |
+| `InFlightIsOwned` | invariant | a row is `delivering` only while a worker holds it |
+| `DeliveredWasAccepted` | invariant | a delivered row was taken by the target |
+| `DuplicatesHaveACause` | invariant | each extra copy of a wake costs a lost answer, a stop or an operator's retry |
+| `DeadSpentItsBudget` | invariant | a dead row used `max_attempts` |
+| `OneErrorWakePerOutage` | invariant | an outage wakes once, at the threshold or on a permanent error |
+| `RetiredIsSilent` | action property | a completed, expired or unwatched watch enqueues nothing more, and `unwatch --ref` leaves retired watches alone |
+| `DeadlineOnlyExpires` | action property | past `expires_at` the only new wake is the expiry, with the last stored state |
+| `ChangesWake` | action property | every change of the snapshot wakes |
+| `WakesAreKept` | action property | the event log only grows, one wake at a time |
+| `ClaimsInOrder` | action property | a claim takes the oldest pending row, or all of them |
+| `SettledIsFinal` | action property | only an operator's retry reopens a dead row, and nothing reopens a delivered one |
+| `EventuallySettled` | liveness | every wake is delivered or dead in the end |
+| `DeadlineRetires` | liveness | a watch past its deadline retires |
+
 ## Run TLC
 
 ```sh
-curl -sSLo tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
-java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers auto -cleanup -config RouseCore.cfg RouseCore.tla
+curl -sSLo tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+for run in RouseCore:RouseCore RouseCore:RouseBudget RouseWatch:RouseWatch RouseWatch:RouseWatchFifo; do
+    java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers auto -cleanup -config "${run#*:}.cfg" "${run%:*}.tla"
+done
 ```
 
-Last run (TLC 2026.12.16, OpenJDK 21, 16 workers, `RouseCore.cfg` as committed):
+Last run (TLC 1.7.4, OpenJDK 21, 3 workers per run, all four at once), with no error found and 0 states left on the queue in each:
 
-```
-Model checking completed. No error has been found.
-11175842 states generated, 1386514 distinct states found, 0 states left on queue.
-The depth of the complete state graph search is 22.
-Finished in 14min 29s
-```
+| Config | Spock model | Distinct states | Depth | Time |
+|---|---|---|---|---|
+| `RouseCore.cfg` | `rouse_core` | 1,466,140 | 22 | 15min 05s |
+| `RouseBudget.cfg` | `budget` | 585,188 | 17 | 5min 08s |
+| `RouseWatch.cfg` | `coalesce` | 298,315 | 34 | 3min 35s |
+| `RouseWatchFifo.cfg` | `fifo` | 225,989 | 37 | 3min 16s |
 
-Each property was also checked against a mutant that breaks it, and TLC reported the violation:
+Each `RouseCore` property was also checked against a mutant that breaks it. TLC reported the violation, or Spock where marked:
 
 | Mutant | Violation |
 |---|---|
@@ -46,11 +79,35 @@ Each property was also checked against a mutant that breaks it, and TLC reported
 | a noisy change past the budget completes silently (with `NoWakeOnUnchangedState` off, which catches it first) | `CompletionWakes` |
 | evaluate after completion | `CompletedIsFinal` |
 | drop fairness for `Deliver` | `EventuallySettled` |
+| a substantive change does not reset the budget (Spock, `budget`) | `BudgetConserved` |
+| a silent noisy change spends the budget (Spock, `budget`) | `BudgetConserved` |
+| a substantive change that does not complete stays silent (Spock, `budget`) | `ChangesWake` |
+| a noisy change within the budget stays silent (Spock, `budget`) | `ChangesWake` |
 
-Raising `MaxChanges`, `MaxFaults`, `MaxExpiries` or `MaxReplays` grows the state space fast.
+The `RouseWatch` mutants ran on Spock:
+
+| Mutant | Violation |
+|---|---|
+| the worker drops a claim whose outcome the database refused | `InFlightIsOwned`, and `EventuallySettled` without it |
+| a poll commits past the deadline | `DeadlineOnlyExpires` |
+| a poll commits on a retired watch | `StatusMatchesFinalWake` |
+| the expiry enqueues no wake | `StatusMatchesFinalWake` |
+| an error wake gets no outbox row | `RowPerEvent` |
+| every failure past the threshold wakes | `OneErrorWakePerOutage` |
+| only a permanent error wakes | `OneErrorWakePerOutage` |
+| a change that does not complete stays silent | `ChangesWake` |
+| a claim takes the newest row | `ClaimsInOrder` |
+| a retry reopens a delivered row | `SettledIsFinal` |
+| a refusal counts as a delivery | `DeliveredWasAccepted` |
+| a row dies on its first refusal | `DeadSpentItsBudget` |
+| drop fairness for `Expire` | `DeadlineRetires` |
+
+Raising any `Max` bound grows the state space fast.
 
 ## Run Spock
 
 ```sh
 ./spec/check-spock.sh
 ```
+
+The script checks all four models and compares their state counts and depths with TLC's. It then drives the real store and outbox worker, logs what SQLite holds after each step, and checks that the specs allow every step. These traces also run under `go test -race ./...` wherever `spock` is on `PATH`, and are skipped elsewhere.

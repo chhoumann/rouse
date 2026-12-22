@@ -43,7 +43,7 @@ type RouteSpec struct {
 //	hmac-sha256  Header holds hex HMAC-SHA256 of the body, after Prefix (such as "sha256=")
 //	bearer       Authorization: Bearer <secret>
 //	header       Header holds the secret itself
-//	none         no check; allowed only when the TCP listener is loopback
+//	none         no credentials; allowed only when the TCP listener is loopback, and refuses browsers
 type Auth struct {
 	Type      string `json:"type"`
 	Header    string `json:"header"`
@@ -153,13 +153,18 @@ func (r *Route) ParseRequest(w http.ResponseWriter, req *http.Request) (Delivery
 }
 
 // authorize checks credentials sent in headers (bearer, header) in constant
-// time, so a bad one is refused before the body is read.
+// time, so a bad one is refused before the body is read. A route without
+// credentials relies on loopback to keep strangers out, but any web page can
+// make the user's browser post there. Browsers send Origin with every POST and
+// webhook senders do not.
 func (r *Route) authorize(h http.Header) error {
 	ok := true
 	switch r.spec.Auth.Type {
 	case "bearer":
 		got, found := strings.CutPrefix(h.Get("Authorization"), "Bearer ")
 		ok = found && subtle.ConstantTimeCompare([]byte(got), r.secret) == 1
+	case "none":
+		ok = h.Get("Origin") == ""
 	case "header":
 		ok = subtle.ConstantTimeCompare([]byte(h.Get(r.spec.Auth.Header)), r.secret) == 1
 	}

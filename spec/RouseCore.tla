@@ -56,12 +56,12 @@ VARIABLES
     evals,     \* evaluations per delivery ID (history)
     expiries,  \* TTL expiries per delivery ID (history)
     lastSub,   \* Len(log) at the last substantive change, woken or silent (history)
-    doneOpen,  \* whether the gate was open when the subject completed (history)
+    lastOpen,  \* whether the gate was open when the snapshot last changed (history)
     changes,
     faults,
     replays
 
-vars == <<world, snap, log, outbox, inbox, seen, evals, expiries, lastSub, doneOpen, changes, faults, replays>>
+vars == <<world, snap, log, outbox, inbox, seen, evals, expiries, lastSub, lastOpen, changes, faults, replays>>
 
 States == [s : SubVals, n : NoisyVals]
 
@@ -75,7 +75,7 @@ Init ==
     /\ evals = [d \in Deliveries |-> 0]
     /\ expiries = [d \in Deliveries |-> 0]
     /\ lastSub = 0
-    /\ doneOpen = FALSE
+    /\ lastOpen = FALSE
     /\ changes = 0
     /\ faults = 0
     /\ replays = 0
@@ -86,7 +86,7 @@ Init ==
 (* subject is substantive, whatever part of the state it touched.          *)
 Store(obs, wakes, done, open) ==
     /\ snap' = [has |-> TRUE, st |-> obs, wakes |-> wakes, done |-> done]
-    /\ doneOpen' = IF done /\ ~snap.done THEN open ELSE doneOpen
+    /\ lastOpen' = open
 
 Emit(kind, obs, wakes, done, open) ==
     /\ Store(obs, wakes, done, open)
@@ -103,14 +103,14 @@ Evaluate(obs) ==
         done == obs.s \in Terminal \/ obs.n \in TerminalNoisy
     IN
     CASE snap.done ->
-            UNCHANGED <<snap, log, outbox, lastSub, doneOpen>>
+            UNCHANGED <<snap, log, outbox, lastSub, lastOpen>>
       [] ~snap.has ->
             /\ IF (EmitInitial \/ done) /\ open
                THEN Emit("initial", obs, 0, done, open)
                ELSE Silent(obs, 0, done, open)
             /\ lastSub' = Len(log')
       [] obs = prev ->
-            UNCHANGED <<snap, log, outbox, lastSub, doneOpen>>
+            UNCHANGED <<snap, log, outbox, lastSub, lastOpen>>
       [] obs.s # prev.s \/ done ->
             /\ IF open THEN Emit("substantive", obs, 0, done, open) ELSE Silent(obs, 0, done, open)
             /\ lastSub' = Len(log')
@@ -124,7 +124,7 @@ Change ==
     /\ changes < MaxChanges
     /\ \E st \in States : st # world /\ world' = st
     /\ changes' = changes + 1
-    /\ UNCHANGED <<snap, log, outbox, inbox, seen, evals, expiries, lastSub, doneOpen, faults, replays>>
+    /\ UNCHANGED <<snap, log, outbox, inbox, seen, evals, expiries, lastSub, lastOpen, faults, replays>>
 
 Poll ==
     /\ Evaluate(world)
@@ -134,7 +134,7 @@ Send ==
     /\ \E d \in (Deliveries \ {m.id : m \in inbox}) \cup {NoID} :
         inbox' = inbox \cup {[id |-> d, st |-> world]}
     /\ inbox' # inbox
-    /\ UNCHANGED <<world, snap, log, outbox, seen, evals, expiries, lastSub, doneOpen, changes, faults, replays>>
+    /\ UNCHANGED <<world, snap, log, outbox, seen, evals, expiries, lastSub, lastOpen, changes, faults, replays>>
 
 (* A delivery may arrive any number of times, in any order. A remembered   *)
 (* ID changes nothing (Redeliver). A new one is recorded and evaluated in  *)
@@ -162,7 +162,7 @@ Expire ==
         /\ expiries[d] < MaxExpiries
         /\ seen' = seen \ {d}
         /\ expiries' = [expiries EXCEPT ![d] = @ + 1]
-        /\ UNCHANGED <<world, snap, log, outbox, inbox, evals, lastSub, doneOpen, changes, faults, replays>>
+        /\ UNCHANGED <<world, snap, log, outbox, inbox, evals, lastSub, lastOpen, changes, faults, replays>>
 
 Mark(seq, from, to) == [i \in DOMAIN seq |-> IF seq[i] = from THEN to ELSE seq[i]]
 
@@ -182,12 +182,12 @@ Claim(t) ==
            IF t \in CoalesceTargets
            THEN Mark(seq, "pending", "delivering")
            ELSE [seq EXCEPT ![PendingHead(seq)] = "delivering"]]
-    /\ UNCHANGED <<world, snap, log, inbox, seen, evals, expiries, lastSub, doneOpen, changes, faults, replays>>
+    /\ UNCHANGED <<world, snap, log, inbox, seen, evals, expiries, lastSub, lastOpen, changes, faults, replays>>
 
 Deliver(t) ==
     /\ \E i \in DOMAIN outbox[t] : outbox[t][i] = "delivering"
     /\ outbox' = [outbox EXCEPT ![t] = Mark(outbox[t], "delivering", "delivered")]
-    /\ UNCHANGED <<world, snap, log, inbox, seen, evals, expiries, lastSub, doneOpen, changes, faults, replays>>
+    /\ UNCHANGED <<world, snap, log, inbox, seen, evals, expiries, lastSub, lastOpen, changes, faults, replays>>
 
 (* The target refused: retry later (pending) or give up (dead). *)
 Fail(t) ==
@@ -196,7 +196,7 @@ Fail(t) ==
     /\ \E to \in {"pending", "dead"} :
            outbox' = [outbox EXCEPT ![t] = Mark(outbox[t], "delivering", to)]
     /\ faults' = faults + 1
-    /\ UNCHANGED <<world, snap, log, inbox, seen, evals, expiries, lastSub, doneOpen, changes, replays>>
+    /\ UNCHANGED <<world, snap, log, inbox, seen, evals, expiries, lastSub, lastOpen, changes, replays>>
 
 (* Single-process ownership (flock) means a crash stops every worker at    *)
 (* once, and startup ResetOrphanedDeliveries returns all delivering rows   *)
@@ -206,7 +206,7 @@ Restart ==
     /\ \E t \in Targets : \E i \in DOMAIN outbox[t] : outbox[t][i] = "delivering"
     /\ outbox' = [t \in Targets |-> Mark(outbox[t], "delivering", "pending")]
     /\ faults' = faults + 1
-    /\ UNCHANGED <<world, snap, log, inbox, seen, evals, expiries, lastSub, doneOpen, changes, replays>>
+    /\ UNCHANGED <<world, snap, log, inbox, seen, evals, expiries, lastSub, lastOpen, changes, replays>>
 
 Next ==
     \/ Change \/ Poll \/ Send \/ Receive \/ Redeliver \/ Expire
@@ -241,6 +241,11 @@ NoWakeOnUnchangedState ==
 NoisyWakesBounded ==
     Cardinality({i \in DOMAIN log : i > lastSub /\ log[i].kind = "noisy"}) <= MaxNoisy
 
+(* The budget counter is exact: only a noisy wake spends it, and only a    *)
+(* substantive change refunds it.                                          *)
+BudgetConserved ==
+    snap.wakes = Cardinality({i \in DOMAIN log : i > lastSub /\ log[i].kind = "noisy"})
+
 (* Every audit event has an outbox row for every target. *)
 NoLostTransition == \A t \in Targets : Len(outbox[t]) = Len(log)
 
@@ -262,7 +267,17 @@ DedupWithinTTL ==
 (* already terminal on its first observation, or completes on a noisy      *)
 (* change past the budget.                                                 *)
 CompletionWakes ==
-    snap.done /\ doneOpen => \E i \in DOMAIN log : log[i].done
+    snap.done /\ lastOpen => \E i \in DOMAIN log : log[i].done
+
+(* A change after the baseline wakes exactly when it should: with the gate *)
+(* open, always if substantive, and within the budget if noisy.            *)
+ChangesWake ==
+    [][snap.has /\ snap' # snap =>
+        LET sub == snap'.st.s # snap.st.s \/ snap'.done
+        IN  log' = IF lastOpen' /\ (sub \/ snap.wakes < MaxNoisy)
+                   THEN Append(log, [kind |-> IF sub THEN "substantive" ELSE "noisy",
+                                     prev |-> snap.st, next |-> snap'.st, done |-> snap'.done])
+                   ELSE log]_vars
 
 (* Nothing is evaluated after completion. *)
 CompletedIsFinal ==

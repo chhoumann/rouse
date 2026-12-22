@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math/rand/v2"
 	"slices"
 	"sync"
@@ -22,7 +23,10 @@ import (
 type Worker struct {
 	Store   *store.Store
 	Targets map[string]*target.Target
-	Now     func() time.Time
+	// CheckInline, when set, vets an inline webhook's URL before each delivery,
+	// given the origin of the watch that queued it.
+	CheckInline func(watchOrigin, url string) error
+	Now         func() time.Time
 	// Backoff after the nth failure is BackoffBase * 2^(n-1), capped at
 	// BackoffMax, with jitter down to half.
 	BackoffBase, BackoffMax time.Duration
@@ -53,19 +57,7 @@ func (w *Worker) log() *slog.Logger {
 }
 
 func (w *Worker) targetNames() []string {
-	names := make([]string, 0, len(w.Targets)+1)
-	hasInline := false
-	for name := range w.Targets {
-		if name == target.InlineWebhookName {
-			hasInline = true
-		}
-		names = append(names, name)
-	}
-	if !hasInline {
-		names = append(names, target.InlineWebhookName)
-	}
-	slices.Sort(names)
-	return names
+	return append(slices.Sorted(maps.Keys(w.Targets)), target.InlineWebhookName)
 }
 
 func (w *Worker) initChansLocked() {
@@ -187,14 +179,13 @@ func (w *Worker) DeliverOne(ctx context.Context, targetName string) (bool, error
 	coalesce := false
 	maxAttempts := target.DefaultMaxAttempts
 	if t != nil {
-		coalesce = t.Coalesce && !isInline
+		coalesce = t.Coalesce
 		maxAttempts = t.MaxAttempts
 	}
 	claim, err := w.Store.Claim(ctx, targetName, w.now(), coalesce)
 	if err != nil || claim == nil {
 		return false, err
 	}
-	recordCtx := context.WithoutCancel(ctx)
 	last := claim.Rows[len(claim.Rows)-1]
 	env, err := envelope(claim.Rows)
 	if err == nil {
@@ -203,7 +194,11 @@ func (w *Worker) DeliverOne(ctx context.Context, targetName string) (bool, error
 				err = errors.New("inline webhook row missing webhook spec")
 			} else {
 				var spec target.WebhookSpec
-				if err = json.Unmarshal(last.Webhook, &spec); err == nil {
+				err = json.Unmarshal(last.Webhook, &spec)
+				if err == nil && w.CheckInline != nil {
+					err = w.CheckInline(last.WatchOrigin, spec.URL)
+				}
+				if err == nil {
 					err = target.DeliverWebhook(ctx, spec, env)
 				}
 			}
@@ -218,7 +213,9 @@ func (w *Worker) DeliverOne(ctx context.Context, targetName string) (bool, error
 	}
 	if err != nil {
 		if ctx.Err() != nil {
-			return true, w.Store.Release(recordCtx, claim, w.now())
+			return true, w.record(ctx, func(ctx context.Context) error {
+				return w.Store.Release(ctx, claim, w.now())
+			})
 		}
 		// A row coalesced into a retrying backlog must not reset its backoff.
 		attempts := 0
@@ -226,10 +223,32 @@ func (w *Worker) DeliverOne(ctx context.Context, targetName string) (bool, error
 			attempts = max(attempts, r.Attempts)
 		}
 		w.log().Warn("delivery failed", "target", targetName, "subject", last.Subject, "event", last.EventID, "attempt", attempts, "err", err)
-		return true, w.Store.Failed(recordCtx, claim, w.now().Add(w.backoff(attempts)), maxAttempts, err.Error())
+		return true, w.record(ctx, func(ctx context.Context) error {
+			return w.Store.Failed(ctx, claim, w.now().Add(w.backoff(attempts)), maxAttempts, err.Error())
+		})
 	}
 	w.log().Info("delivered", "target", targetName, "subject", last.Subject, "event", last.EventID, "count", len(claim.Rows))
-	return true, w.Store.Delivered(recordCtx, claim, w.now())
+	return true, w.record(ctx, func(ctx context.Context) error {
+		return w.Store.Delivered(ctx, claim, w.now())
+	})
+}
+
+// record commits the outcome of a claim, past cancellation of ctx. Claimed
+// rows block their stream until it lands, so a write the database refuses (a
+// full disk, a lock another process holds) is retried until shutdown, after
+// which the next start returns the rows to pending.
+func (w *Worker) record(ctx context.Context, write func(context.Context) error) error {
+	for attempt := 1; ; attempt++ {
+		err := write(context.WithoutCancel(ctx))
+		if err == nil || ctx.Err() != nil {
+			return err
+		}
+		w.log().Error("record delivery outcome", "err", err)
+		select {
+		case <-ctx.Done():
+		case <-time.After(w.backoff(attempt)):
+		}
+	}
 }
 
 func (w *Worker) backoff(attempt int) time.Duration {

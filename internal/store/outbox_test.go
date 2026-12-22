@@ -48,7 +48,7 @@ func TestClaimIsFIFOPerStreamAndIsolatedPerTarget(t *testing.T) {
 
 	c1, _ := s.Claim(ctx, "bot", t0, false)
 	c2, _ := s.Claim(ctx, "bot", t0, false)
-	if c1 == nil || c2 == nil || c1.Rows[0].Stream != "a" || c2.Rows[0].Stream != "b" {
+	if c1 == nil || c2 == nil || c1.Stream != "a" || c2.Stream != "b" {
 		t.Fatalf("claims = %+v, %+v; want a's first row, then b (a's second waits)", c1, c2)
 	}
 	if c3, _ := s.Claim(ctx, "bot", t0, false); c3 != nil {
@@ -230,8 +230,8 @@ func TestOutboxSurvivesCrashes(t *testing.T) {
 					}
 				}
 				last := c.Rows[len(c.Rows)-1]
-				if coalesce && last.EventID != newestEvent[key{last.Stream, tgt}] {
-					t.Fatalf("coalesced delivery for %s ends at event %d, newest is %d", tgt, last.EventID, newestEvent[key{last.Stream, tgt}])
+				if coalesce && last.EventID != newestEvent[key{c.Stream, tgt}] {
+					t.Fatalf("coalesced delivery for %s ends at event %d, newest is %d", tgt, last.EventID, newestEvent[key{c.Stream, tgt}])
 				}
 				switch o {
 				case outcomeDelivered:
@@ -545,7 +545,7 @@ func TestConcurrentClaimsPreserveFIFOAndMutualExclusion(t *testing.T) {
 								time.Sleep(time.Millisecond)
 								continue
 							}
-							k := key{c.Rows[0].Stream, tgt}
+							k := key{c.Stream, tgt}
 							mu.Lock()
 							if inFlight[k] {
 								mu.Unlock()
@@ -673,13 +673,13 @@ func TestClaimAndNextAttemptAtUsePartialIndexes(t *testing.T) {
 			{
 				name:       "Claim",
 				query:      claimQuery,
-				args:       pendingHeadsArgs("bot", int64(total+100)),
+				args:       []any{"bot", int64(total + 100)},
 				forbidSort: true,
 			},
 			{
 				name:  "NextAttemptAt",
 				query: nextAttemptQuery,
-				args:  pendingHeadsArgs("bot"),
+				args:  []any{"bot"},
 			},
 		} {
 			plan := explainPlan(t, s, tc.query, tc.args...)
@@ -775,8 +775,8 @@ func TestClaimAndNextAttemptAtResistStaleAnalyzeStats(t *testing.T) {
 		args       []any
 		forbidSort bool
 	}{
-		{name: "Claim", query: claimQuery, args: pendingHeadsArgs("bot", ms(t0)+1000), forbidSort: true},
-		{name: "NextAttemptAt", query: nextAttemptQuery, args: pendingHeadsArgs("bot")},
+		{name: "Claim", query: claimQuery, args: []any{"bot", ms(t0) + 1000}, forbidSort: true},
+		{name: "NextAttemptAt", query: nextAttemptQuery, args: []any{"bot"}},
 	} {
 		plan := explainPlan(t, s, tc.query, tc.args...)
 		joined := strings.Join(plan, "\n")

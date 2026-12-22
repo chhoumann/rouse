@@ -19,10 +19,10 @@ const (
 type OutboxRow struct {
 	ID            int64
 	EventID       int64
-	Stream        string
 	Subject       string
 	WatchID       string
 	WatchRef      string
+	WatchOrigin   string // "" when the watch was gone before events recorded it
 	Route         string
 	Target        string
 	Args          map[string]string
@@ -37,14 +37,14 @@ type OutboxRow struct {
 	Transition    json.RawMessage
 }
 
-const outboxColumns = `o.id, o.event_id, o.stream, e.subject, e.watch_id, e.watch_ref, e.route, o.target, o.args, o.webhook, o.status,
+const outboxColumns = `o.id, o.event_id, e.subject, e.watch_id, e.watch_ref, e.watch_origin, e.route, o.target, o.args, o.webhook, o.status,
 	o.attempts, o.next_attempt_at, o.last_error, o.created_at, o.delivered_at, e.summary, e.transition`
 
 func scanOutbox(rows *sql.Rows) (OutboxRow, error) {
 	var r OutboxRow
 	var args, webhook, tr string
 	var next, created, delivered int64
-	err := rows.Scan(&r.ID, &r.EventID, &r.Stream, &r.Subject, &r.WatchID, &r.WatchRef, &r.Route, &r.Target, &args, &webhook, &r.Status,
+	err := rows.Scan(&r.ID, &r.EventID, &r.Subject, &r.WatchID, &r.WatchRef, &r.WatchOrigin, &r.Route, &r.Target, &args, &webhook, &r.Status,
 		&r.Attempts, &next, &r.LastError, &created, &delivered, &r.Summary, &tr)
 	if err != nil {
 		return r, err
@@ -57,16 +57,8 @@ func scanOutbox(rows *sql.Rows) (OutboxRow, error) {
 	return r, json.Unmarshal([]byte(args), &r.Args)
 }
 
-func (s *Store) queryOutbox(ctx context.Context, q queryer, where string, args ...any) ([]OutboxRow, error) {
-	return s.queryOutboxIndexed(ctx, q, "", where, args...)
-}
-
-func (s *Store) queryOutboxIndexed(ctx context.Context, q queryer, index, where string, args ...any) ([]OutboxRow, error) {
-	hint := ""
-	if index != "" {
-		hint = " INDEXED BY " + index
-	}
-	rows, err := q.QueryContext(ctx, `SELECT `+outboxColumns+` FROM outbox o`+hint+` JOIN events e ON e.id = o.event_id `+where, args...)
+// scanOutboxRows reads and closes rows, the result of a query for outboxColumns.
+func scanOutboxRows(rows *sql.Rows, err error) ([]OutboxRow, error) {
 	if err != nil {
 		return nil, err
 	}
@@ -80,10 +72,6 @@ func (s *Store) queryOutboxIndexed(ctx context.Context, q queryer, index, where 
 		out = append(out, r)
 	}
 	return out, rows.Err()
-}
-
-type queryer interface {
-	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
 const activeOutbox = `status IN ('` + Pending + `', '` + Delivering + `')`
@@ -112,10 +100,6 @@ const (
 	nextAttemptQuery = `SELECT MIN(due) FROM (` + pendingHeads + `)`
 )
 
-func pendingHeadsArgs(target string, extra ...any) []any {
-	return append([]any{target}, extra...)
-}
-
 // Claim is an in-flight group of outbox rows for one (stream, target), oldest
 // first. The last row carries the latest state.
 type Claim struct {
@@ -132,7 +116,7 @@ func (s *Store) Claim(ctx context.Context, target string, now time.Time, coalesc
 	err := s.tx(ctx, func(tx *sql.Tx) error {
 		var id int64
 		var stream string
-		err := tx.QueryRowContext(ctx, claimQuery, pendingHeadsArgs(target, ms(now))...).Scan(&id, &stream)
+		err := tx.StmtContext(ctx, s.stmts.claimHead).QueryRowContext(ctx, target, ms(now)).Scan(&id, &stream)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -141,20 +125,15 @@ func (s *Store) Claim(ctx context.Context, target string, now time.Time, coalesc
 		}
 		var rows []OutboxRow
 		if coalesce {
-			if _, err := tx.ExecContext(ctx, `UPDATE outbox INDEXED BY outbox_active_group
-				SET status = ?, attempts = attempts + 1
-				WHERE stream = ? AND target = ? AND `+activeOutbox+` AND status = '`+Pending+`'`,
-				Delivering, stream, target); err != nil {
+			if _, err := tx.StmtContext(ctx, s.stmts.claimStream).ExecContext(ctx, Delivering, stream, target); err != nil {
 				return err
 			}
-			rows, err = s.queryOutboxIndexed(ctx, tx, "outbox_active_group",
-				`WHERE o.stream = ? AND o.target = ? AND o.`+activeOutbox+` AND o.status = '`+Delivering+`' ORDER BY o.id`, stream, target)
+			rows, err = scanOutboxRows(tx.StmtContext(ctx, s.stmts.claimedStream).QueryContext(ctx, stream, target))
 		} else {
-			if _, err := tx.ExecContext(ctx, `UPDATE outbox SET status = ?, attempts = attempts + 1 WHERE id = ? AND status = ?`,
-				Delivering, id, Pending); err != nil {
+			if _, err := tx.StmtContext(ctx, s.stmts.claimRow).ExecContext(ctx, Delivering, id, Pending); err != nil {
 				return err
 			}
-			rows, err = s.queryOutbox(ctx, tx, `WHERE o.id = ? AND o.status = ?`, id, Delivering)
+			rows, err = scanOutboxRows(tx.StmtContext(ctx, s.stmts.claimedRow).QueryContext(ctx, id, Delivering))
 		}
 		if err != nil {
 			return err
@@ -170,10 +149,12 @@ func (s *Store) Delivered(ctx context.Context, c *Claim, now time.Time) error {
 	if c == nil || c.Stream == "" || c.Target == "" {
 		return errors.New("empty claim")
 	}
-	_, err := s.execWrite(ctx, `UPDATE outbox INDEXED BY outbox_active_group
-		SET status = ?, delivered_at = ?, last_error = ''
-		WHERE stream = ? AND target = ? AND `+activeOutbox+` AND status = '`+Delivering+`'`,
-		Delivered, ms(now), c.Stream, c.Target)
+	unlock, err := s.lockWrite(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	_, err = s.stmts.delivered.ExecContext(ctx, Delivered, ms(now), c.Stream, c.Target)
 	return err
 }
 
@@ -241,16 +222,17 @@ func (s *Store) FailUnknownTargets(ctx context.Context, knownTargets []string, n
 // when nothing is claimably pending for target.
 func (s *Store) NextAttemptAt(ctx context.Context, target string) (at time.Time, ok bool, err error) {
 	var v sql.NullInt64
-	err = s.db.QueryRowContext(ctx, nextAttemptQuery, pendingHeadsArgs(target)...).Scan(&v)
+	err = s.stmts.nextHead.QueryRowContext(ctx, target).Scan(&v)
 	return fromMS(v.Int64), v.Valid, err
 }
 
 // Outbox lists rows, newest first, optionally filtered by status.
 func (s *Store) Outbox(ctx context.Context, status string, limit int) ([]OutboxRow, error) {
-	if status == "" {
-		return s.queryOutbox(ctx, s.db, `ORDER BY o.id DESC LIMIT ?`, limit)
+	query, args := `SELECT `+outboxColumns+` FROM outbox o JOIN events e ON e.id = o.event_id`, []any{}
+	if status != "" {
+		query, args = query+` WHERE o.status = ?`, append(args, status)
 	}
-	return s.queryOutbox(ctx, s.db, `WHERE o.status = ? ORDER BY o.id DESC LIMIT ?`, status, limit)
+	return scanOutboxRows(s.db.QueryContext(ctx, query+` ORDER BY o.id DESC LIMIT ?`, append(args, limit)...))
 }
 
 // Retry makes a dead or pending row due now with a fresh attempt budget.

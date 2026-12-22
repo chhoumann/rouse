@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"math"
 	"net"
 	"net/http"
@@ -23,6 +24,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/chhoumann/rouse/internal/api"
 	"github.com/chhoumann/rouse/internal/outbox"
@@ -237,9 +239,8 @@ func New(cfg Config, opts Options) (*Daemon, error) {
 		return nil, err
 	}
 	d.outbox = &outbox.Worker{
-		Store: d.store, Targets: d.targets, Now: d.now, Log: d.log,
-		BackoffBase: cmp.Or(d.opts.BackoffBase, outbox.DefaultBackoffBase),
-		BackoffMax:  cmp.Or(d.opts.BackoffMax, outbox.DefaultBackoffMax),
+		Store: d.store, Targets: d.targets, CheckInline: d.checkInline, Now: d.now, Log: d.log,
+		BackoffBase: d.opts.BackoffBase, BackoffMax: d.opts.BackoffMax,
 	}
 	return d, nil
 }
@@ -252,7 +253,7 @@ func lockDB(db string) (*os.File, error) {
 	if err := os.MkdirAll(filepath.Dir(db), 0o700); err != nil {
 		return nil, err
 	}
-	path, err := realPath(db)
+	path, err := store.RealPath(db)
 	if err != nil {
 		return nil, err
 	}
@@ -265,39 +266,6 @@ func lockDB(db string) (*os.File, error) {
 		return nil, fmt.Errorf("another rouse is using %s", db)
 	}
 	return f, nil
-}
-
-// realPath resolves the symlinks in path, also a last one that points at a
-// database not created yet, so every path to one database names the same
-// file before the database exists.
-func realPath(path string) (string, error) {
-	seen := map[string]bool{}
-	for {
-		dir, err := filepath.EvalSymlinks(filepath.Dir(path))
-		if err != nil {
-			return "", err
-		}
-		path = filepath.Join(dir, filepath.Base(path))
-		info, err := os.Lstat(path)
-		if errors.Is(err, fs.ErrNotExist) || err == nil && info.Mode()&fs.ModeSymlink == 0 {
-			return path, nil
-		}
-		if err != nil {
-			return "", err
-		}
-		if seen[path] {
-			return "", fmt.Errorf("%s: symlink loop", path)
-		}
-		seen[path] = true
-		link, err := os.Readlink(path)
-		if err != nil {
-			return "", err
-		}
-		if !filepath.IsAbs(link) {
-			link = filepath.Join(dir, link)
-		}
-		path = link
-	}
 }
 
 // Close releases the database and its lock. Serve closes on its way out.
@@ -430,6 +398,9 @@ func parseWatchLifetime(spec api.WatchSpec, now time.Time, requireFuture bool) (
 			return time.Time{}, 0, fmt.Errorf("expires_at: want an RFC3339 timestamp, got %q", spec.ExpiresAt)
 		}
 		t = t.UTC()
+		if t.Year() > 9999 { // the last year JSON timestamps can carry
+			return time.Time{}, 0, fmt.Errorf("expires_at: %q is past the year 9999 in UTC", spec.ExpiresAt)
+		}
 		if requireFuture && !t.After(now) {
 			return time.Time{}, 0, errors.New("expires_at must be in the future")
 		}
@@ -445,6 +416,20 @@ func (d *Daemon) matchesInlineWebhookAllowlist(rawURL string) bool {
 		}
 	}
 	return false
+}
+
+// checkInline holds an API watch's inline webhook to the allowlist as it is
+// now, so taking a prefix off it also stops the wakes already queued. Only
+// config watches may post anywhere.
+func (d *Daemon) checkInline(watchOrigin, rawURL string) error {
+	if watchOrigin == store.OriginConfig || d.matchesInlineWebhookAllowlist(rawURL) {
+		return nil
+	}
+	return errInlineNotAllowed(rawURL)
+}
+
+func errInlineNotAllowed(rawURL string) error {
+	return fmt.Errorf("inline webhook url %q does not match any inline_webhooks.allowed_url_prefixes", redact.URL(rawURL))
 }
 
 func (d *Daemon) prepareWatch(spec *api.WatchSpec, now time.Time, isAPI bool) (store.Watch, error) {
@@ -506,7 +491,7 @@ func (d *Daemon) prepareWatch(spec *api.WatchSpec, now time.Time, isAPI bool) (s
 				if !d.matchesInlineWebhookAllowlist(spec.Webhook.URL) {
 					return store.Watch{}, &policyError{
 						code: http.StatusForbidden,
-						msg:  fmt.Sprintf("inline webhook url %q does not match any inline_webhooks.allowed_url_prefixes", redact.URL(spec.Webhook.URL)),
+						msg:  errInlineNotAllowed(spec.Webhook.URL).Error(),
 					}
 				}
 			} else {
@@ -516,7 +501,7 @@ func (d *Daemon) prepareWatch(spec *api.WatchSpec, now time.Time, isAPI bool) (s
 			}
 		}
 	}
-	if strings.ContainsFunc(spec.ExternalRef, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+	if strings.ContainsFunc(spec.ExternalRef, unicode.IsControl) {
 		return store.Watch{}, errors.New("external_ref must not contain control characters")
 	}
 	expiresAt, ttl, err := parseWatchLifetime(*spec, now, isAPI)
@@ -528,8 +513,10 @@ func (d *Daemon) prepareWatch(spec *api.WatchSpec, now time.Time, isAPI bool) (s
 	}
 	interval := api.DefaultInterval
 	if spec.Interval != "" {
-		if interval, err = time.ParseDuration(spec.Interval); err != nil || interval <= 0 {
-			return store.Watch{}, fmt.Errorf("interval: want a positive duration, got %q", spec.Interval)
+		// The store keeps milliseconds, so a shorter interval would become 0 and
+		// poll back to back.
+		if interval, err = time.ParseDuration(spec.Interval); err != nil || interval < time.Millisecond {
+			return store.Watch{}, fmt.Errorf("interval: want a positive duration of at least 1ms, got %q", spec.Interval)
 		}
 	}
 	var raw json.RawMessage
@@ -650,6 +637,7 @@ func (d *Daemon) addWatch(ctx context.Context, spec api.WatchSpec, w store.Watch
 						d.pollers[w.ID] = &poller{spec: spec, kind: k, policy: policy, ready: true, cache: cache}
 					}
 					d.mu.Unlock()
+					d.dropRetired(context.WithoutCancel(ctx), w.ID)
 				}
 				signal(d.pollWake)
 			}
@@ -754,7 +742,7 @@ func (d *Daemon) Serve(ctx context.Context) error {
 	serve := func(ln net.Listener, h http.Handler) {
 		// GitHub abandons a webhook delivery after 10 seconds, so a request
 		// still arriving after that has no sender waiting on it.
-		srv := &http.Server{Handler: h, ReadTimeout: 10 * time.Second}
+		srv := &http.Server{Handler: h, ReadTimeout: 10 * time.Second, WriteTimeout: writeTimeout}
 		servers = append(servers, srv)
 		go func() {
 			if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
@@ -840,7 +828,7 @@ func (d *Daemon) pollLoop(ctx context.Context) {
 }
 
 func (d *Daemon) expireDueWatches(ctx context.Context) {
-	expired, err := d.store.ExpireWatches(ctx, time.Time{}, func(w store.Watch) (store.ExpireResolution, error) {
+	expired, err := d.store.ExpireWatches(ctx, func(w store.Watch) (store.ExpireResolution, error) {
 		var spec api.WatchSpec
 		if err := json.Unmarshal(w.Spec, &spec); err != nil {
 			return store.ExpireResolution{}, err
@@ -881,9 +869,24 @@ func (d *Daemon) poll(ctx context.Context, w store.Watch, p *poller) {
 		rerun := p.rerun && again && ctx.Err() == nil
 		p.polling, p.rerun = rerun, false
 		d.mu.Unlock()
+		if !again {
+			d.dropRetired(ctx, w.ID)
+		}
 		if !rerun {
 			return
 		}
+	}
+}
+
+// dropRetired drops the poller of a watch that was deleted or expired between
+// the commit that made it pollable and the moment its poller was filed, too
+// late for the deletion to find it.
+func (d *Daemon) dropRetired(ctx context.Context, id string) {
+	w, err := d.store.Watch(ctx, id)
+	if errors.Is(err, store.ErrNotFound) || err == nil && w.Status != store.Active {
+		d.mu.Lock()
+		delete(d.pollers, id)
+		d.mu.Unlock()
 	}
 }
 
@@ -1097,10 +1100,5 @@ func (d *Daemon) pruneOnce(ctx context.Context) {
 }
 
 func (d *Daemon) targetNames() []string {
-	var names []string
-	for name := range d.targets {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-	return names
+	return slices.Sorted(maps.Keys(d.targets))
 }

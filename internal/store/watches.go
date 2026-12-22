@@ -66,20 +66,6 @@ func scanWatch(row interface{ Scan(...any) error }) (Watch, error) {
 	return w, err
 }
 
-// InsertWatch adds an active watch. It reports false, and changes nothing,
-// when the ID is taken.
-func (s *Store) InsertWatch(ctx context.Context, w Watch) (bool, error) {
-	res, err := s.execWrite(ctx, `
-		INSERT INTO watches (id, subject, reset_key, ref, spec, origin, status, interval_ms, expires_at, next_poll_at, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`,
-		w.ID, w.Subject, w.ResetKey, w.Ref, string(w.Spec), w.Origin, Active, w.Interval.Milliseconds(), ms(w.ExpiresAt), ms(w.NextPollAt), ms(w.CreatedAt))
-	if err != nil {
-		return false, err
-	}
-	n, err := res.RowsAffected()
-	return n == 1, err
-}
-
 // Reconcile makes the database match the config in one transaction. The route
 // table holds exactly routes, keeping the counters of routes that stay. The
 // config watches are exactly watches: a new or retargeted one is due at now,
@@ -191,14 +177,9 @@ func reconcileWatch(ctx context.Context, tx *sql.Tx, w Watch, now time.Time) (bo
 	case origin != OriginConfig:
 		return false, fmt.Errorf("watch %s: the id belongs to a watch added through the API", w.ID)
 	case subject == w.Subject && resetKey == w.ResetKey:
-		var expires int64
-		switch {
-		case w.TTL > 0:
+		expires := ms(w.ExpiresAt)
+		if w.TTL > 0 {
 			expires = ms(fromMS(createdAt).Add(w.TTL))
-		case !w.ExpiresAt.IsZero():
-			expires = ms(w.ExpiresAt)
-		default:
-			expires = 0
 		}
 		_, err = tx.ExecContext(ctx, `UPDATE watches SET ref = ?, spec = ?, interval_ms = ?, expires_at = ? WHERE id = ?`,
 			w.Ref, string(w.Spec), w.Interval.Milliseconds(), expires, w.ID)
@@ -398,18 +379,15 @@ type ExpireResolution struct {
 	Webhook       json.RawMessage
 }
 
-// ExpireWatches atomically retires every active watch whose expires_at <= now
-// to status "expired" and enqueues a kind:"expired" transition event through
-// the outbox in the same transaction. When now is zero, s.now() is sampled
-// inside the transaction after BeginTx.
-func (s *Store) ExpireWatches(ctx context.Context, now time.Time, resolve func(Watch) (ExpireResolution, error)) ([]Watch, error) {
+// ExpireWatches atomically retires every active watch whose expires_at has
+// passed to status "expired" and enqueues a kind:"expired" transition event
+// through the outbox in the same transaction. It samples s.now() inside the
+// transaction after BeginTx.
+func (s *Store) ExpireWatches(ctx context.Context, resolve func(Watch) (ExpireResolution, error)) ([]Watch, error) {
 	var expired []Watch
 	err := s.tx(ctx, func(tx *sql.Tx) error {
-		effectiveNow := now
-		if effectiveNow.IsZero() {
-			effectiveNow = s.now()
-		}
-		rows, err := tx.QueryContext(ctx, expireDueWatchesQuery, ms(effectiveNow))
+		now := s.now()
+		rows, err := tx.QueryContext(ctx, expireDueWatchesQuery, ms(now))
 		if err != nil {
 			return err
 		}
@@ -450,16 +428,14 @@ func (s *Store) ExpireWatches(ctx context.Context, now time.Time, resolve func(W
 					state = snap.Fields
 				}
 			}
-			var dest ExpireResolution
-			if resolve != nil {
-				if dest, err = resolve(w); err != nil {
-					return err
-				}
+			dest, err := resolve(w)
+			if err != nil {
+				return err
 			}
 			tr := &transition.Transition{
 				Kind:  transition.Expired,
 				State: state,
-				At:    effectiveNow,
+				At:    now,
 			}
 			u := Update{
 				Stream:        WatchStream(w.ID),
@@ -471,7 +447,7 @@ func (s *Store) ExpireWatches(ctx context.Context, now time.Time, resolve func(W
 				WebhookTarget: dest.WebhookTarget,
 				Webhook:       dest.Webhook,
 			}
-			if err := insertEvent(ctx, tx, effectiveNow, u, tr); err != nil {
+			if err := s.insertEvent(ctx, tx, now, u, tr); err != nil {
 				return err
 			}
 			w.Status = Expired
@@ -606,7 +582,7 @@ func (s *Store) RecordPollFailure(ctx context.Context, f PollFailure) (bool, err
 				WebhookTarget: f.WebhookTarget,
 				Webhook:       f.Webhook,
 			}
-			if err := insertEvent(ctx, tx, commitAt, u, tr); err != nil {
+			if err := s.insertEvent(ctx, tx, commitAt, u, tr); err != nil {
 				return err
 			}
 			emitted = true
@@ -676,16 +652,15 @@ func (s *Store) InsertWatchWithBaseline(ctx context.Context, w Watch, observedAt
 					State: map[string]any{},
 					At:    commitAt,
 				}
-				if err := insertEvent(ctx, tx, commitAt, *initial, tr); err != nil {
+				if err := s.insertEvent(ctx, tx, commitAt, *initial, tr); err != nil {
 					return err
 				}
 				out.Transitions = 1
 			}
-			out.Active = false
 			return nil
 		}
 		if initial != nil && initial.Eval != nil {
-			if err := applyUpdate(ctx, tx, observedAt, commitAt, *initial, &out); err != nil {
+			if err := s.applyUpdate(ctx, tx, observedAt, commitAt, *initial, &out); err != nil {
 				return err
 			}
 		}

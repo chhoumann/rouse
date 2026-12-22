@@ -65,8 +65,7 @@ func (s *Store) Apply(ctx context.Context, now time.Time, b Batch) (Applied, err
 	err := s.tx(ctx, func(tx *sql.Tx) error {
 		commitAt := s.now()
 		if b.DeliveryID != "" {
-			res, err := tx.ExecContext(ctx, `INSERT INTO seen_deliveries (route, delivery_id, seen_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING`,
-				b.Route, b.DeliveryID, ms(now))
+			res, err := tx.StmtContext(ctx, s.stmts.insertDelivery).ExecContext(ctx, b.Route, b.DeliveryID, ms(now))
 			if err != nil {
 				return err
 			}
@@ -77,18 +76,18 @@ func (s *Store) Apply(ctx context.Context, now time.Time, b Batch) (Applied, err
 			}
 		}
 		if b.Route != "" {
-			if _, err := tx.ExecContext(ctx, `UPDATE webhook_routes SET deliveries = deliveries + 1, last_delivery_at = ? WHERE name = ?`, ms(now), b.Route); err != nil {
+			if _, err := tx.StmtContext(ctx, s.stmts.countDelivery).ExecContext(ctx, ms(now), b.Route); err != nil {
 				return err
 			}
 		}
 		if b.Poll != "" {
-			active, err := watchActiveAndUnexpired(ctx, tx, b.Poll, commitAt)
+			active, err := s.watchActiveAndUnexpired(ctx, tx, b.Poll, commitAt)
 			if err != nil || !active {
 				return err
 			}
 		}
 		for _, u := range b.Updates {
-			if err := applyUpdate(ctx, tx, now, commitAt, u, &out); err != nil {
+			if err := s.applyUpdate(ctx, tx, now, commitAt, u, &out); err != nil {
 				return err
 			}
 		}
@@ -99,11 +98,8 @@ func (s *Store) Apply(ctx context.Context, now time.Time, b Batch) (Applied, err
 		if !b.PollStarted.IsZero() {
 			lastPoll = b.PollStarted
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE watches SET last_poll_at = ?, last_error = '', consecutive_failures = 0, error_woken = 0 WHERE id = ?`,
-			ms(lastPoll), b.Poll); err != nil {
-			return err
-		}
-		status, err := watchStatus(ctx, tx, b.Poll)
+		var status string
+		err := tx.StmtContext(ctx, s.stmts.finishPoll).QueryRowContext(ctx, ms(lastPoll), b.Poll).Scan(&status)
 		out.Active = status == Active
 		return err
 	})
@@ -120,15 +116,12 @@ func (s *Store) Apply(ctx context.Context, now time.Time, b Batch) (Applied, err
 // snapshot exists yet.
 func (s *Store) Cursor(ctx context.Context, stream string) (json.RawMessage, error) {
 	var raw string
-	err := s.db.QueryRowContext(ctx, `SELECT cursor FROM snapshots WHERE stream = ?`, stream).Scan(&raw)
+	err := s.stmts.cursor.QueryRowContext(ctx, stream).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return json.RawMessage("{}"), nil
 	}
 	if err != nil {
 		return nil, err
-	}
-	if raw == "" {
-		return json.RawMessage("{}"), nil
 	}
 	return json.RawMessage(raw), nil
 }
@@ -144,10 +137,10 @@ func watchStatus(ctx context.Context, tx *sql.Tx, id string) (string, error) {
 
 // watchActiveAndUnexpired reports whether watch id exists, is active, and has
 // not reached its expires_at deadline at now.
-func watchActiveAndUnexpired(ctx context.Context, tx *sql.Tx, id string, now time.Time) (bool, error) {
+func (s *Store) watchActiveAndUnexpired(ctx context.Context, tx *sql.Tx, id string, now time.Time) (bool, error) {
 	var status string
 	var expiresMS int64
-	err := tx.QueryRowContext(ctx, `SELECT status, expires_at FROM watches WHERE id = ?`, id).Scan(&status, &expiresMS)
+	err := tx.StmtContext(ctx, s.stmts.watchState).QueryRowContext(ctx, id).Scan(&status, &expiresMS)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -163,7 +156,7 @@ func watchActiveAndUnexpired(ctx context.Context, tx *sql.Tx, id string, now tim
 	return true, nil
 }
 
-func applyUpdate(ctx context.Context, tx *sql.Tx, now, commitAt time.Time, u Update, out *Applied) error {
+func (s *Store) applyUpdate(ctx context.Context, tx *sql.Tx, now, commitAt time.Time, u Update, out *Applied) error {
 	if u.Fold {
 		commitMS := ms(commitAt)
 		res, err := tx.ExecContext(ctx, `UPDATE watches SET next_poll_at = ? WHERE subject = ? AND status = '`+Active+`' AND (expires_at = 0 OR expires_at > ?)`, ms(now), u.Subject, commitMS)
@@ -176,7 +169,7 @@ func applyUpdate(ctx context.Context, tx *sql.Tx, now, commitAt time.Time, u Upd
 		}
 	}
 	if u.WatchID != "" {
-		active, err := watchActiveAndUnexpired(ctx, tx, u.WatchID, commitAt)
+		active, err := s.watchActiveAndUnexpired(ctx, tx, u.WatchID, commitAt)
 		if err != nil || !active {
 			return err
 		}
@@ -184,16 +177,13 @@ func applyUpdate(ctx context.Context, tx *sql.Tx, now, commitAt time.Time, u Upd
 
 	var prev transition.Snapshot
 	var raw, prevCursor string
-	err := tx.QueryRowContext(ctx, `SELECT state, cursor FROM snapshots WHERE stream = ?`, u.Stream).Scan(&raw, &prevCursor)
+	err := tx.StmtContext(ctx, s.stmts.snapshot).QueryRowContext(ctx, u.Stream).Scan(&raw, &prevCursor)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		prevCursor = "{}"
 	case err != nil:
 		return err
 	default:
-		if prevCursor == "" {
-			prevCursor = "{}"
-		}
 		if err := transition.Decode([]byte(raw), &prev); err != nil {
 			return err
 		}
@@ -203,9 +193,13 @@ func applyUpdate(ctx context.Context, tx *sql.Tx, now, commitAt time.Time, u Upd
 	if err != nil {
 		return err
 	}
-	state, err := transition.Canonical(next)
-	if err != nil {
-		return err
+	state := raw
+	if !next.Same(prev) {
+		b, err := transition.Canonical(next)
+		if err != nil {
+			return err
+		}
+		state = string(b)
 	}
 	nextCursor := prevCursor
 	if len(u.Cursor) > 0 {
@@ -214,23 +208,21 @@ func applyUpdate(ctx context.Context, tx *sql.Tx, now, commitAt time.Time, u Upd
 		}
 		nextCursor = string(u.Cursor)
 	}
-	if string(state) != raw || nextCursor != prevCursor {
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO snapshots (stream, subject, state, cursor, updated_at) VALUES (?, ?, ?, ?, ?)
-			ON CONFLICT(stream) DO UPDATE SET state = excluded.state, cursor = excluded.cursor, updated_at = excluded.updated_at`,
-			u.Stream, u.Subject, string(state), nextCursor, ms(now)); err != nil {
+	if state != raw || nextCursor != prevCursor {
+		if _, err := tx.StmtContext(ctx, s.stmts.putSnapshot).ExecContext(ctx,
+			u.Stream, u.Subject, state, nextCursor, ms(now)); err != nil {
 			return err
 		}
-	} else if u.Route != "" && raw != "" {
+	} else if u.Route != "" {
 		// Refresh updated_at on unchanged webhook route deliveries (e.g. firing
 		// alert reminders) so active subjects are never pruned as idle.
-		if _, err := tx.ExecContext(ctx, `UPDATE snapshots SET updated_at = MAX(updated_at, ?) WHERE stream = ?`, ms(now), u.Stream); err != nil {
+		if _, err := tx.StmtContext(ctx, s.stmts.touchSnapshot).ExecContext(ctx, ms(now), u.Stream); err != nil {
 			return err
 		}
 	}
 
 	if t != nil {
-		if err := insertEvent(ctx, tx, now, u, t); err != nil {
+		if err := s.insertEvent(ctx, tx, now, u, t); err != nil {
 			return err
 		}
 		out.Transitions++
@@ -243,14 +235,12 @@ func applyUpdate(ctx context.Context, tx *sql.Tx, now, commitAt time.Time, u Upd
 	return nil
 }
 
-func insertEvent(ctx context.Context, tx *sql.Tx, now time.Time, u Update, t *transition.Transition) error {
+func (s *Store) insertEvent(ctx context.Context, tx *sql.Tx, now time.Time, u Update, t *transition.Transition) error {
 	body, err := transition.Canonical(t)
 	if err != nil {
 		return err
 	}
-	res, err := tx.ExecContext(ctx, `
-		INSERT INTO events (stream, subject, watch_id, watch_ref, route, kind, summary, transition, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	res, err := tx.StmtContext(ctx, s.stmts.insertEvent).ExecContext(ctx,
 		u.Stream, u.Subject, u.WatchID, u.WatchRef, u.Route, string(t.Kind), transition.Summary(u.Subject, *t), string(body), ms(now))
 	if err != nil {
 		return err
@@ -270,9 +260,7 @@ func insertEvent(ctx context.Context, tx *sql.Tx, now time.Time, u Update, t *tr
 		if target == u.WebhookTarget && len(u.Webhook) > 0 {
 			webhook = string(u.Webhook)
 		}
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO outbox (event_id, stream, target, args, webhook, status, next_attempt_at, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		if _, err := tx.StmtContext(ctx, s.stmts.insertOutbox).ExecContext(ctx,
 			eventID, u.Stream, target, string(args), webhook, Pending, ms(now), ms(now)); err != nil {
 			return err
 		}

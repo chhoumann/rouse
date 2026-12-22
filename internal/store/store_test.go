@@ -6,8 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -184,15 +187,15 @@ func TestFoldNudgesWatchesOnTheSubject(t *testing.T) {
 
 func insert(t *testing.T, s *Store, w Watch) {
 	t.Helper()
-	if ok, err := s.InsertWatch(ctx, w); err != nil || !ok {
-		t.Fatalf("insert %s: ok=%v err=%v", w.ID, ok, err)
+	if ok, got, err := s.InsertWatchWithBaseline(ctx, w, t0, nil); err != nil || !ok || !got.Active {
+		t.Fatalf("insert %s: ok=%v active=%v err=%v", w.ID, ok, got.Active, err)
 	}
 }
 
 func TestInsertWatchNeverRepurposesAnID(t *testing.T) {
 	s := open(t, tempDB(t))
 	insert(t, s, Watch{ID: "w1", Subject: "github.pr:a/b#1", Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Minute, NextPollAt: t0, CreatedAt: t0})
-	ok, err := s.InsertWatch(ctx, Watch{ID: "w1", Subject: "github.pr:evil/x#9", Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Minute, NextPollAt: t0, CreatedAt: t0})
+	ok, _, err := s.InsertWatchWithBaseline(ctx, Watch{ID: "w1", Subject: "github.pr:evil/x#9", Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Minute, NextPollAt: t0, CreatedAt: t0}, t0, nil)
 	if err != nil || ok {
 		t.Fatalf("insert over a taken id: ok=%v err=%v", ok, err)
 	}
@@ -1076,7 +1079,7 @@ func TestPruneHistory(t *testing.T) {
 	}
 	gotOutbox := map[string]string{}
 	for _, r := range remainingOutbox {
-		gotOutbox[r.Stream+":"+r.Target] = r.Status
+		gotOutbox[r.Subject+":"+r.Target] = r.Status
 	}
 	wantOutbox := map[string]string{
 		"recently-delivered:bot": Delivered,
@@ -1101,7 +1104,7 @@ func TestPruneHistory(t *testing.T) {
 	}
 	gotEvents := map[string]bool{}
 	for _, e := range remainingEvents {
-		gotEvents[e.Stream] = true
+		gotEvents[e.Subject] = true
 	}
 	for _, want := range []string{"recently-delivered", "recently-dead", "at-cutoff-dead", "old-pending", "old-delivering", "shared-event", "no-targets-new"} {
 		if !gotEvents[want] {
@@ -1498,8 +1501,8 @@ func TestUpgradeFromV5ToV6PreservesRowsAndAddsRefExpiryWebhook(t *testing.T) {
 	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 6 || version != len(migrations) {
-		t.Fatalf("user_version = %d, want 6", version)
+	if version != len(migrations) {
+		t.Fatalf("user_version = %d, want %d", version, len(migrations))
 	}
 	for _, idx := range []string{"watches_ref", "watches_expires"} {
 		var n int
@@ -1524,6 +1527,41 @@ func TestUpgradeFromV5ToV6PreservesRowsAndAddsRefExpiryWebhook(t *testing.T) {
 	rows, err := s.Outbox(ctx, Pending, 10)
 	if err != nil || len(rows) != 1 || len(rows[0].Webhook) != 0 || rows[0].WatchRef != "" {
 		t.Fatalf("upgraded outbox = %+v (err %v)", rows, err)
+	}
+}
+
+// Wakes queued before events recorded their watch's origin get it from the
+// watch. One whose watch is already gone stays unknown, which no allowlist
+// check may take for a config watch.
+func TestUpgradeFromV6RecordsTheOriginOfQueuedWakes(t *testing.T) {
+	path := tempDB(t)
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	seed := append(slices.Clone(migrations[:6]), `PRAGMA user_version = 6`,
+		`INSERT INTO watches (id, subject, spec, origin, status, interval_ms, next_poll_at, created_at)
+			VALUES ('w_api', 's', '{}', 'api', 'active', 60000, 1, 1), ('w_cfg', 's', '{}', 'config', 'active', 60000, 1, 1)`,
+		`INSERT INTO events (stream, subject, watch_id, route, kind, summary, transition, created_at)
+			SELECT value, 's', value, '', 'substantive', 'x', '{}', 1 FROM json_each('["w_api","w_cfg","w_gone",""]')`,
+		`INSERT INTO outbox (event_id, stream, target, status, next_attempt_at, created_at)
+			SELECT id, stream, '@webhook', 'pending', 1, 1 FROM events`)
+	for _, q := range seed {
+		if _, err := raw.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	rows, err := open(t, path).Outbox(ctx, Pending, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, r := range rows {
+		got[r.WatchID] = r.WatchOrigin
+	}
+	if want := map[string]string{"w_api": OriginAPI, "w_cfg": OriginConfig, "w_gone": "", "": ""}; !maps.Equal(got, want) {
+		t.Fatalf("origins after the upgrade = %v, want %v", got, want)
 	}
 }
 
@@ -1578,7 +1616,7 @@ func TestWatchExpiryRetiresAtomicallyAndStopsPolling(t *testing.T) {
 	}
 
 	webhookSpec := json.RawMessage(`{"url":"https://cb.example.com/exp"}`)
-	expired, err := s.ExpireWatches(ctx, expAt, func(w Watch) (ExpireResolution, error) {
+	expired, err := s.ExpireWatches(ctx, func(w Watch) (ExpireResolution, error) {
 		return ExpireResolution{Targets: []string{"bot", "@webhook"}, Args: map[string]string{"k": "v"}, WebhookTarget: "@webhook", Webhook: webhookSpec}, nil
 	})
 	if err != nil {
@@ -1686,6 +1724,7 @@ func TestWatchesByRefAndIdempotentDeleteByRef(t *testing.T) {
 
 func TestPartialIndexQueryPlans(t *testing.T) {
 	s := open(t, tempDB(t))
+	s.SetNow(func() time.Time { return t0 })
 	for i := range 50 {
 		insert(t, s, Watch{
 			ID:         fmt.Sprintf("w-%02d", i),
@@ -1748,30 +1787,22 @@ func TestPartialIndexQueryPlans(t *testing.T) {
 				plan = append(plan, detail)
 			}
 			joined := fmt.Sprint(plan)
-			if !containsString(joined, "USING INDEX "+tc.wantIndex) && !containsString(joined, "USING COVERING INDEX "+tc.wantIndex) {
+			if !strings.Contains(joined, "USING INDEX "+tc.wantIndex) && !strings.Contains(joined, "USING COVERING INDEX "+tc.wantIndex) {
 				t.Fatalf("plan %q does not use index %s", joined, tc.wantIndex)
 			}
-			if containsString(joined, "SCAN watches") {
+			if strings.Contains(joined, "SCAN watches") {
 				t.Fatalf("plan %q fell back to full table SCAN watches", joined)
 			}
 		})
 	}
 }
 
-func containsString(s, sub string) bool {
-	for i := 0; i+len(sub) <= len(s); i++ {
-		if s[i:i+len(sub)] == sub {
-			return true
-		}
-	}
-	return false
-}
-
 func TestLateWritesAfterExpiryAreDropped(t *testing.T) {
 	s := open(t, tempDB(t))
 	expAt := t0.Add(350 * time.Millisecond)
 	lateAt := t0.Add(650 * time.Millisecond)
-	s.SetNow(func() time.Time { return lateAt })
+	clock := t0
+	s.SetNow(func() time.Time { return clock })
 
 	// 1. Late Apply (observed before expiry, committed at or after expiry) must not complete or update snapshot/bookkeeping.
 	insert(t, s, Watch{
@@ -1779,6 +1810,7 @@ func TestLateWritesAfterExpiryAreDropped(t *testing.T) {
 		Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Minute,
 		ExpiresAt: expAt, NextPollAt: t0, CreatedAt: t0,
 	})
+	clock = lateAt
 	completePolicy := mustCompilePolicy(transition.PolicyConfig{EmitInitial: true, AutoComplete: transition.Match{"status": {In: []string{"done"}}}})
 	got, err := s.Apply(ctx, t0.Add(100*time.Millisecond), Batch{
 		Poll: "w_late_apply",
@@ -1911,7 +1943,7 @@ func TestSQLiteWriteLockContentionAcrossDeadline(t *testing.T) {
 	if ar.got.Active || ar.got.Transitions != 0 {
 		t.Fatalf("blocked Apply completed after lock crossed expires_at: %+v", ar.got)
 	}
-	expired, err := s.ExpireWatches(ctx, time.Time{}, func(w Watch) (ExpireResolution, error) {
+	expired, err := s.ExpireWatches(ctx, func(w Watch) (ExpireResolution, error) {
 		return ExpireResolution{Targets: []string{"bot"}}, nil
 	})
 	if err != nil || len(expired) != 1 || expired[0].ID != "w_lock_poll" {
@@ -2105,7 +2137,7 @@ func TestPruneHistoryCleansRetiredWatchesAndStaleSnapshots(t *testing.T) {
 
 	// Expire api-old-expired before cutoff.
 	clock = oldTime.Add(2 * time.Minute)
-	if exp, err := s.ExpireWatches(ctx, clock, func(w Watch) (ExpireResolution, error) {
+	if exp, err := s.ExpireWatches(ctx, func(w Watch) (ExpireResolution, error) {
 		return ExpireResolution{Targets: []string{"bot"}}, nil
 	}); err != nil || len(exp) != 1 {
 		t.Fatalf("ExpireWatches = %+v, err %v", exp, err)

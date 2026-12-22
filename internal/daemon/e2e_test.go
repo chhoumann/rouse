@@ -176,7 +176,7 @@ func (h *harness) events(subject string) []api.Event {
 
 func (h *harness) watch(spec api.WatchSpec) api.Watch {
 	h.t.Helper()
-	w, err := h.client.AddWatch(context.Background(), spec)
+	w, err := h.client.AddWatch(context.Background(), spec, api.AddWatchOptions{})
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -185,7 +185,7 @@ func (h *harness) watch(spec api.WatchSpec) api.Watch {
 
 func (h *harness) watchNoVerify(spec api.WatchSpec) api.Watch {
 	h.t.Helper()
-	w, err := h.client.AddWatchWithOptions(context.Background(), spec, api.AddWatchOptions{NoVerify: true})
+	w, err := h.client.AddWatch(context.Background(), spec, api.AddWatchOptions{NoVerify: true})
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -753,13 +753,13 @@ func TestWatchMissingATargetArgIsRejected(t *testing.T) {
 	defer srv.Close()
 	h := start(t, "targets:\n  orca: {type: exec, command: [\"true\", --to, \"{{.Args.to}}\"]}\n")
 	spec := api.WatchSpec{Kind: "http.json", Ref: srv.URL + "/x", Fields: map[string]string{"s": "s"}, Target: "orca"}
-	_, err := h.client.AddWatch(context.Background(), spec)
+	_, err := h.client.AddWatch(context.Background(), spec, api.AddWatchOptions{})
 	var apiErr *api.APIError
 	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusBadRequest || !strings.Contains(apiErr.Message, `"to"`) {
 		t.Fatalf("watch without --arg to: err = %v, want 400 naming to", err)
 	}
 	spec.Args = map[string]string{"to": "bot:x"}
-	if _, err := h.client.AddWatch(context.Background(), spec); err != nil {
+	if _, err := h.client.AddWatch(context.Background(), spec, api.AddWatchOptions{}); err != nil {
 		t.Fatalf("watch with its arg: %v", err)
 	}
 }
@@ -810,6 +810,80 @@ func TestDeletedWatchDropsItsPoller(t *testing.T) {
 	if h.hasPoller(w.ID) {
 		t.Fatal("a deleted watch kept its poll cache")
 	}
+}
+
+// An unwatch can land between a watch's commit (its registration, or the claim
+// of its next poll) and the moment the daemon files its poller. Holding d.mu
+// pins that window; the test then takes the two steps of apiDeleteWatch.
+func TestUnwatchRacingAPollLeavesNoPoller(t *testing.T) {
+	newServer := func(t *testing.T, code *atomic.Int32, onGet func()) string {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			onGet()
+			w.WriteHeader(int(code.Load()))
+			w.Write([]byte(`{"s":1}`))
+		}))
+		t.Cleanup(srv.Close)
+		return srv.URL
+	}
+	const cfg = "targets:\n  a: {type: exec, command: [\"true\"]}\n"
+	spec := func(url, interval string) api.WatchSpec {
+		return api.WatchSpec{Kind: "http.json", Ref: url, Fields: map[string]string{"s": "s"}, Target: "a", Interval: interval}
+	}
+	unwatchLocked := func(t *testing.T, h *harness, id string) {
+		if err := h.d.store.DeleteWatch(context.Background(), id); err != nil {
+			t.Fatal(err)
+		}
+		delete(h.d.pollers, id)
+	}
+	pollers := func(h *harness) int {
+		h.d.mu.Lock()
+		defer h.d.mu.Unlock()
+		return len(h.d.pollers)
+	}
+
+	t.Run("registration", func(t *testing.T) {
+		h := start(t, cfg)
+		var code atomic.Int32
+		code.Store(http.StatusOK)
+		url := newServer(t, &code, h.d.mu.Lock) // The baseline probe pins the window.
+		added := make(chan struct{})
+		go func() {
+			defer close(added)
+			h.client.AddWatch(context.Background(), spec(url, "1h"), api.AddWatchOptions{})
+		}()
+		var id string
+		eventually(t, "the registration to commit", func() bool {
+			ws, err := h.d.store.WatchesFiltered(context.Background(), "", store.Active)
+			if err != nil || len(ws) == 0 {
+				return false
+			}
+			id = ws[0].ID
+			return true
+		})
+		unwatchLocked(t, h, id)
+		h.d.mu.Unlock()
+		<-added
+		if n := pollers(h); n != 0 {
+			t.Fatalf("%d pollers outlive their unwatched registration", n)
+		}
+	})
+
+	t.Run("failing poll", func(t *testing.T) {
+		h := start(t, cfg)
+		var code atomic.Int32
+		var gets atomic.Int32
+		code.Store(http.StatusOK)
+		w := h.watch(spec(newServer(t, &code, func() { gets.Add(1) }), "300ms"))
+		code.Store(http.StatusBadGateway)
+		h.d.mu.Lock()
+		before := gets.Load()
+		claimed := h.get(w.ID).NextPollAt
+		eventually(t, "the next poll to be claimed", func() bool { return h.get(w.ID).NextPollAt.After(claimed) })
+		unwatchLocked(t, h, w.ID)
+		h.d.mu.Unlock()
+		eventually(t, "the claimed poll to run", func() bool { return gets.Load() > before })
+		eventually(t, "the unwatched watch's poller to go", func() bool { return pollers(h) == 0 })
+	})
 }
 
 func hmacHeader(secret, delivery, body string) http.Header {
@@ -1239,7 +1313,7 @@ func TestNoisyChecksOverrideTheQuietDefault(t *testing.T) {
 	t.Setenv("GITHUB_TOKEN", "test-token")
 	h := start(t, fmt.Sprintf("github_api_url: %s\ntargets:\n  a: {type: exec, command: [\"true\"]}\n", gh.URL))
 	spec := api.WatchSpec{Kind: "github.pr", Ref: "acme/app#13", Target: "a", Interval: "20ms", Policy: api.PolicySpec{Noisy: []string{"checks"}}}
-	w, err := h.client.AddWatch(context.Background(), spec)
+	w, err := h.client.AddWatch(context.Background(), spec, api.AddWatchOptions{})
 	if err != nil {
 		t.Fatalf("noisy checks on a pull request: %v", err)
 	}
@@ -1251,7 +1325,7 @@ func TestNoisyChecksOverrideTheQuietDefault(t *testing.T) {
 	wantEvents(t, h.events("github.pr:acme/app#13"), "noisy: github.pr:acme/app#13: checks changed (~lint) (noisy wake 1)")
 
 	spec.Policy.Quiet = []string{"checks"}
-	_, err = h.client.AddWatch(context.Background(), spec)
+	_, err = h.client.AddWatch(context.Background(), spec, api.AddWatchOptions{})
 	var apiErr *api.APIError
 	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusBadRequest || !strings.Contains(apiErr.Message, "both noisy and quiet") {
 		t.Fatalf("checks both noisy and quiet in one policy: err = %v, want 400", err)
@@ -2169,10 +2243,10 @@ func TestRepoLiveUpgradeFromV040Snapshot(t *testing.T) {
 	spec := api.WatchSpec{ID: "repo-v040", Kind: "github.repo", Ref: "acme/app", Target: "a", Interval: "20ms"}
 	specRaw, _ := json.Marshal(spec)
 	now := time.Now().UTC()
-	if _, err := s.InsertWatch(context.Background(), store.Watch{
+	if _, _, err := s.InsertWatchWithBaseline(context.Background(), store.Watch{
 		ID: "repo-v040", Subject: "github.repo:acme/app", ResetKey: "acme/app",
 		Spec: specRaw, Origin: store.OriginConfig, Interval: 20 * time.Millisecond, CreatedAt: now,
-	}); err != nil {
+	}, now, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Apply(context.Background(), now, store.Batch{
@@ -2343,7 +2417,7 @@ func TestControlPlaneValidationAndBounds(t *testing.T) {
 
 	// API http.json watch with reserved field "prev" returns 400.
 	_, err = h.client.AddWatch(context.Background(),
-		api.WatchSpec{Kind: "http.json", Ref: "http://127.0.0.1:1/x", Target: "a", Fields: map[string]string{"prev": "x"}})
+		api.WatchSpec{Kind: "http.json", Ref: "http://127.0.0.1:1/x", Target: "a", Fields: map[string]string{"prev": "x"}}, api.AddWatchOptions{})
 	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusBadRequest || !strings.Contains(apiErr.Message, "prev") {
 		t.Fatalf("reserved field prev via API: err = %v, want 400 naming prev", err)
 	}
@@ -2352,7 +2426,7 @@ func TestControlPlaneValidationAndBounds(t *testing.T) {
 	_, err = h.client.AddWatch(context.Background(), api.WatchSpec{
 		Kind: "http.json", Ref: "http://127.0.0.1:1/x", Target: "a", Fields: map[string]string{"s": "s"},
 		Policy: api.PolicySpec{EmitWhen: transition.Match{"s": {Regex: "[unclosed"}}},
-	})
+	}, api.AddWatchOptions{})
 	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusBadRequest {
 		t.Fatalf("invalid regex via API: err = %v, want 400", err)
 	}
@@ -2551,7 +2625,7 @@ func TestRegistrationVerificationFailsFastAndRedactsSecrets(t *testing.T) {
 
 	// Missing GitHub PR fails fast with 422 and is not persisted.
 	_, err := h.client.AddWatch(context.Background(),
-		api.WatchSpec{Kind: "github.pr", Ref: "acme/app#404", Target: "a"})
+		api.WatchSpec{Kind: "github.pr", Ref: "acme/app#404", Target: "a"}, api.AddWatchOptions{})
 	var apiErr *api.APIError
 	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusUnprocessableEntity || !strings.Contains(apiErr.Message, "404") {
 		t.Fatalf("missing PR: err = %v, want 422 mentioning 404", err)
@@ -2563,7 +2637,7 @@ func TestRegistrationVerificationFailsFastAndRedactsSecrets(t *testing.T) {
 		Kind: "http.json", Ref: srv.URL + "/x?token=q-secret-123",
 		Fields: map[string]string{"s": "s"}, Target: "a",
 		Headers: map[string]string{"Authorization": "Bearer hdr-secret-456"},
-	})
+	}, api.AddWatchOptions{})
 	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusUnprocessableEntity || !strings.Contains(apiErr.Message, "401") {
 		t.Fatalf("401 http.json: err = %v, want 422 mentioning 401", err)
 	}
@@ -2577,7 +2651,7 @@ func TestRegistrationVerificationFailsFastAndRedactsSecrets(t *testing.T) {
 	status.Store(http.StatusInternalServerError)
 	_, err = h.client.AddWatch(context.Background(), api.WatchSpec{
 		Kind: "http.json", Ref: srv.URL + "/x", Fields: map[string]string{"s": "s"}, Target: "a",
-	})
+	}, api.AddWatchOptions{})
 	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusBadGateway || !strings.Contains(apiErr.Message, "500") {
 		t.Fatalf("500 http.json: err = %v, want 502 mentioning 500", err)
 	}
@@ -2858,10 +2932,10 @@ func TestTransientFailuresEmitSingleErrorWakeAtThresholdAndReset(t *testing.T) {
 
 	agent := newWakeRecorder(t)
 	opts := quiet()
-	opts.PollBackoffMax = 100 * time.Millisecond
+	opts.PollBackoffMax = 500 * time.Millisecond
 	h := startIn(t, t.TempDir(), fmt.Sprintf("targets:\n  agent: {type: webhook, url: %s}\n", agent.srv.URL), opts)
 
-	w := h.watch(api.WatchSpec{Kind: "http.json", Ref: srv.URL, Fields: map[string]string{"s": "s"}, Target: "agent", Interval: "40ms"})
+	w := h.watch(api.WatchSpec{Kind: "http.json", Ref: srv.URL, Fields: map[string]string{"s": "s"}, Target: "agent", Interval: "250ms"})
 
 	// First N-1 (4) transient 500s must NOT emit an error wake and must stay at
 	// normal interval cadence (no exponential doubling yet).
@@ -2874,8 +2948,8 @@ func TestTransientFailuresEmitSingleErrorWakeAtThresholdAndReset(t *testing.T) {
 	if st.ErrorWoken || len(agent.got()) != 0 {
 		t.Fatalf("emitted error wake before threshold: error_woken=%v wakes=%+v", st.ErrorWoken, agent.got())
 	}
-	if gap := st.NextPollAt.Sub(st.LastPollAt); gap >= 70*time.Millisecond {
-		t.Fatalf("transient failure %d backed off before error wake: gap=%s (want normal ~40ms interval)", st.ConsecutiveFailures, gap)
+	if gap := st.NextPollAt.Sub(st.LastPollAt); gap >= 450*time.Millisecond {
+		t.Fatalf("transient failure %d backed off before error wake: gap=%s (want normal ~250ms interval)", st.ConsecutiveFailures, gap)
 	}
 
 	// Failure N (5) emits exactly one error wake and starts exponential backoff;
@@ -2886,8 +2960,8 @@ func TestTransientFailuresEmitSingleErrorWakeAtThresholdAndReset(t *testing.T) {
 		st, err := h.d.store.Watch(context.Background(), w.ID)
 		return err == nil && st.ConsecutiveFailures >= DefaultTransientFailureThreshold+2
 	})
-	if st, _ := h.d.store.Watch(context.Background(), w.ID); st.NextPollAt.Sub(st.LastPollAt) < 80*time.Millisecond {
-		t.Fatalf("expected backoff >= 80ms after error wake, got %s", st.NextPollAt.Sub(st.LastPollAt))
+	if st, _ := h.d.store.Watch(context.Background(), w.ID); st.NextPollAt.Sub(st.LastPollAt) < 500*time.Millisecond {
+		t.Fatalf("expected backoff >= 500ms after error wake, got %s", st.NextPollAt.Sub(st.LastPollAt))
 	}
 	if len(agent.got()) != 1 {
 		t.Fatalf("got %d wakes during transient outage, want 1", len(agent.got()))
@@ -3066,7 +3140,7 @@ func TestRegistrationVerificationCancelsOnDaemonShutdown(t *testing.T) {
 	regErr := make(chan error, 1)
 	go func() {
 		_, err := h.client.AddWatch(context.Background(),
-			api.WatchSpec{Kind: "http.json", Ref: srv.URL, Fields: map[string]string{"s": "s"}, Target: "a"})
+			api.WatchSpec{Kind: "http.json", Ref: srv.URL, Fields: map[string]string{"s": "s"}, Target: "a"}, api.AddWatchOptions{})
 		regErr <- err
 	}()
 	<-arrived

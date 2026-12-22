@@ -1,7 +1,6 @@
 package daemon
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -268,9 +267,6 @@ func (k httpJSONKind) Poll(ctx context.Context, cache *source.Cache, _ json.RawM
 // evaluateWatch runs the unified filter -> derive -> compare pipeline for a
 // watch observation, executing policy.Filter exactly once.
 func evaluateWatch(k Kind, prev transition.Snapshot, raw transition.Observation, policy transition.Policy, now time.Time) (transition.Snapshot, *transition.Transition, error) {
-	if prev.Completed {
-		return prev, nil, nil
-	}
 	prepared := k.Prepare(prev.Fields, raw)
 	filtered := policy.Filter(prepared)
 	derived := k.Derive(prev.Fields, filtered)
@@ -312,7 +308,10 @@ func topRecent(v any, path string) []any {
 		out = []any{}
 	}
 	slices.SortFunc(out, func(a, b any) int {
-		return cmp.Or(strings.Compare(field(b, path), field(a, path)), strings.Compare(itemID(b), itemID(a)))
+		if c := strings.Compare(field(b, path), field(a, path)); c != 0 {
+			return c
+		}
+		return strings.Compare(itemID(b), itemID(a))
 	})
 	return out[:min(len(out), recentItems)]
 }

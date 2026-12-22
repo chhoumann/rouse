@@ -21,6 +21,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -95,6 +96,10 @@ const (
 	// maxSecretFileBytes matches standard HTTP header limits so a misconfigured
 	// file: secret ref cannot pull an unbounded file into memory.
 	maxSecretFileBytes = 64 << 10
+	// maxErrorBody bounds the error response a delivery reads to quote from:
+	// room for the longest secret a receiver can echo. A longer body is not
+	// quoted, since redaction cannot see a secret the limit cut in two.
+	maxErrorBody = maxSecretFileBytes
 )
 
 // Envelope is what a target receives: the latest transition plus any earlier
@@ -132,12 +137,12 @@ type Target struct {
 }
 
 // IsWebhook reports whether this target is a webhook target.
-func (t *Target) IsWebhook() bool { return t != nil && t.webhook != nil }
+func (t *Target) IsWebhook() bool { return t.webhook != nil }
 
 // HasURLPrefix reports whether this webhook target is scoped by url_prefix
 // rather than a single fixed url.
 func (t *Target) HasURLPrefix() bool {
-	return t != nil && t.webhook != nil && t.webhook.urlPrefix != ""
+	return t.webhook != nil && t.webhook.urlPrefix != ""
 }
 
 func New(name string, cfg Config) (*Target, error) {
@@ -514,26 +519,30 @@ func ExpandEnv(s string) (string, error) {
 	return out, nil
 }
 
+// errBadSecretRef does not quote the ref, which may be a raw secret, and neither
+// do the other errors for a ref that does not parse.
+var errBadSecretRef = errors.New("invalid secret ref: want env:VAR or file:/abs/path")
+
 // parseSecretRef parses a secret reference of the form "env:VAR_NAME" or
 // "file:/abs/path".
 func parseSecretRef(ref string) (kind, loc string, err error) {
 	kind, loc, found := strings.Cut(ref, ":")
 	if !found {
-		return "", "", fmt.Errorf("invalid secret ref %q: want env:VAR or file:/abs/path", ref)
+		return "", "", errBadSecretRef
 	}
 	switch kind {
 	case "env":
 		if !isValidEnvName(loc) {
-			return "", "", fmt.Errorf("invalid env secret ref %q: invalid environment variable name %q", ref, loc)
+			return "", "", errors.New("invalid env secret ref: want env:VAR with a valid environment variable name")
 		}
 		return kind, loc, nil
 	case "file":
 		if loc == "" || strings.ContainsRune(loc, '\x00') || !filepath.IsAbs(loc) {
-			return "", "", fmt.Errorf("invalid file secret ref %q: want an absolute file path", ref)
+			return "", "", errors.New("invalid file secret ref: want file: and an absolute path")
 		}
 		return kind, loc, nil
 	default:
-		return "", "", fmt.Errorf("invalid secret ref %q: want env:VAR or file:/abs/path", ref)
+		return "", "", errBadSecretRef
 	}
 }
 
@@ -583,7 +592,7 @@ func resolveSecretRef(ref string) (string, error) {
 		}
 		return val, nil
 	default:
-		return "", fmt.Errorf("invalid secret ref %q", ref)
+		return "", errBadSecretRef
 	}
 }
 
@@ -619,6 +628,12 @@ func isValidHeaderName(s string) bool {
 	return true
 }
 
+// foldHeader is the key a watch's header is compared by. CGI and WSGI backends
+// read "_" and "-" in a header name alike, so X_Tenant would pass for X-Tenant.
+func foldHeader(name string) string {
+	return http.CanonicalHeaderKey(strings.ReplaceAll(name, "_", "-"))
+}
+
 func hasHeaderControlChar(s string) bool {
 	return strings.ContainsAny(s, "\r\n\x00")
 }
@@ -650,12 +665,23 @@ var reservedSignatureHeaders = map[string]bool{
 	"Cookie":              true,
 }
 
+// asciiLower lowercases only A-Z. Unicode folds letters such as U+0130 onto
+// ASCII ones, but IDNA, which picks the host that is dialed, does not.
+func asciiLower(s string) string {
+	return strings.Map(func(r rune) rune {
+		if 'A' <= r && r <= 'Z' {
+			return r + 'a' - 'A'
+		}
+		return r
+	}, s)
+}
+
 func normalizeAuthority(u *url.URL) (string, error) {
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "http" && scheme != "https" {
 		return "", fmt.Errorf("scheme must be http or https")
 	}
-	host := strings.ToLower(u.Hostname())
+	host := asciiLower(u.Hostname())
 	if host == "" {
 		return "", errors.New("host is required")
 	}
@@ -672,9 +698,22 @@ func normalizeAuthority(u *url.URL) (string, error) {
 	return scheme + "://" + host, nil
 }
 
+var hexEscape = regexp.MustCompile(`%[0-9A-Fa-f]{2}`)
+
+// unescapeLenient decodes every valid percent-escape in s and keeps any other
+// "%" as it is, where url.PathUnescape decodes nothing at all.
+func unescapeLenient(s string) string {
+	return hexEscape.ReplaceAllStringFunc(s, func(esc string) string {
+		b, _ := hex.DecodeString(esc[1:])
+		return string(b)
+	})
+}
+
 // validateCleanURLPath rejects raw or percent-encoded traversal segments,
 // encoded slashes, backslashes, double slashes, and control characters so URL
-// prefix checks cannot be bypassed by path normalization differences.
+// prefix checks cannot be bypassed by path normalization differences. A backend
+// may drop a ";" path parameter or decode a second time, so neither may hide a
+// dot segment.
 func validateCleanURLPath(u *url.URL) (string, error) {
 	rawPath := u.EscapedPath()
 	lower := strings.ToLower(rawPath)
@@ -683,21 +722,25 @@ func validateCleanURLPath(u *url.URL) (string, error) {
 			return "", fmt.Errorf("path contains forbidden sequence %q", bad)
 		}
 	}
-	for _, r := range rawPath {
-		if r < 0x20 || r == 0x7f {
-			return "", errors.New("path contains control characters")
-		}
-	}
 	for _, seg := range strings.Split(rawPath, "/") {
-		if seg == "." || seg == ".." {
-			return "", errors.New("path contains dot segment")
-		}
 		unesc, err := url.PathUnescape(seg)
 		if err != nil {
 			return "", fmt.Errorf("invalid percent-encoding in path: %w", err)
 		}
-		if unesc == "." || unesc == ".." || strings.ContainsAny(unesc, `/\`) {
-			return "", errors.New("path contains encoded traversal or separator")
+		if strings.ContainsFunc(unesc, unicode.IsControl) {
+			return "", errors.New("path contains control characters")
+		}
+		if strings.ContainsAny(unesc, `/\`) {
+			return "", errors.New("path contains encoded separator")
+		}
+		twice := unescapeLenient(unesc)
+		if strings.ContainsFunc(twice, unicode.IsControl) {
+			return "", errors.New("path contains double-encoded control characters")
+		}
+		for _, part := range strings.FieldsFunc(twice, func(r rune) bool { return r == '/' || r == '\\' }) {
+			if name, _, _ := strings.Cut(part, ";"); name == "." || name == ".." {
+				return "", errors.New("path contains dot segment")
+			}
 		}
 	}
 	p := u.Path
@@ -741,7 +784,7 @@ func ValidateURLPrefix(raw string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("url_prefix: %w", err)
 	}
-	return auth + cleanPath, nil
+	return auth + (&url.URL{Path: cleanPath}).EscapedPath(), nil
 }
 
 // MatchURLPrefix verifies rawURL strictly matches rawPrefix under exact
@@ -832,9 +875,6 @@ func validateSignatureHeader(name string) error {
 // true, it also checks that every referenced env var or secret file currently
 // resolves to a non-empty value without storing the resolved values in spec.
 func NormalizeAndValidateWebhookSpec(spec *WebhookSpec, resolveSecrets bool) error {
-	if spec == nil {
-		return errors.New("webhook spec is required")
-	}
 	u, err := url.Parse(spec.URL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Opaque != "" {
 		return fmt.Errorf("webhook url must be an http(s) URL, got %q", redact.URL(spec.URL))
@@ -862,7 +902,7 @@ func NormalizeAndValidateWebhookSpec(spec *WebhookSpec, resolveSecrets bool) err
 		if hasHeaderControlChar(val) {
 			return fmt.Errorf("webhook header %s: value contains control characters", name)
 		}
-		canon := http.CanonicalHeaderKey(name)
+		canon := foldHeader(name)
 		if forbiddenStaticWebhookHeaders[canon] {
 			return fmt.Errorf("webhook header %s cannot be set directly; use bearer or secret_headers with a secret ref (env:VAR or file:/abs/path)", name)
 		}
@@ -895,7 +935,7 @@ func NormalizeAndValidateWebhookSpec(spec *WebhookSpec, resolveSecrets bool) err
 		if !isValidHeaderName(name) {
 			return fmt.Errorf("webhook secret_header: invalid name %q", name)
 		}
-		canon := http.CanonicalHeaderKey(name)
+		canon := foldHeader(name)
 		if reservedRouseWebhookHeaders[canon] {
 			return fmt.Errorf("webhook secret_header %s is reserved by rouse", name)
 		}
@@ -930,7 +970,7 @@ func NormalizeAndValidateWebhookSpec(spec *WebhookSpec, resolveSecrets bool) err
 		sigHeader = "X-Rouse-Signature"
 	}
 	if spec.Secret != "" {
-		if seenHeaders[http.CanonicalHeaderKey(sigHeader)] {
+		if seenHeaders[foldHeader(sigHeader)] {
 			return fmt.Errorf("webhook header %s conflicts with signature header", sigHeader)
 		}
 		if _, _, err := parseSecretRef(spec.Secret); err != nil {
@@ -960,9 +1000,6 @@ func NormalizeAndValidateWebhookSpec(spec *WebhookSpec, resolveSecrets bool) err
 func (t *Target) ValidateWatchWebhook(spec *WebhookSpec) error {
 	if !t.IsWebhook() {
 		return fmt.Errorf("target %q is not a webhook target", t.Name)
-	}
-	if spec == nil {
-		return errors.New("webhook spec is required")
 	}
 	if spec.Bearer != "" || spec.Secret != "" || len(spec.SecretHeaders) > 0 || spec.SignatureHeader != "" {
 		return fmt.Errorf("webhook credentials and signature_header are controlled by target %q and cannot be set on the watch", t.Name)
@@ -995,12 +1032,15 @@ func (t *Target) ValidateWatchWebhook(spec *WebhookSpec) error {
 		if hasHeaderControlChar(val) {
 			return fmt.Errorf("webhook header %s: value contains control characters", name)
 		}
-		canon := http.CanonicalHeaderKey(name)
+		canon := foldHeader(name)
 		if forbiddenStaticWebhookHeaders[canon] {
 			return fmt.Errorf("webhook header %s cannot be set on a watch; configure credentials on target %q", name, t.Name)
 		}
 		if reservedRouseWebhookHeaders[canon] {
 			return fmt.Errorf("webhook header %s is reserved by rouse", name)
+		}
+		if canon == "Connection" {
+			return errors.New("webhook header Connection cannot be set on a watch: it makes a proxy drop the headers it names")
 		}
 		if w.reservedHeaderKeys[canon] {
 			return fmt.Errorf("webhook header %s cannot override a header configured on target %q", name, t.Name)
@@ -1049,12 +1089,9 @@ func validateWebhookJSONBody(label string, raw json.RawMessage) (json.RawMessage
 	if len(trimmed) == 0 {
 		return nil, nil
 	}
-	if !json.Valid(trimmed) {
-		return nil, fmt.Errorf("%s must be valid JSON", label)
-	}
 	var compacted bytes.Buffer
 	if err := json.Compact(&compacted, trimmed); err != nil {
-		return nil, fmt.Errorf("%s: %w", label, err)
+		return nil, fmt.Errorf("%s must be valid JSON", label)
 	}
 	return json.RawMessage(compacted.Bytes()), nil
 }
@@ -1083,10 +1120,8 @@ func renderWebhookBody(raw json.RawMessage, env Envelope, deliveryID string) ([]
 		"{{summary}}", env.Summary,
 		"{{at}}", at,
 	)
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
 	var doc any
-	if err := dec.Decode(&doc); err != nil {
+	if err := transition.Decode(raw, &doc); err != nil {
 		return nil, fmt.Errorf("webhook body: %w", err)
 	}
 	var walk func(v any) any
@@ -1108,16 +1143,9 @@ func renderWebhookBody(raw json.RawMessage, env Envelope, deliveryID string) ([]
 			return v
 		}
 	}
-	doc = walk(doc)
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(doc); err != nil {
+	rendered, err := transition.Canonical(walk(doc))
+	if err != nil {
 		return nil, fmt.Errorf("webhook body: %w", err)
-	}
-	rendered := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
-	if !json.Valid(rendered) {
-		return nil, errors.New("webhook body: rendered payload is not valid JSON")
 	}
 	return rendered, nil
 }
@@ -1142,7 +1170,7 @@ type webhookTargetState struct {
 	secretRef          string
 	secretEnvVal       []byte
 	sigHeader          string
-	reservedHeaderKeys map[string]bool
+	reservedHeaderKeys map[string]bool // by foldHeader
 }
 
 func (w *webhookTargetState) resolveDelivery(rawURL, methodOverride string, watchHeaders map[string]string, bodySpec, expireBodySpec json.RawMessage, payload []byte, env Envelope) (webhookRequest, []byte, error) {
@@ -1232,9 +1260,9 @@ func (t *Target) DeliverWithSpec(ctx context.Context, spec WebhookSpec, env Enve
 	if err := t.ValidateWatchWebhook(&spec); err != nil {
 		return err
 	}
-	rawURL := spec.URL
+	rawURL := t.webhook.fixedURL
 	if rawURL == "" {
-		rawURL = t.webhook.fixedURL
+		rawURL = spec.URL
 	}
 	req, payload, err := t.webhook.resolveDelivery(rawURL, spec.Method, spec.Headers, spec.Body, spec.ExpireBody, nil, env)
 	if err != nil {
@@ -1258,9 +1286,6 @@ func idempotencyKey(env Envelope) string {
 
 func sendWebhook(ctx context.Context, cfg webhookRequest, payload []byte, env Envelope) error {
 	method := cfg.method
-	if method == "" {
-		method = http.MethodPost
-	}
 	body := payload
 	if len(cfg.customBody) > 0 {
 		body = cfg.customBody
@@ -1304,11 +1329,17 @@ func sendWebhook(ctx context.Context, cfg webhookRequest, payload []byte, env En
 		return fmt.Errorf("%s %s: %s", method, shown, redact.Secrets(err.Error(), cfg.secrets...))
 	}
 	defer resp.Body.Close()
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-	if resp.StatusCode/100 != 2 {
-		return fmt.Errorf("%s %s: %s: %s", method, shown, resp.Status, redact.Secrets(tail(respBody), cfg.secrets...))
+	if resp.StatusCode/100 == 2 {
+		io.CopyN(io.Discard, resp.Body, 512) // a drained connection is reused
+		return nil
 	}
-	return nil
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody+1))
+	if err != nil || len(respBody) > maxErrorBody {
+		respBody = []byte("(body too long or cut off)")
+	}
+	// Redact the whole body before cutting it, so no secret shows in part.
+	quoted := redact.Secrets(strings.TrimSpace(string(respBody)), cfg.secrets...)
+	return fmt.Errorf("%s %s: %s: %s", method, shown, redact.Secrets(resp.Status, cfg.secrets...), quoted[:min(len(quoted), tailMax)])
 }
 
 // DeliverWebhook resolves secret references from a standalone inline
@@ -1455,6 +1486,10 @@ func webhookTarget(cfg Config) (*webhookTargetState, func(context.Context, []byt
 		reserved[canonSig] = true
 	}
 
+	folded := make(map[string]bool, len(reserved))
+	for name := range reserved {
+		folded[foldHeader(name)] = true
+	}
 	st := &webhookTargetState{
 		fixedURL:           fixedURL,
 		urlPrefix:          urlPrefix,
@@ -1465,7 +1500,7 @@ func webhookTarget(cfg Config) (*webhookTargetState, func(context.Context, []byt
 		secretRef:          cfg.Secret,
 		secretEnvVal:       secretEnvVal,
 		sigHeader:          sigHeader,
-		reservedHeaderKeys: reserved,
+		reservedHeaderKeys: folded,
 	}
 	deliver := func(ctx context.Context, payload []byte, env Envelope) error {
 		if st.fixedURL == "" {
@@ -1502,14 +1537,6 @@ func (w *tailWriter) String() string {
 	s := strings.TrimSpace(string(w.buf))
 	if w.dropped {
 		s = "..." + s
-	}
-	return s
-}
-
-func tail(b []byte) string {
-	s := strings.TrimSpace(string(b))
-	if len(s) > tailMax {
-		s = "..." + s[len(s)-tailMax:]
 	}
 	return s
 }

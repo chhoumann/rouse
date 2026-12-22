@@ -3,6 +3,7 @@ package redact
 
 import (
 	"cmp"
+	"encoding/base64"
 	"html"
 	"net/http"
 	"net/url"
@@ -25,23 +26,40 @@ func URL(raw string) string {
 	return u.String()
 }
 
+// minSecret is the shortest query value redacted on its own: NIST SP 800-63B's
+// minimum password length. A shorter one, such as page=1, is no credential, and
+// redacting it would garble the error around it.
+const minSecret = 8
+
 // URLSecrets are the forms in which a server can quote the credentials of
-// the URL raw it was sent: its query and each of its parameters, raw,
-// decoded and escaped for HTML, and its user info. A parameter on its own
-// catches a server that quotes the query in an order or form no whole query
-// matches, such as a relative link with "&" written as "&amp;".
+// the URL raw it was sent: its query, each of its parameters and their values,
+// raw, decoded and escaped for HTML, and its user info, also as the Basic
+// credential it is sent as. A parameter on its own catches a server that quotes
+// the query in an order or form no whole query matches, such as a relative link
+// with "&" written as "&amp;".
 func URLSecrets(raw string) []string {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return []string{raw}
 	}
+	parts := []string{u.RawQuery}
+	for param := range strings.SplitSeq(u.RawQuery, "&") {
+		parts = append(parts, param)
+		if _, value, _ := strings.Cut(param, "="); len(value) >= minSecret {
+			parts = append(parts, value)
+		}
+	}
 	var secrets []string
-	for _, q := range append([]string{u.RawQuery}, strings.Split(u.RawQuery, "&")...) {
+	for _, q := range parts {
 		decoded, _ := url.QueryUnescape(q)
 		secrets = append(secrets, q, decoded, html.EscapeString(q), html.EscapeString(decoded))
 	}
+	if u.User == nil {
+		return secrets
+	}
 	password, _ := u.User.Password()
-	return append(secrets, u.User.String(), password)
+	basic := base64.StdEncoding.EncodeToString([]byte(u.User.Username() + ":" + password))
+	return append(secrets, u.User.String(), password, basic)
 }
 
 var urlPattern = regexp.MustCompile(`(?i)https?://[^\s"'<>]+`)

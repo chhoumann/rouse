@@ -216,7 +216,7 @@ func watch(ctx context.Context, c *api.Client, args []string, out io.Writer) err
 	}
 	spec.Policy.Cooldown = *cooldown
 
-	w, err := c.AddWatchWithOptions(ctx, spec, api.AddWatchOptions{NoVerify: *noVerify})
+	w, err := c.AddWatch(ctx, spec, api.AddWatchOptions{NoVerify: *noVerify})
 	if err != nil {
 		var apiErr *api.APIError
 		if !*noVerify && errors.As(err, &apiErr) && (apiErr.Code == http.StatusUnprocessableEntity || apiErr.Code == http.StatusBadGateway) {
@@ -233,7 +233,7 @@ func watch(ctx context.Context, c *api.Client, args []string, out io.Writer) err
 	}
 	fmt.Fprintf(out, "%s watching %s -> %s every %s", w.ID, w.Subject, watchTargetLabel(w.Spec), every)
 	if w.Ref != "" {
-		fmt.Fprintf(out, " ref=%s", w.Ref)
+		fmt.Fprintf(out, " ref=%s", transition.OneLine(w.Ref))
 	}
 	if !w.ExpiresAt.IsZero() {
 		fmt.Fprintf(out, " expires=%s", w.ExpiresAt.UTC().Format(time.RFC3339))
@@ -304,7 +304,7 @@ func list(ctx context.Context, c *api.Client, args []string, out io.Writer) erro
 	}
 	tw := table(out, "ID", "STATUS", "SUBJECT", "TARGET", "REF", "EXPIRES", "LAST POLL", "ERROR")
 	for _, w := range watches {
-		refCell := w.Ref
+		refCell := transition.OneLine(w.Ref)
 		if refCell == "" {
 			refCell = "-"
 		}
@@ -313,7 +313,7 @@ func list(ctx context.Context, c *api.Client, args []string, out io.Writer) erro
 			expCell = w.ExpiresAt.UTC().Format(time.RFC3339)
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			w.ID, w.Status, w.Subject, watchTargetLabel(w.Spec), refCell, expCell, ago(w.LastPollAt), w.LastError)
+			w.ID, w.Status, w.Subject, watchTargetLabel(w.Spec), refCell, expCell, ago(w.LastPollAt), transition.OneLine(w.LastError))
 	}
 	return tw.Flush()
 }
@@ -339,7 +339,7 @@ func show(ctx context.Context, c *api.Client, args []string, out io.Writer) erro
 	fmt.Fprintf(out, "subject     %s\n", w.Subject)
 	fmt.Fprintf(out, "origin      %s\n", w.Origin)
 	if w.Ref != "" {
-		fmt.Fprintf(out, "ref         %s\n", w.Ref)
+		fmt.Fprintf(out, "ref         %s\n", transition.OneLine(w.Ref))
 	}
 	if w.Spec.Target != "" {
 		fmt.Fprintf(out, "target      %s\n", w.Spec.Target)
@@ -376,7 +376,7 @@ func show(ctx context.Context, c *api.Client, args []string, out io.Writer) erro
 	fmt.Fprintf(out, "interval    %s\n", every)
 	fmt.Fprintf(out, "last_poll   %s\n", ago(w.LastPollAt))
 	if w.LastError != "" {
-		fmt.Fprintf(out, "last_error  %s\n", w.LastError)
+		fmt.Fprintf(out, "last_error  %s\n", transition.OneLine(w.LastError))
 	}
 	fmt.Fprintf(out, "created_at  %s\n", w.CreatedAt.UTC().Format(time.RFC3339))
 	return nil
@@ -577,7 +577,7 @@ func outbox(ctx context.Context, c *api.Client, args []string, out io.Writer) er
 	}
 	tw := table(out, "ID", "STATUS", "ATTEMPTS", "TARGET", "SUMMARY", "ERROR")
 	for _, r := range rows {
-		fmt.Fprintf(tw, "%d\t%s\t%d\t%s\t%s\t%s\n", r.ID, r.Status, r.Attempts, r.Target, r.Summary, firstLine(r.LastError))
+		fmt.Fprintf(tw, "%d\t%s\t%d\t%s\t%s\t%s\n", r.ID, r.Status, r.Attempts, r.Target, r.Summary, transition.OneLine(firstLine(r.LastError)))
 	}
 	return tw.Flush()
 }

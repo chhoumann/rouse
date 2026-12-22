@@ -39,12 +39,23 @@ func Summary(subject string, t Transition) string {
 	if t.Completed {
 		line += " (completed)"
 	}
-	return oneLine(line)
+	line = OneLine(line)
+	if len(line) > maxSummary {
+		line = strings.ToValidUTF8(line[:maxSummary], "") + "..."
+	}
+	return line
 }
 
-// oneLine escapes control characters, such as a newline in a map key, as Go
-// writes them in a string literal, so a summary stays one line.
-func oneLine(s string) string {
+// maxSummary keeps a summary deliverable: Linux refuses to run a command with
+// an argument or environment string over 128 KiB. Half of that leaves room for
+// the text a target's template puts around it. The full values ride in the
+// wake's state and before.
+const maxSummary = 64 << 10
+
+// OneLine escapes control characters, such as a newline in a map key, as Go
+// writes them in a string literal, so text from elsewhere stays one line and
+// cannot drive a terminal.
+func OneLine(s string) string {
 	var b strings.Builder
 	for _, r := range s {
 		if unicode.IsControl(r) {
@@ -238,13 +249,6 @@ func extractItemHint(m map[string]any) (itemHint, bool) {
 		return itemHint{}, false
 	}
 	return itemHint{number: n, author: author}, true
-}
-
-// sameValue compares two values the fingerprint already encoded.
-func sameValue(a, b any) bool {
-	ak, _ := valueKey(a)
-	bk, _ := valueKey(b)
-	return string(ak) == string(bk)
 }
 
 func isScalar(v any) bool {

@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -45,6 +46,27 @@ func sqliteDSN(path string) string {
 	return u.String()
 }
 
+// makePrivate leaves the database at path, created if missing, readable only by
+// its owner: it holds the headers of API watches and what private repositories
+// report. SQLite gives new -wal and -shm files the database's mode, and a crash
+// can leave old ones behind. An existing file is never opened here, since
+// closing it would drop the locks SQLite holds on it in this process.
+func makePrivate(path string) error {
+	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			return err
+		}
+		f.Close()
+	}
+	for _, name := range []string{path, path + "-wal", path + "-shm"} {
+		if err := os.Chmod(name, 0o600); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
 // Open opens or creates the database at path and migrates it.
 //
 // busy_timeout bounds how long a writer waits for the lock. _txlock=immediate
@@ -53,6 +75,9 @@ func sqliteDSN(path string) string {
 func Open(path string) (*Store, error) {
 	if path != ":memory:" {
 		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return nil, err
+		}
+		if err := makePrivate(path); err != nil {
 			return nil, err
 		}
 	}

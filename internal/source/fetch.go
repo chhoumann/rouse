@@ -200,6 +200,11 @@ func excerpt(body []byte, url string, header http.Header) string {
 	return strings.TrimSpace(s[:min(len(s), 200)])
 }
 
+// maxRateLimitWait bounds how long an upstream can put off the next poll. Quota
+// windows run up to a day, and asking once a day costs one request, while a
+// reset time in the wrong unit would silence the watch for good.
+const maxRateLimitWait = 24 * time.Hour
+
 // rateLimit reads Retry-After and the X-RateLimit-* convention on 403 and
 // 429. A 429, or a 403 whose body speaks of a rate limit, with neither is
 // still a rate limit, with no time given.
@@ -207,17 +212,22 @@ func (f *Fetcher) rateLimit(resp *http.Response, body []byte) (time.Time, bool) 
 	if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusForbidden {
 		return time.Time{}, false
 	}
+	latest := f.Now().Add(maxRateLimitWait)
 	if s := resp.Header.Get("Retry-After"); s != "" {
 		if secs, err := strconv.Atoi(s); err == nil {
+			secs = max(0, min(secs, int(maxRateLimitWait/time.Second)))
 			return f.Now().Add(time.Duration(secs) * time.Second), true
 		}
 		if at, err := http.ParseTime(s); err == nil {
+			if at.After(latest) {
+				at = latest
+			}
 			return at, true
 		}
 	}
 	if resp.Header.Get("X-RateLimit-Remaining") == "0" {
 		if reset, err := strconv.ParseInt(resp.Header.Get("X-RateLimit-Reset"), 10, 64); err == nil {
-			return time.Unix(reset, 0), true
+			return time.Unix(max(0, min(reset, latest.Unix())), 0), true
 		}
 	}
 	limited := resp.StatusCode == http.StatusTooManyRequests || bytes.Contains(bytes.ToLower(body), []byte("rate limit"))

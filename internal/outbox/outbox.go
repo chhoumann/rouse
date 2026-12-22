@@ -185,7 +185,6 @@ func (w *Worker) DeliverOne(ctx context.Context, targetName string) (bool, error
 	if err != nil || claim == nil {
 		return false, err
 	}
-	recordCtx := context.WithoutCancel(ctx)
 	last := claim.Rows[len(claim.Rows)-1]
 	env, err := envelope(claim.Rows)
 	if err == nil {
@@ -213,7 +212,9 @@ func (w *Worker) DeliverOne(ctx context.Context, targetName string) (bool, error
 	}
 	if err != nil {
 		if ctx.Err() != nil {
-			return true, w.Store.Release(recordCtx, claim, w.now())
+			return true, w.record(ctx, func(ctx context.Context) error {
+				return w.Store.Release(ctx, claim, w.now())
+			})
 		}
 		// A row coalesced into a retrying backlog must not reset its backoff.
 		attempts := 0
@@ -221,10 +222,32 @@ func (w *Worker) DeliverOne(ctx context.Context, targetName string) (bool, error
 			attempts = max(attempts, r.Attempts)
 		}
 		w.log().Warn("delivery failed", "target", targetName, "subject", last.Subject, "event", last.EventID, "attempt", attempts, "err", err)
-		return true, w.Store.Failed(recordCtx, claim, w.now().Add(w.backoff(attempts)), maxAttempts, err.Error())
+		return true, w.record(ctx, func(ctx context.Context) error {
+			return w.Store.Failed(ctx, claim, w.now().Add(w.backoff(attempts)), maxAttempts, err.Error())
+		})
 	}
 	w.log().Info("delivered", "target", targetName, "subject", last.Subject, "event", last.EventID, "count", len(claim.Rows))
-	return true, w.Store.Delivered(recordCtx, claim, w.now())
+	return true, w.record(ctx, func(ctx context.Context) error {
+		return w.Store.Delivered(ctx, claim, w.now())
+	})
+}
+
+// record commits the outcome of a claim, past cancellation of ctx. Claimed
+// rows block their stream until it lands, so a write the database refuses (a
+// full disk, a lock another process holds) is retried until shutdown, after
+// which the next start returns the rows to pending.
+func (w *Worker) record(ctx context.Context, write func(context.Context) error) error {
+	for attempt := 1; ; attempt++ {
+		err := write(context.WithoutCancel(ctx))
+		if err == nil || ctx.Err() != nil {
+			return err
+		}
+		w.log().Error("record delivery outcome", "err", err)
+		select {
+		case <-ctx.Done():
+		case <-time.After(w.backoff(attempt)):
+		}
+	}
 }
 
 func (w *Worker) backoff(attempt int) time.Duration {

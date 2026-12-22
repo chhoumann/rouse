@@ -71,7 +71,11 @@ type rig struct {
 }
 
 func newRig(t *testing.T, backoffBase time.Duration) *rig {
-	s, err := store.Open(filepath.Join(t.TempDir(), "rouse.db"))
+	return newRigAt(t, filepath.Join(t.TempDir(), "rouse.db"), backoffBase)
+}
+
+func newRigAt(t *testing.T, path string, backoffBase time.Duration) *rig {
+	s, err := store.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}

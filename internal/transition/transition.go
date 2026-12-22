@@ -163,12 +163,6 @@ func Compile(cfg PolicyConfig) (Policy, error) {
 // Predicates (EmitWhen, SuppressWhen, AutoComplete) see the new fields, plus
 // the previous fields under "prev".
 func Evaluate(prev Snapshot, next Observation, p Policy, now time.Time) (Snapshot, *Transition, error) {
-	if !p.compiled {
-		return prev, nil, errors.New("policy must be compiled with Compile")
-	}
-	if prev.Completed {
-		return prev, nil, nil
-	}
 	return Compare(prev, p.Filter(next), p, now)
 }
 

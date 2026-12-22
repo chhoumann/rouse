@@ -11,7 +11,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
@@ -37,14 +36,10 @@ func sqliteDSN(path string) string {
 	if path == ":memory:" {
 		return ":memory:?" + sqliteDSNQuery
 	}
-	slashed := filepath.ToSlash(path)
-	if filepath.VolumeName(path) != "" && !strings.HasPrefix(slashed, "/") {
-		slashed = "/" + slashed
-	}
 	u := &url.URL{
 		Scheme:   "file",
 		OmitHost: true,
-		Path:     slashed,
+		Path:     path,
 		RawQuery: sqliteDSNQuery,
 	}
 	return u.String()

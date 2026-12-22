@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math/rand/v2"
 	"slices"
 	"sync"
@@ -53,19 +54,7 @@ func (w *Worker) log() *slog.Logger {
 }
 
 func (w *Worker) targetNames() []string {
-	names := make([]string, 0, len(w.Targets)+1)
-	hasInline := false
-	for name := range w.Targets {
-		if name == target.InlineWebhookName {
-			hasInline = true
-		}
-		names = append(names, name)
-	}
-	if !hasInline {
-		names = append(names, target.InlineWebhookName)
-	}
-	slices.Sort(names)
-	return names
+	return append(slices.Sorted(maps.Keys(w.Targets)), target.InlineWebhookName)
 }
 
 func (w *Worker) initChansLocked() {
@@ -187,7 +176,7 @@ func (w *Worker) DeliverOne(ctx context.Context, targetName string) (bool, error
 	coalesce := false
 	maxAttempts := target.DefaultMaxAttempts
 	if t != nil {
-		coalesce = t.Coalesce && !isInline
+		coalesce = t.Coalesce
 		maxAttempts = t.MaxAttempts
 	}
 	claim, err := w.Store.Claim(ctx, targetName, w.now(), coalesce)

@@ -176,7 +176,7 @@ func (h *harness) events(subject string) []api.Event {
 
 func (h *harness) watch(spec api.WatchSpec) api.Watch {
 	h.t.Helper()
-	w, err := h.client.AddWatch(context.Background(), spec)
+	w, err := h.client.AddWatch(context.Background(), spec, api.AddWatchOptions{})
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -185,7 +185,7 @@ func (h *harness) watch(spec api.WatchSpec) api.Watch {
 
 func (h *harness) watchNoVerify(spec api.WatchSpec) api.Watch {
 	h.t.Helper()
-	w, err := h.client.AddWatchWithOptions(context.Background(), spec, api.AddWatchOptions{NoVerify: true})
+	w, err := h.client.AddWatch(context.Background(), spec, api.AddWatchOptions{NoVerify: true})
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -753,13 +753,13 @@ func TestWatchMissingATargetArgIsRejected(t *testing.T) {
 	defer srv.Close()
 	h := start(t, "targets:\n  orca: {type: exec, command: [\"true\", --to, \"{{.Args.to}}\"]}\n")
 	spec := api.WatchSpec{Kind: "http.json", Ref: srv.URL + "/x", Fields: map[string]string{"s": "s"}, Target: "orca"}
-	_, err := h.client.AddWatch(context.Background(), spec)
+	_, err := h.client.AddWatch(context.Background(), spec, api.AddWatchOptions{})
 	var apiErr *api.APIError
 	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusBadRequest || !strings.Contains(apiErr.Message, `"to"`) {
 		t.Fatalf("watch without --arg to: err = %v, want 400 naming to", err)
 	}
 	spec.Args = map[string]string{"to": "bot:x"}
-	if _, err := h.client.AddWatch(context.Background(), spec); err != nil {
+	if _, err := h.client.AddWatch(context.Background(), spec, api.AddWatchOptions{}); err != nil {
 		t.Fatalf("watch with its arg: %v", err)
 	}
 }
@@ -1239,7 +1239,7 @@ func TestNoisyChecksOverrideTheQuietDefault(t *testing.T) {
 	t.Setenv("GITHUB_TOKEN", "test-token")
 	h := start(t, fmt.Sprintf("github_api_url: %s\ntargets:\n  a: {type: exec, command: [\"true\"]}\n", gh.URL))
 	spec := api.WatchSpec{Kind: "github.pr", Ref: "acme/app#13", Target: "a", Interval: "20ms", Policy: api.PolicySpec{Noisy: []string{"checks"}}}
-	w, err := h.client.AddWatch(context.Background(), spec)
+	w, err := h.client.AddWatch(context.Background(), spec, api.AddWatchOptions{})
 	if err != nil {
 		t.Fatalf("noisy checks on a pull request: %v", err)
 	}
@@ -1251,7 +1251,7 @@ func TestNoisyChecksOverrideTheQuietDefault(t *testing.T) {
 	wantEvents(t, h.events("github.pr:acme/app#13"), "noisy: github.pr:acme/app#13: checks changed (~lint) (noisy wake 1)")
 
 	spec.Policy.Quiet = []string{"checks"}
-	_, err = h.client.AddWatch(context.Background(), spec)
+	_, err = h.client.AddWatch(context.Background(), spec, api.AddWatchOptions{})
 	var apiErr *api.APIError
 	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusBadRequest || !strings.Contains(apiErr.Message, "both noisy and quiet") {
 		t.Fatalf("checks both noisy and quiet in one policy: err = %v, want 400", err)
@@ -2169,10 +2169,10 @@ func TestRepoLiveUpgradeFromV040Snapshot(t *testing.T) {
 	spec := api.WatchSpec{ID: "repo-v040", Kind: "github.repo", Ref: "acme/app", Target: "a", Interval: "20ms"}
 	specRaw, _ := json.Marshal(spec)
 	now := time.Now().UTC()
-	if _, err := s.InsertWatch(context.Background(), store.Watch{
+	if _, _, err := s.InsertWatchWithBaseline(context.Background(), store.Watch{
 		ID: "repo-v040", Subject: "github.repo:acme/app", ResetKey: "acme/app",
 		Spec: specRaw, Origin: store.OriginConfig, Interval: 20 * time.Millisecond, CreatedAt: now,
-	}); err != nil {
+	}, now, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Apply(context.Background(), now, store.Batch{
@@ -2343,7 +2343,7 @@ func TestControlPlaneValidationAndBounds(t *testing.T) {
 
 	// API http.json watch with reserved field "prev" returns 400.
 	_, err = h.client.AddWatch(context.Background(),
-		api.WatchSpec{Kind: "http.json", Ref: "http://127.0.0.1:1/x", Target: "a", Fields: map[string]string{"prev": "x"}})
+		api.WatchSpec{Kind: "http.json", Ref: "http://127.0.0.1:1/x", Target: "a", Fields: map[string]string{"prev": "x"}}, api.AddWatchOptions{})
 	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusBadRequest || !strings.Contains(apiErr.Message, "prev") {
 		t.Fatalf("reserved field prev via API: err = %v, want 400 naming prev", err)
 	}
@@ -2352,7 +2352,7 @@ func TestControlPlaneValidationAndBounds(t *testing.T) {
 	_, err = h.client.AddWatch(context.Background(), api.WatchSpec{
 		Kind: "http.json", Ref: "http://127.0.0.1:1/x", Target: "a", Fields: map[string]string{"s": "s"},
 		Policy: api.PolicySpec{EmitWhen: transition.Match{"s": {Regex: "[unclosed"}}},
-	})
+	}, api.AddWatchOptions{})
 	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusBadRequest {
 		t.Fatalf("invalid regex via API: err = %v, want 400", err)
 	}
@@ -2551,7 +2551,7 @@ func TestRegistrationVerificationFailsFastAndRedactsSecrets(t *testing.T) {
 
 	// Missing GitHub PR fails fast with 422 and is not persisted.
 	_, err := h.client.AddWatch(context.Background(),
-		api.WatchSpec{Kind: "github.pr", Ref: "acme/app#404", Target: "a"})
+		api.WatchSpec{Kind: "github.pr", Ref: "acme/app#404", Target: "a"}, api.AddWatchOptions{})
 	var apiErr *api.APIError
 	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusUnprocessableEntity || !strings.Contains(apiErr.Message, "404") {
 		t.Fatalf("missing PR: err = %v, want 422 mentioning 404", err)
@@ -2563,7 +2563,7 @@ func TestRegistrationVerificationFailsFastAndRedactsSecrets(t *testing.T) {
 		Kind: "http.json", Ref: srv.URL + "/x?token=q-secret-123",
 		Fields: map[string]string{"s": "s"}, Target: "a",
 		Headers: map[string]string{"Authorization": "Bearer hdr-secret-456"},
-	})
+	}, api.AddWatchOptions{})
 	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusUnprocessableEntity || !strings.Contains(apiErr.Message, "401") {
 		t.Fatalf("401 http.json: err = %v, want 422 mentioning 401", err)
 	}
@@ -2577,7 +2577,7 @@ func TestRegistrationVerificationFailsFastAndRedactsSecrets(t *testing.T) {
 	status.Store(http.StatusInternalServerError)
 	_, err = h.client.AddWatch(context.Background(), api.WatchSpec{
 		Kind: "http.json", Ref: srv.URL + "/x", Fields: map[string]string{"s": "s"}, Target: "a",
-	})
+	}, api.AddWatchOptions{})
 	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusBadGateway || !strings.Contains(apiErr.Message, "500") {
 		t.Fatalf("500 http.json: err = %v, want 502 mentioning 500", err)
 	}
@@ -3066,7 +3066,7 @@ func TestRegistrationVerificationCancelsOnDaemonShutdown(t *testing.T) {
 	regErr := make(chan error, 1)
 	go func() {
 		_, err := h.client.AddWatch(context.Background(),
-			api.WatchSpec{Kind: "http.json", Ref: srv.URL, Fields: map[string]string{"s": "s"}, Target: "a"})
+			api.WatchSpec{Kind: "http.json", Ref: srv.URL, Fields: map[string]string{"s": "s"}, Target: "a"}, api.AddWatchOptions{})
 		regErr <- err
 	}()
 	<-arrived

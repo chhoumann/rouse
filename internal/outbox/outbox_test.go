@@ -480,11 +480,11 @@ func TestInlineWebhookRetriesWithDeterministicIdempotencyAndRuntimeSecretResolut
 		t.Fatal(err)
 	}
 	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
-	if ok, err := s.InsertWatch(ctx, store.Watch{
+	if ok, _, err := s.InsertWatchWithBaseline(ctx, store.Watch{
 		ID: "w_cb", Subject: "http.json:https://example.com/item", Ref: "corr-77",
 		Spec: json.RawMessage(`{}`), Origin: store.OriginAPI, Interval: time.Minute, NextPollAt: now, CreatedAt: now,
-	}); err != nil || !ok {
-		t.Fatalf("InsertWatch: ok=%v err=%v", ok, err)
+	}, now, nil); err != nil || !ok {
+		t.Fatalf("InsertWatchWithBaseline: ok=%v err=%v", ok, err)
 	}
 	if _, err := s.Apply(ctx, now, store.Batch{Updates: []store.Update{{
 		Stream:        store.WatchStream("w_cb"),

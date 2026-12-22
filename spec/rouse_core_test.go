@@ -52,7 +52,7 @@ func TestSpockModel(t *testing.T) {
 
 func TestSpockPollRestart(t *testing.T) {
 	r := newTrace(t, observation(0, 0), "n", "2")
-	_, err := r.store.InsertWatch(t.Context(), store.Watch{ID: "w", Subject: "subject", Spec: json.RawMessage(`{}`)})
+	_, _, err := r.store.InsertWatchWithBaseline(t.Context(), store.Watch{ID: "w", Subject: "subject", Spec: json.RawMessage(`{}`)}, r.now, nil)
 	must(t, err)
 	r.poll()
 	r.poll()

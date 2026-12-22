@@ -19,7 +19,6 @@ const (
 type OutboxRow struct {
 	ID            int64
 	EventID       int64
-	Stream        string
 	Subject       string
 	WatchID       string
 	WatchRef      string
@@ -37,14 +36,14 @@ type OutboxRow struct {
 	Transition    json.RawMessage
 }
 
-const outboxColumns = `o.id, o.event_id, o.stream, e.subject, e.watch_id, e.watch_ref, e.route, o.target, o.args, o.webhook, o.status,
+const outboxColumns = `o.id, o.event_id, e.subject, e.watch_id, e.watch_ref, e.route, o.target, o.args, o.webhook, o.status,
 	o.attempts, o.next_attempt_at, o.last_error, o.created_at, o.delivered_at, e.summary, e.transition`
 
 func scanOutbox(rows *sql.Rows) (OutboxRow, error) {
 	var r OutboxRow
 	var args, webhook, tr string
 	var next, created, delivered int64
-	err := rows.Scan(&r.ID, &r.EventID, &r.Stream, &r.Subject, &r.WatchID, &r.WatchRef, &r.Route, &r.Target, &args, &webhook, &r.Status,
+	err := rows.Scan(&r.ID, &r.EventID, &r.Subject, &r.WatchID, &r.WatchRef, &r.Route, &r.Target, &args, &webhook, &r.Status,
 		&r.Attempts, &next, &r.LastError, &created, &delivered, &r.Summary, &tr)
 	if err != nil {
 		return r, err

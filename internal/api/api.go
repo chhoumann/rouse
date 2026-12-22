@@ -284,11 +284,7 @@ type AddWatchOptions struct {
 	NoVerify bool
 }
 
-func (c *Client) AddWatch(ctx context.Context, spec WatchSpec) (Watch, error) {
-	return c.AddWatchWithOptions(ctx, spec, AddWatchOptions{})
-}
-
-func (c *Client) AddWatchWithOptions(ctx context.Context, spec WatchSpec, opts AddWatchOptions) (Watch, error) {
+func (c *Client) AddWatch(ctx context.Context, spec WatchSpec, opts AddWatchOptions) (Watch, error) {
 	var q url.Values
 	if opts.NoVerify {
 		q = url.Values{"no_verify": {"true"}}

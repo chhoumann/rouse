@@ -268,9 +268,6 @@ func (k httpJSONKind) Poll(ctx context.Context, cache *source.Cache, _ json.RawM
 // evaluateWatch runs the unified filter -> derive -> compare pipeline for a
 // watch observation, executing policy.Filter exactly once.
 func evaluateWatch(k Kind, prev transition.Snapshot, raw transition.Observation, policy transition.Policy, now time.Time) (transition.Snapshot, *transition.Transition, error) {
-	if prev.Completed {
-		return prev, nil, nil
-	}
 	prepared := k.Prepare(prev.Fields, raw)
 	filtered := policy.Filter(prepared)
 	derived := k.Derive(prev.Fields, filtered)

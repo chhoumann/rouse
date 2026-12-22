@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"math"
 	"net"
 	"net/http"
@@ -238,8 +239,7 @@ func New(cfg Config, opts Options) (*Daemon, error) {
 	}
 	d.outbox = &outbox.Worker{
 		Store: d.store, Targets: d.targets, Now: d.now, Log: d.log,
-		BackoffBase: cmp.Or(d.opts.BackoffBase, outbox.DefaultBackoffBase),
-		BackoffMax:  cmp.Or(d.opts.BackoffMax, outbox.DefaultBackoffMax),
+		BackoffBase: d.opts.BackoffBase, BackoffMax: d.opts.BackoffMax,
 	}
 	return d, nil
 }
@@ -840,7 +840,7 @@ func (d *Daemon) pollLoop(ctx context.Context) {
 }
 
 func (d *Daemon) expireDueWatches(ctx context.Context) {
-	expired, err := d.store.ExpireWatches(ctx, time.Time{}, func(w store.Watch) (store.ExpireResolution, error) {
+	expired, err := d.store.ExpireWatches(ctx, func(w store.Watch) (store.ExpireResolution, error) {
 		var spec api.WatchSpec
 		if err := json.Unmarshal(w.Spec, &spec); err != nil {
 			return store.ExpireResolution{}, err
@@ -1097,10 +1097,5 @@ func (d *Daemon) pruneOnce(ctx context.Context) {
 }
 
 func (d *Daemon) targetNames() []string {
-	var names []string
-	for name := range d.targets {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-	return names
+	return slices.Sorted(maps.Keys(d.targets))
 }

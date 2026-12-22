@@ -216,7 +216,7 @@ func watch(ctx context.Context, c *api.Client, args []string, out io.Writer) err
 	}
 	spec.Policy.Cooldown = *cooldown
 
-	w, err := c.AddWatchWithOptions(ctx, spec, api.AddWatchOptions{NoVerify: *noVerify})
+	w, err := c.AddWatch(ctx, spec, api.AddWatchOptions{NoVerify: *noVerify})
 	if err != nil {
 		var apiErr *api.APIError
 		if !*noVerify && errors.As(err, &apiErr) && (apiErr.Code == http.StatusUnprocessableEntity || apiErr.Code == http.StatusBadGateway) {

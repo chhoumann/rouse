@@ -132,12 +132,12 @@ type Target struct {
 }
 
 // IsWebhook reports whether this target is a webhook target.
-func (t *Target) IsWebhook() bool { return t != nil && t.webhook != nil }
+func (t *Target) IsWebhook() bool { return t.webhook != nil }
 
 // HasURLPrefix reports whether this webhook target is scoped by url_prefix
 // rather than a single fixed url.
 func (t *Target) HasURLPrefix() bool {
-	return t != nil && t.webhook != nil && t.webhook.urlPrefix != ""
+	return t.webhook != nil && t.webhook.urlPrefix != ""
 }
 
 func New(name string, cfg Config) (*Target, error) {
@@ -832,9 +832,6 @@ func validateSignatureHeader(name string) error {
 // true, it also checks that every referenced env var or secret file currently
 // resolves to a non-empty value without storing the resolved values in spec.
 func NormalizeAndValidateWebhookSpec(spec *WebhookSpec, resolveSecrets bool) error {
-	if spec == nil {
-		return errors.New("webhook spec is required")
-	}
 	u, err := url.Parse(spec.URL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Opaque != "" {
 		return fmt.Errorf("webhook url must be an http(s) URL, got %q", redact.URL(spec.URL))
@@ -961,9 +958,6 @@ func (t *Target) ValidateWatchWebhook(spec *WebhookSpec) error {
 	if !t.IsWebhook() {
 		return fmt.Errorf("target %q is not a webhook target", t.Name)
 	}
-	if spec == nil {
-		return errors.New("webhook spec is required")
-	}
 	if spec.Bearer != "" || spec.Secret != "" || len(spec.SecretHeaders) > 0 || spec.SignatureHeader != "" {
 		return fmt.Errorf("webhook credentials and signature_header are controlled by target %q and cannot be set on the watch", t.Name)
 	}
@@ -1049,12 +1043,9 @@ func validateWebhookJSONBody(label string, raw json.RawMessage) (json.RawMessage
 	if len(trimmed) == 0 {
 		return nil, nil
 	}
-	if !json.Valid(trimmed) {
-		return nil, fmt.Errorf("%s must be valid JSON", label)
-	}
 	var compacted bytes.Buffer
 	if err := json.Compact(&compacted, trimmed); err != nil {
-		return nil, fmt.Errorf("%s: %w", label, err)
+		return nil, fmt.Errorf("%s must be valid JSON", label)
 	}
 	return json.RawMessage(compacted.Bytes()), nil
 }
@@ -1083,10 +1074,8 @@ func renderWebhookBody(raw json.RawMessage, env Envelope, deliveryID string) ([]
 		"{{summary}}", env.Summary,
 		"{{at}}", at,
 	)
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
 	var doc any
-	if err := dec.Decode(&doc); err != nil {
+	if err := transition.Decode(raw, &doc); err != nil {
 		return nil, fmt.Errorf("webhook body: %w", err)
 	}
 	var walk func(v any) any
@@ -1108,16 +1097,9 @@ func renderWebhookBody(raw json.RawMessage, env Envelope, deliveryID string) ([]
 			return v
 		}
 	}
-	doc = walk(doc)
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(doc); err != nil {
+	rendered, err := transition.Canonical(walk(doc))
+	if err != nil {
 		return nil, fmt.Errorf("webhook body: %w", err)
-	}
-	rendered := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
-	if !json.Valid(rendered) {
-		return nil, errors.New("webhook body: rendered payload is not valid JSON")
 	}
 	return rendered, nil
 }
@@ -1258,9 +1240,6 @@ func idempotencyKey(env Envelope) string {
 
 func sendWebhook(ctx context.Context, cfg webhookRequest, payload []byte, env Envelope) error {
 	method := cfg.method
-	if method == "" {
-		method = http.MethodPost
-	}
 	body := payload
 	if len(cfg.customBody) > 0 {
 		body = cfg.customBody

@@ -99,7 +99,7 @@ targets:
 		},
 	}
 	for _, tc := range badSpecs {
-		_, err := h.client.AddWatchWithOptions(ctx, tc.spec, api.AddWatchOptions{NoVerify: true})
+		_, err := h.client.AddWatch(ctx, tc.spec, api.AddWatchOptions{NoVerify: true})
 		var apiErr *api.APIError
 		if !errors.As(err, &apiErr) || apiErr.Code != http.StatusBadRequest {
 			t.Errorf("%s: err = %v, want 400 Bad Request", tc.name, err)
@@ -122,7 +122,7 @@ targets:
 		Fields:   map[string]string{"status": "status"},
 		Interval: "1h",
 		TTL:      "150ms",
-	})
+	}, api.AddWatchOptions{})
 	if err != nil {
 		t.Fatalf("AddWatch with ttl: %v", err)
 	}
@@ -294,7 +294,7 @@ watches:
 		"api target+bearer": {Target: "api_sink", URL: cb.URL + "/api/items/1", Bearer: "env:OP_BEARER_ENV"},
 		"api inline closed": {URL: cb.URL + "/unapproved"},
 	} {
-		_, err := h.client.AddWatchWithOptions(ctx, api.WatchSpec{
+		_, err := h.client.AddWatch(ctx, api.WatchSpec{
 			Kind: "http.json", Ref: src.URL, Fields: map[string]string{"status": "status"}, Webhook: wb,
 		}, api.AddWatchOptions{NoVerify: true})
 		var apiErr *api.APIError
@@ -309,7 +309,7 @@ watches:
 		"traversal":      cb.URL + "/api/items/../admin",
 		"encoded slash":  cb.URL + "/api/items/1%2f..%2fadmin",
 	} {
-		_, err := h.client.AddWatchWithOptions(ctx, api.WatchSpec{
+		_, err := h.client.AddWatch(ctx, api.WatchSpec{
 			Kind: "http.json", Ref: src.URL, Fields: map[string]string{"status": "status"},
 			Webhook: &target.WebhookSpec{Target: "api_sink", URL: badURL},
 		}, api.AddWatchOptions{NoVerify: true})
@@ -348,7 +348,7 @@ watches:
 		Fields:   map[string]string{"status": "status"},
 		Interval: "30ms",
 		Policy:   api.PolicySpec{AutoComplete: transition.Match{"status": {In: []string{"done"}}}},
-	})
+	}, api.AddWatchOptions{})
 	if err != nil {
 		t.Fatalf("AddWatch with webhook.target api_sink: %v", err)
 	}
@@ -459,7 +459,7 @@ inline_webhooks:
   allowed_url_prefixes:
     - %s/public/
 `, cb.URL))
-	if _, err := h2.client.AddWatchWithOptions(ctx, api.WatchSpec{
+	if _, err := h2.client.AddWatch(ctx, api.WatchSpec{
 		Kind: "http.json", Ref: src.URL, Fields: map[string]string{"status": "status"},
 		Webhook: &target.WebhookSpec{URL: cb.URL + "/private/1"},
 	}, api.AddWatchOptions{NoVerify: true}); err == nil {
@@ -474,7 +474,7 @@ inline_webhooks:
 		Kind: "http.json", Ref: src.URL, Fields: map[string]string{"status": "status"},
 		Policy:  api.PolicySpec{EmitInitial: boolPtr(true)},
 		Webhook: &target.WebhookSpec{URL: cb.URL + "/public/ok"},
-	})
+	}, api.AddWatchOptions{})
 	if err != nil {
 		t.Fatalf("allowlisted inline webhook failed: %v", err)
 	}
@@ -533,7 +533,7 @@ targets:
 			Interval: "30ms",
 			TTL:      "200ms",
 			Policy:   api.PolicySpec{AutoComplete: transition.Match{"status": {In: []string{"done"}}}},
-		})
+		}, api.AddWatchOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -599,7 +599,7 @@ targets:
 				Interval:  "1m",
 				ExpiresAt: deadline.Format(time.RFC3339Nano),
 				Policy:    api.PolicySpec{AutoComplete: transition.Match{"status": {In: []string{"done"}}}},
-			})
+			}, api.AddWatchOptions{})
 			doneCh <- addRes{w, err}
 		}()
 
@@ -650,7 +650,7 @@ targets:
 			Fields:   map[string]string{"status": "status"},
 			Interval: "1h",
 			TTL:      "100ms",
-		})
+		}, api.AddWatchOptions{})
 		if err != nil {
 			t.Fatalf("AddWatch slow verify + short ttl: %v", err)
 		}
@@ -662,7 +662,7 @@ targets:
 		}
 
 		// Also verify --no-verify relative TTL sets expires_at == created_at + ttl.
-		wNV, err := h.client.AddWatchWithOptions(ctx, api.WatchSpec{
+		wNV, err := h.client.AddWatch(ctx, api.WatchSpec{
 			Kind:     "http.json",
 			Ref:      src.URL,
 			Target:   "bot",
@@ -717,7 +717,7 @@ targets:
 			Kind: "http.json", Ref: src.URL, ExternalRef: "race-cancel",
 			Target: "bot", Fields: map[string]string{"status": "status"}, Interval: "30ms",
 			Policy: api.PolicySpec{AutoComplete: transition.Match{"status": {In: []string{"done"}}}},
-		})
+		}, api.AddWatchOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -824,14 +824,14 @@ targets:
 	w1, err := httpClient.AddWatch(ctx, api.WatchSpec{
 		Kind: "http.json", Ref: src.URL + "/a", ExternalRef: "batch-1",
 		Target: "bot", Fields: map[string]string{"status": "status"}, Interval: "25ms",
-	})
+	}, api.AddWatchOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	w2, err := httpClient.AddWatch(ctx, api.WatchSpec{
 		Kind: "http.json", Ref: src.URL + "/b", ExternalRef: "batch-2",
 		Target: "bot", Fields: map[string]string{"status": "status"}, Interval: "25ms",
-	})
+	}, api.AddWatchOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -44,7 +44,7 @@ func TestNewClientTrimsTrailingSlashOnPOSTAndDELETE(t *testing.T) {
 
 		gotMethod, gotPath, gotBody = "", "", WatchSpec{}
 		in := WatchSpec{Kind: "github.pr", Ref: "acme/app#1", Target: "bot"}
-		out, err := c.AddWatch(context.Background(), in)
+		out, err := c.AddWatch(context.Background(), in, AddWatchOptions{})
 		if err != nil {
 			t.Fatalf("suffix %q: AddWatch failed: %v", suffix, err)
 		}
@@ -322,13 +322,13 @@ func TestClientTypedMethods(t *testing.T) {
 	c := NewClient(srv.URL, "secret-tok", "")
 	ctx := context.Background()
 
-	added, err := c.AddWatch(ctx, WatchSpec{Kind: "github.pr", Ref: "acme/app#1", Target: "bot"})
+	added, err := c.AddWatch(ctx, WatchSpec{Kind: "github.pr", Ref: "acme/app#1", Target: "bot"}, AddWatchOptions{})
 	if err != nil || added.ID != "w_abc" || added.Subject != "github.pr:acme/app#1" || gotAddWatchQuery != "" {
 		t.Fatalf("AddWatch = %+v (query %q), %v", added, gotAddWatchQuery, err)
 	}
-	addedNoVerify, err := c.AddWatchWithOptions(ctx, WatchSpec{Kind: "github.pr", Ref: "acme/app#2", Target: "bot"}, AddWatchOptions{NoVerify: true})
+	addedNoVerify, err := c.AddWatch(ctx, WatchSpec{Kind: "github.pr", Ref: "acme/app#2", Target: "bot"}, AddWatchOptions{NoVerify: true})
 	if err != nil || addedNoVerify.ID != "w_abc" || gotAddWatchQuery != "no_verify=true" {
-		t.Fatalf("AddWatchWithOptions(NoVerify) = %+v (query %q), %v", addedNoVerify, gotAddWatchQuery, err)
+		t.Fatalf("AddWatch(NoVerify) = %+v (query %q), %v", addedNoVerify, gotAddWatchQuery, err)
 	}
 
 	ws, err := c.WatchesFiltered(ctx, WatchListOptions{})

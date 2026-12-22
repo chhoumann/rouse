@@ -127,9 +127,6 @@ func (s *Store) Cursor(ctx context.Context, stream string) (json.RawMessage, err
 	if err != nil {
 		return nil, err
 	}
-	if raw == "" {
-		return json.RawMessage("{}"), nil
-	}
 	return json.RawMessage(raw), nil
 }
 
@@ -191,9 +188,6 @@ func applyUpdate(ctx context.Context, tx *sql.Tx, now, commitAt time.Time, u Upd
 	case err != nil:
 		return err
 	default:
-		if prevCursor == "" {
-			prevCursor = "{}"
-		}
 		if err := transition.Decode([]byte(raw), &prev); err != nil {
 			return err
 		}
@@ -221,7 +215,7 @@ func applyUpdate(ctx context.Context, tx *sql.Tx, now, commitAt time.Time, u Upd
 			u.Stream, u.Subject, string(state), nextCursor, ms(now)); err != nil {
 			return err
 		}
-	} else if u.Route != "" && raw != "" {
+	} else if u.Route != "" {
 		// Refresh updated_at on unchanged webhook route deliveries (e.g. firing
 		// alert reminders) so active subjects are never pruned as idle.
 		if _, err := tx.ExecContext(ctx, `UPDATE snapshots SET updated_at = MAX(updated_at, ?) WHERE stream = ?`, ms(now), u.Stream); err != nil {

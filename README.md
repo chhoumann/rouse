@@ -247,8 +247,9 @@ The suite covers these checks:
 
 - Property tests drive the engine with random sequences against an independent model.
 - A randomized crash test interleaves enqueues, deliveries, failures, database closes, and clock jumps, then checks that no wake is lost or re-delivered after it was marked delivered.
+- A stress test overlaps webhooks and their duplicates, polls, folds, expiry, unwatching, retries and pruning on one daemon, then checks that each transition reached its targets once and in order.
 - `internal/daemon/e2e_test.go` runs the daemon against a fake GitHub API and real webhooks.
 - `cmd/rouse/smoke_test.go` builds the binary and drives `rouse serve` with the CLI.
 - `TestExamplesLoad` starts a daemon from every file in `examples/`.
 
-[`spec/RouseCore.tla`](spec/RouseCore.tla) models the engine, outbox, dedupe with TTL expiry, dead letters and completion, and TLC checks it. See [`spec/README.md`](spec/README.md) for how to run it.
+[`spec/RouseCore.tla`](spec/RouseCore.tla) models the engine, outbox, dedupe with TTL expiry, dead letters and completion. [`spec/RouseWatch.tla`](spec/RouseWatch.tla) models one watch's polls, expiry, cancellation and deliveries across shutdowns and crashes. TLC and Spock check both, and Spock checks traces of the real store and worker against them. See [`spec/README.md`](spec/README.md) for how to run them.

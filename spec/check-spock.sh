@@ -46,4 +46,4 @@ if [[ "$bin" == */* && "$bin" != /* ]]; then
     bin=$PWD/$bin
 fi
 cd "$(dirname "$0")"
-SPOCK_BIN="$bin" go test -tags spock -count=1 -v .
+SPOCK_BIN="$bin" go test -count=1 -v .

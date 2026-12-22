@@ -1,0 +1,563 @@
+// Mirror of RouseWatch.tla for the bounds in RouseWatch.cfg and RouseWatchFifo.cfg.
+// Statuses, event kinds and attempts are the values in the SQLite rows.
+const VALS: Set<Int>;
+const TERMINAL: Set<Int>;
+const NONE: Int;
+const COALESCE: Bool;
+const THRESHOLD: Int;
+const MAX_ATTEMPTS: Int;
+const MAX_POLLS: Int;
+const MAX_FAULTS: Int;
+const MAX_RETRIES: Int;
+
+struct Event {
+    kind: String,
+    st: Int,
+}
+
+struct Row {
+    status: String,
+    attempts: Int,
+}
+
+struct Poll {
+    answer: String,
+    obs: Int,
+}
+
+fn no_poll() -> Poll {
+    Poll { answer: "none", obs: NONE }
+}
+
+fn is_final(e: Event) -> Bool {
+    e.kind == "expired" || (e.kind in {"initial", "substantive"} && e.st in TERMINAL)
+}
+
+fn is_pending(r: Row) -> Bool {
+    r.status == "pending"
+}
+
+fn is_delivering(r: Row) -> Bool {
+    r.status == "delivering"
+}
+
+fn claim_all(rows: Seq<Row>) -> Seq<Row> {
+    if rows.is_empty() {
+        []
+    } else {
+        let r = rows.head();
+        [
+            if is_pending(r) { Row { status: "delivering", attempts: r.attempts + 1 } } else { r },
+        ] ++ claim_all(rows.tail())
+    }
+}
+
+fn claim_head(rows: Seq<Row>) -> Seq<Row> {
+    if rows.is_empty() {
+        []
+    } else if is_pending(rows.head()) {
+        [Row { status: "delivering", attempts: rows.head().attempts + 1 }] ++ rows.tail()
+    } else {
+        [rows.head()] ++ claim_head(rows.tail())
+    }
+}
+
+fn deliver_rows(rows: Seq<Row>) -> Seq<Row> {
+    if rows.is_empty() {
+        []
+    } else {
+        let r = rows.head();
+        [
+            if is_delivering(r) {
+                Row {
+                    ..r,
+                    status: "delivered",
+                }
+            } else {
+                r
+            },
+        ] ++ deliver_rows(rows.tail())
+    }
+}
+
+// Each row of a coalesced claim spends its own budget.
+fn fail_rows(rows: Seq<Row>) -> Seq<Row> {
+    if rows.is_empty() {
+        []
+    } else {
+        let r = rows.head();
+        let status = if r.attempts >= MAX_ATTEMPTS { "dead" } else { "pending" };
+        [
+            if is_delivering(r) {
+                Row {
+                    ..r,
+                    status,
+                }
+            } else {
+                r
+            },
+        ] ++ fail_rows(rows.tail())
+    }
+}
+
+fn reset_rows(rows: Seq<Row>, refund: Int) -> Seq<Row> {
+    if rows.is_empty() {
+        []
+    } else {
+        let r = rows.head();
+        [
+            if is_delivering(r) {
+                Row { status: "pending", attempts: r.attempts - refund }
+            } else {
+                r
+            },
+        ] ++ reset_rows(rows.tail(), refund)
+    }
+}
+
+fn accept_rows(rows: Seq<Row>, accepted: Seq<Int>) -> Seq<Int> {
+    if rows.is_empty() {
+        []
+    } else {
+        [accepted.head() + (if is_delivering(rows.head()) { 1 } else { 0 })] ++ accept_rows(
+            rows.tail(),
+            accepted.tail()
+        )
+    }
+}
+
+struct State {
+    status: String,
+    due: Bool,
+    snap: Int,
+    failures: Int,
+    woken: Bool,
+    poll: Poll,
+    log: Seq<Event>,
+    outbox: Seq<Row>,
+    worker: String,
+    accepted: Seq<Int>,
+    outage_wakes: Int,
+    polls: Int,
+    faults: Int,
+    retries: Int,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            status: "active",
+            due: false,
+            snap: NONE,
+            failures: 0,
+            woken: false,
+            poll: no_poll(),
+            log: [],
+            outbox: [],
+            worker: "idle",
+            accepted: [],
+            outage_wakes: 0,
+            polls: 0,
+            faults: 0,
+            retries: 0,
+        }
+    }
+
+    fn emit(self, kind: String, st: Int) -> State {
+        Self {
+            ..self,
+            log: self.log.push(Event { kind, st }),
+            outbox: self.outbox.push(Row { status: "pending", attempts: 0 }),
+            accepted: self.accepted.push(0),
+        }
+    }
+
+    fn in_flight(self) -> Bool {
+        exists i in 0..self.outbox.len() {
+            is_delivering(self.outbox[i])
+        }
+    }
+
+    action fetch(self, answer: String, obs: Int) -> State {
+        require self.status == "active" && !self.due;
+        require self.poll.answer == "none";
+        require self.polls < MAX_POLLS;
+        Self {
+            ..self,
+            poll: Poll { answer, obs },
+            polls: self.polls + 1,
+        }
+    }
+
+    fn observe(self, obs: Int) -> State {
+        let s = Self {
+            ..self,
+            failures: 0,
+            woken: false,
+            outage_wakes: 0,
+            snap: obs,
+            status: if obs in TERMINAL { "completed" } else { "active" },
+        };
+        if obs == self.snap || (self.snap == NONE && !(obs in TERMINAL)) {
+            s
+        } else {
+            s.emit(if self.snap == NONE { "initial" } else { "substantive" }, obs)
+        }
+    }
+
+    fn fail(self, permanent: Bool) -> State {
+        let failures = self.failures + 1;
+        let triggered = permanent || failures >= THRESHOLD;
+        let s = Self {
+            ..self,
+            failures,
+            woken: self.woken || triggered,
+        };
+        if triggered && !self.woken {
+            Self {
+                ..s.emit("error", self.snap),
+                outage_wakes: self.outage_wakes + 1,
+            }
+        } else {
+            s
+        }
+    }
+
+    action commit(self) -> State {
+        require self.poll.answer != "none";
+        let s = Self {
+            ..self,
+            poll: no_poll(),
+        };
+        if self.status != "active" || self.due {
+            s
+        } else if self.poll.answer == "ok" {
+            s.observe(self.poll.obs)
+        } else {
+            s.fail(self.poll.answer == "permanent")
+        }
+    }
+
+    action deadline(self) -> State {
+        require !self.due;
+        Self {
+            ..self,
+            due: true,
+        }
+    }
+
+    action expire(self) -> State {
+        require self.status == "active" && self.due;
+        Self {
+            ..self.emit("expired", self.snap),
+            status: "expired",
+        }
+    }
+
+    fn deleted(self) -> State {
+        Self {
+            ..self,
+            status: "deleted",
+            snap: NONE,
+            failures: 0,
+            woken: false,
+            outage_wakes: 0,
+        }
+    }
+
+    action unwatch(self) -> State {
+        require self.status != "deleted";
+        self.deleted()
+    }
+
+    action cancel_ref(self) -> State {
+        if self.status == "active" { self.deleted() } else { self }
+    }
+
+    action claim(self) -> State {
+        require self.worker == "idle";
+        require !self.in_flight();
+        require exists i in 0..self.outbox.len() {
+            is_pending(self.outbox[i])
+        };
+        Self {
+            ..self,
+            outbox: if COALESCE { claim_all(self.outbox) } else { claim_head(self.outbox) },
+            worker: "claimed",
+        }
+    }
+
+    action answer(self, outcome: String) -> State {
+        require self.worker == "claimed";
+        require outcome != "lost" || self.faults < MAX_FAULTS;
+        Self {
+            ..self,
+            accepted:
+                if outcome == "refused" {
+                    self.accepted
+                } else {
+                    accept_rows(self.outbox, self.accepted)
+                },
+            worker: if outcome == "accepted" { "accepted" } else { "refused" },
+            faults: self.faults + (if outcome == "lost" { 1 } else { 0 }),
+        }
+    }
+
+    action record(self) -> State {
+        require self.worker in {"accepted", "refused"};
+        Self {
+            ..self,
+            outbox:
+                if self.worker == "accepted" {
+                    deliver_rows(self.outbox)
+                } else {
+                    fail_rows(self.outbox)
+                },
+            worker: "idle",
+        }
+    }
+
+    action shutdown(self) -> State {
+        require self.faults < MAX_FAULTS;
+        require self.worker in {"claimed", "refused"};
+        Self {
+            ..self,
+            outbox: reset_rows(self.outbox, 1),
+            worker: "idle",
+            poll: no_poll(),
+            faults: self.faults + 1,
+        }
+    }
+
+    action crash(self) -> State {
+        require self.faults < MAX_FAULTS;
+        require self.worker != "idle" || self.poll.answer != "none";
+        Self {
+            ..self,
+            outbox: reset_rows(self.outbox, 0),
+            worker: "idle",
+            poll: no_poll(),
+            faults: self.faults + 1,
+        }
+    }
+
+    action retry(self, i: Int) -> State {
+        require self.retries < MAX_RETRIES;
+        require self.outbox[i].status in {"dead", "pending"};
+        Self {
+            ..self,
+            outbox: self.outbox.update(i, Row { status: "pending", attempts: 0 }),
+            retries: self.retries + 1,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any obs in VALS {
+                self.fetch("ok", obs)
+            },
+            any answer in {"transient", "permanent"} {
+                self.fetch(answer, NONE)
+            },
+            self.commit(),
+            self.deadline(),
+            self.expire(),
+            self.unwatch(),
+            self.cancel_ref(),
+            self.claim(),
+            any outcome in {"accepted", "refused", "lost"} {
+                self.answer(outcome)
+            },
+            self.record(),
+            self.shutdown(),
+            self.crash(),
+            any i in 0..self.outbox.len() {
+                self.retry(i)
+            },
+        }
+    }
+
+    fn type_ok(self) -> Bool {
+        self.status in {"active", "completed", "expired", "deleted"}
+        && self.snap in VALS | {NONE}
+        && all i in 0..self.outbox.len() {
+            self.outbox[i].status in {"pending", "delivering", "delivered", "dead"}
+            && self.outbox[i].attempts in 0..=MAX_ATTEMPTS + self.faults
+        }
+    }
+
+    fn row_per_event(self) -> Bool {
+        self.outbox.len() == self.log.len() && self.accepted.len() == self.log.len()
+    }
+
+    fn final_wake_is_last(self) -> Bool {
+        all i in 0..self.log.len() {
+            is_final(self.log[i]) ==> i == self.log.len() - 1
+        }
+    }
+
+    fn status_matches_final_wake(self) -> Bool {
+        let last = self.log.len() - 1;
+        if self.status == "active" {
+            all e in self.log.elements() {
+                !is_final(e)
+            }
+        } else if self.status == "deleted" {
+            true
+        } else {
+            last >= 0
+            && is_final(self.log[last])
+            && ((self.status == "expired") == (self.log[last].kind == "expired"))
+        }
+    }
+
+    fn in_flight_is_owned(self) -> Bool {
+        self.in_flight() == (self.worker != "idle")
+    }
+
+    fn delivered_was_accepted(self) -> Bool {
+        all i in 0..self.outbox.len() {
+            self.outbox[i].status == "delivered" ==> self.accepted[i] >= 1
+        }
+    }
+
+    fn duplicates_have_a_cause(self) -> Bool {
+        all i in 0..self.accepted.len() {
+            self.accepted[i] <= 1 + self.faults + self.retries
+        }
+    }
+
+    fn dead_spent_its_budget(self) -> Bool {
+        all i in 0..self.outbox.len() {
+            self.outbox[i].status == "dead" ==> self.outbox[i].attempts >= MAX_ATTEMPTS
+        }
+    }
+
+    fn one_error_wake_per_outage(self) -> Bool {
+        self.outage_wakes <= 1 && (self.failures >= THRESHOLD ==> self.outage_wakes == 1)
+    }
+
+    fn retired_is_silent(self, next: State) -> Bool {
+        self.status != "active"
+        ==> next.log == self.log
+        && next.status in {self.status, "deleted"}
+        && (next.snap == self.snap || next.status == "deleted")
+    }
+
+    fn deadline_only_expires(self, next: State) -> Bool {
+        self.due
+        && next.log != self.log
+        ==> next.log == self.log.push(Event { kind: "expired", st: self.snap })
+    }
+
+    fn changes_wake(self, next: State) -> Bool {
+        self.snap != NONE
+        && next.snap != NONE
+        && next.snap != self.snap
+        ==> next.log == self.log.push(Event { kind: "substantive", st: next.snap })
+    }
+
+    fn wakes_are_kept(self, next: State) -> Bool {
+        next.log == self.log
+        || (
+            next.log.len() == self.log.len() + 1
+            && all i in 0..self.log.len() {
+                next.log[i] == self.log[i]
+            }
+        )
+    }
+
+    fn claims_in_order(self, next: State) -> Bool {
+        let claimed = {
+            i for i in 0..self.outbox.len() if is_pending(self.outbox[i])
+            && is_delivering(next.outbox[i])
+        };
+        (COALESCE || claimed.len() <= 1)
+        && all j in claimed {
+            all i in 0..j {
+                !is_pending(next.outbox[i])
+            }
+        }
+    }
+
+    fn settled_is_final(self, next: State) -> Bool {
+        all i in 0..self.outbox.len() {
+            self.outbox[i].status in {"delivered", "dead"}
+            ==> next.outbox[i] == self.outbox[i]
+            || (
+                self.outbox[i].status == "dead" && next.retries == self.retries + 1
+                && next.outbox[i] == Row { status: "pending", attempts: 0 }
+            )
+        }
+    }
+
+    fn eventually_settled() -> Temporal {
+        eventually(
+            always(
+                fn(s: State) {
+                    all i in 0..s.outbox.len() {
+                        s.outbox[i].status in {"delivered", "dead"}
+                    }
+                }
+            )
+        )
+    }
+
+    fn deadline_retires() -> Temporal {
+        leads_to(fn(s: State) { s.due }, fn(s: State) { s.status != "active" })
+    }
+}
+
+model coalesce {
+    const VALS = {0, 1, 2};
+    const TERMINAL = {2};
+    const NONE = -1;
+    const COALESCE = true;
+    const THRESHOLD = 2;
+    const MAX_ATTEMPTS = 2;
+    const MAX_POLLS = 3;
+    const MAX_FAULTS = 1;
+    const MAX_RETRIES = 1;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::type_ok,
+        State::row_per_event,
+        State::final_wake_is_last,
+        State::status_matches_final_wake,
+        State::in_flight_is_owned,
+        State::delivered_was_accepted,
+        State::duplicates_have_a_cause,
+        State::dead_spent_its_budget,
+        State::one_error_wake_per_outage,
+    ];
+    step_properties = [
+        State::retired_is_silent,
+        State::deadline_only_expires,
+        State::changes_wake,
+        State::wakes_are_kept,
+        State::claims_in_order,
+        State::settled_is_final,
+    ];
+    fairness = [
+        weakly_fair(fn(s: State) { s.expire() }),
+        weakly_fair(fn(s: State) { s.claim() }),
+        weakly_fair(
+            fn(s: State) {
+                any outcome in {"accepted", "refused"} {
+                    s.answer(outcome)
+                }
+            }
+        ),
+        weakly_fair(fn(s: State) { s.record() }),
+    ];
+    properties = [
+        State::eventually_settled,
+        State::deadline_retires,
+    ];
+}
+
+model fifo {
+    ..coalesce;
+    const COALESCE = false;
+}

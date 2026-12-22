@@ -1,4 +1,4 @@
-// Mirror of RouseCore.tla for the bounds in RouseCore.cfg.
+// Mirror of RouseCore.tla for the bounds in RouseCore.cfg and RouseBudget.cfg.
 // Use the same names as the SQLite rows for targets, IDs, event kinds and statuses.
 const SUB_VALS: Set<Int>;
 const NOISY_VALS: Set<Int>;
@@ -78,7 +78,7 @@ struct State {
     evals: Map<String, Int>,
     expiries: Map<String, Int>,
     last_sub: Int,
-    done_open: Bool,
+    last_open: Bool,
     changes: Int,
     faults: Int,
     replays: Int,
@@ -104,7 +104,7 @@ impl State {
             evals: {d -> 0 for d in DELIVERIES},
             expiries: {d -> 0 for d in DELIVERIES},
             last_sub: 0,
-            done_open: false,
+            last_open: false,
             changes: 0,
             faults: 0,
             replays: 0,
@@ -137,7 +137,7 @@ impl State {
             Self {
                 ..self,
                 snap: Snapshot { has: true, st: obs, wakes, done },
-                done_open: if done { open } else { self.done_open },
+                last_open: open,
                 log,
                 outbox:
                     if emit {
@@ -300,6 +300,12 @@ impl State {
         {i for i in self.last_sub..self.log.len() if self.log[i].kind == "noisy"}.len() <= MAX_NOISY
     }
 
+    fn budget_conserved(self) -> Bool {
+        self.snap.wakes == {
+            i for i in self.last_sub..self.log.len() if self.log[i].kind == "noisy"
+        }.len()
+    }
+
     fn no_lost_transition(self) -> Bool {
         all t in TARGETS {
             self.outbox[t].len() == self.log.len()
@@ -329,10 +335,29 @@ impl State {
 
     fn completion_wakes(self) -> Bool {
         self.snap.done
-        && self.done_open
+        && self.last_open
         ==> exists e in self.log.elements() {
             e.done
         }
+    }
+
+    fn changes_wake(self, next: State) -> Bool {
+        let sub = next.snap.st.s != self.snap.st.s || next.snap.done;
+        let kind = if sub { "substantive" } else { "noisy" };
+        self.snap.has
+        && next.snap != self.snap
+        ==> next.log == (
+            if next.last_open && (sub || self.snap.wakes < MAX_NOISY) {
+                self.log.push(Event {
+                    kind,
+                    prev: self.snap.st,
+                    next: next.snap.st,
+                    done: next.snap.done,
+                })
+            } else {
+                self.log
+            }
+        )
     }
 
     fn completed_is_final(self, next: State) -> Bool {
@@ -383,6 +408,7 @@ model rouse_core {
         State::type_ok,
         State::no_wake_on_unchanged_state,
         State::noisy_wakes_bounded,
+        State::budget_conserved,
         State::no_lost_transition,
         State::fifo_per_target,
         State::dedup_within_ttl,
@@ -397,8 +423,23 @@ model rouse_core {
         },
     ];
     step_properties = [
+        State::changes_wake,
         State::completed_is_final,
         State::settled_is_final,
     ];
     properties = [State::eventually_settled];
+}
+
+// The rouse_core model completes on every substantive change. Here none does, so
+// the budget resets and is spent again within one behavior.
+model budget {
+    ..rouse_core;
+    const NOISY_VALS = {0, 1};
+    const TERMINAL = {};
+    const TERMINAL_NOISY = {};
+    const DELIVERIES = {};
+    const TARGETS = {"t1"};
+    const MAX_CHANGES = 3;
+    const MAX_FAULTS = 0;
+    const MAX_EXPIRIES = 0;
 }

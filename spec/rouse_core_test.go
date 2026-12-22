@@ -1,5 +1,3 @@
-//go:build spock
-
 package spec_test
 
 import (
@@ -7,13 +5,16 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"maps"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"testing"
 	"time"
@@ -24,34 +25,83 @@ import (
 	"github.com/chhoumann/rouse/internal/transition"
 )
 
+// spock finds the binary in SPOCK_BIN, which check-spock.sh sets, or on PATH.
 func spock(t *testing.T, args ...string) *exec.Cmd {
 	t.Helper()
 	bin := os.Getenv("SPOCK_BIN")
 	if bin == "" {
-		bin = "spock"
+		var err error
+		if bin, err = exec.LookPath("spock"); err != nil {
+			t.Skip("spock is not installed; spec/check-spock.sh fetches it")
+		}
 	}
 	return exec.CommandContext(t.Context(), bin, args...)
 }
 
 func TestSpockModel(t *testing.T) {
-	out, err := spock(t, "check", "RouseCore.spock", "--exact", "--no-cache", "--json").CombinedOutput()
-	t.Logf("spock check: %s", out)
-	must(t, err)
-	var result struct {
-		Passed          bool
-		Outcome         struct{ Kind string }
-		Distinct, Depth int
-		Unchecked       []any
+	if os.Getenv("SPOCK_BIN") == "" {
+		t.Skip("exhaustive; run spec/check-spock.sh")
 	}
-	must(t, json.Unmarshal(out, &result))
-	// TLC on RouseCore.tla with RouseCore.cfg, including EventuallySettled.
-	if !result.Passed || result.Outcome.Kind != "ok" || len(result.Unchecked) != 0 || result.Distinct != 1386514 || result.Depth != 22 {
-		t.Fatal("expected all properties checked and TLC's 1386514 distinct states at depth 22")
+	// TLC finds the same counts with the .tla and .cfg files, liveness included.
+	for _, m := range []struct {
+		spec, model     string
+		distinct, depth int
+	}{
+		{"RouseCore.spock", "rouse_core", 1466140, 22},
+		{"RouseCore.spock", "budget", 585188, 17},
+		{"RouseWatch.spock", "coalesce", 298315, 34},
+		{"RouseWatch.spock", "fifo", 225989, 37},
+	} {
+		t.Run(m.model, func(t *testing.T) {
+			out, err := spock(t, "check", m.spec, "--model", m.model, "--exact", "--no-cache", "--json").CombinedOutput()
+			t.Logf("spock check: %s", out)
+			must(t, err)
+			var result struct {
+				Passed          bool
+				Outcome         struct{ Kind string }
+				Distinct, Depth int
+				Unchecked       []any
+			}
+			must(t, json.Unmarshal(out, &result))
+			if !result.Passed || result.Outcome.Kind != "ok" || len(result.Unchecked) != 0 || result.Distinct != m.distinct || result.Depth != m.depth {
+				t.Fatalf("expected all properties checked and TLC's %d distinct states at depth %d", m.distinct, m.depth)
+			}
+		})
 	}
 }
 
+var core = spec{file: "RouseCore.spock", model: "rouse_core"}
+
+// spec is a model for a trace to follow, with the constants it changes. The
+// bounds on changes, faults and the like only keep an exhaustive check finite,
+// so a trace lifts them.
+type spec struct {
+	file, model string
+	consts      map[string]string
+}
+
+var bound = regexp.MustCompile(`(const MAX_(?:CHANGES|FAULTS|EXPIRIES|REPLAYS|POLLS|RETRIES)) = \d+;`)
+
+func (s spec) write(t *testing.T) string {
+	t.Helper()
+	src, err := os.ReadFile(s.file)
+	must(t, err)
+	text := bound.ReplaceAllString(string(src), "$1 = 1000;")
+	for name, value := range s.consts {
+		def := regexp.MustCompile(`const ` + name + ` = [^;]+;`)
+		if !def.MatchString(text) {
+			t.Fatalf("%s has no constant %s", s.file, name)
+		}
+		text = def.ReplaceAllString(text, "const "+name+" = "+value+";")
+	}
+	path := filepath.Join(t.TempDir(), s.file)
+	must(t, os.WriteFile(path, []byte(text), 0o600))
+	return path
+}
+
 func TestSpockPollRestart(t *testing.T) {
-	r := newTrace(t, observation(0, 0), "n", "2")
+	t.Parallel()
+	r := newTrace(t, observation(0, 0), "n", "2", 1)
 	_, _, err := r.store.InsertWatchWithBaseline(t.Context(), store.Watch{ID: "w", Subject: "subject", Spec: json.RawMessage(`{}`)}, r.now, nil)
 	must(t, err)
 	r.poll()
@@ -77,17 +127,18 @@ func TestSpockPollRestart(t *testing.T) {
 	r.deliver("t1", store.Delivered)
 	r.deliver("t2", store.Delivered)
 	r.deliver("t2", store.Delivered)
-	checkTrace(t, r.lines, 0)
+	checkTrace(t, core, r.lines, 0)
 
 	t.Run("rejectFIFOInversion", func(t *testing.T) {
 		// Make t2 claim the newer wake while its head is still pending.
 		fifo[0], fifo[1] = fifo[1], fifo[0]
-		checkTrace(t, r.lines, fifoLine)
+		checkTrace(t, core, r.lines, fifoLine)
 	})
 }
 
 func TestSpockWebhookRetry(t *testing.T) {
-	r := newTrace(t, observation(0, 0), "s", "1")
+	t.Parallel()
+	r := newTrace(t, observation(0, 0), "s", "1", 1)
 	first := r.send("d1")
 	r.receive(first)
 	r.change(0, 1)
@@ -103,17 +154,83 @@ func TestSpockWebhookRetry(t *testing.T) {
 	r.now = r.now.Add(outbox.DefaultBackoffBase)
 	r.deliver("t1", store.Delivered)
 	r.deliver("t2", store.Delivered)
-	checkTrace(t, r.lines, 0)
+	checkTrace(t, core, r.lines, 0)
 }
 
 func TestSpockWebhookCompletion(t *testing.T) {
-	r := newTrace(t, observation(1, 0), "s", "1")
+	t.Parallel()
+	r := newTrace(t, observation(1, 0), "s", "1", 1)
 	r.receive(r.send("d1"))
 	r.change(0, 0)
 	r.receive(r.send("")) // The completed snapshot is final.
 	r.deliver("t1", store.Delivered)
 	r.deliver("t2", store.Dead)
-	checkTrace(t, r.lines, 0)
+	checkTrace(t, core, r.lines, 0)
+}
+
+// Random polls, webhooks, gates, TTL expiries and deliveries. A substantive
+// change resets the budget here without completing the subject. The store keeps
+// polls and webhooks in separate streams, so each walk has one source.
+func TestSpockRandomTransitions(t *testing.T) {
+	t.Parallel()
+	random := spec{"RouseCore.spock", "rouse_core", map[string]string{
+		"SUB_VALS": "{0, 1, 2}", "TERMINAL": "{2}", "TERMINAL_NOISY": "{}", "MAX_NOISY": "2",
+	}}
+	for seed := range uint64(8) {
+		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			t.Parallel()
+			rng := rand.New(rand.NewPCG(seed, 1))
+			r := newTrace(t, observation(0, 0), "s", "2", 2)
+			_, _, err := r.store.InsertWatchWithBaseline(t.Context(), store.Watch{ID: "w", Subject: "subject", Spec: json.RawMessage(`{}`)}, r.now, nil)
+			must(t, err)
+			var inbox []message
+			for range 40 {
+				r.now = r.now.Add(time.Second)
+				r.open = rng.IntN(4) > 0
+				switch op := rng.IntN(10); {
+				case op < 3:
+					s, n := r.world["s"].(int), rng.IntN(3)
+					if rng.IntN(3) == 0 {
+						s = (s + 1) % 2
+					}
+					if rng.IntN(25) == 0 {
+						s = 2
+					}
+					if next := observation(s, n); !maps.Equal(next, r.world) {
+						r.change(s, n)
+					}
+				case op < 6 && seed%2 == 0:
+					r.poll()
+				case op < 6 && len(inbox) > 0:
+					r.receive(inbox[rng.IntN(len(inbox))])
+				case op == 6:
+					id := ""
+					if !slices.ContainsFunc(inbox, func(m message) bool { return m.ID == "d1" }) {
+						id = "d1"
+					}
+					m := message{id, r.world}
+					if !slices.ContainsFunc(inbox, func(o message) bool { return o.ID == id && maps.Equal(o.State, m.State) }) {
+						inbox = append(inbox, r.send(id))
+					}
+				case op == 7:
+					if n, err := r.store.PruneDeliveries(t.Context(), r.now); err != nil {
+						t.Fatal(err)
+					} else if n > 0 {
+						r.step("expire")
+					}
+				default:
+					name := []string{"t1", "t2"}[rng.IntN(2)]
+					if _, due, err := r.store.NextAttemptAt(t.Context(), name); err != nil {
+						t.Fatal(err)
+					} else if due {
+						r.now = r.now.Add(outbox.DefaultBackoffMax)
+						r.deliver(name, []string{store.Delivered, store.Delivered, store.Pending}[rng.IntN(3)])
+					}
+				}
+			}
+			checkTrace(t, random, r.lines, 0)
+		})
+	}
 }
 
 func must(t *testing.T, err error) {
@@ -128,7 +245,8 @@ type trace struct {
 	store          *store.Store
 	path           string
 	now            time.Time
-	policy         transition.Policy
+	open           bool // the emit gate for the next evaluation
+	policies       map[bool]transition.Policy
 	world          transition.Observation
 	evals, replays int
 	lines          []line
@@ -144,13 +262,18 @@ func observation(s, n int) transition.Observation {
 	return transition.Observation{"s": s, "n": n}
 }
 
-func newTrace(t *testing.T, world transition.Observation, field, terminal string) *trace {
-	r := &trace{t: t, path: filepath.Join(t.TempDir(), "rouse.db"), now: time.Unix(1, 0), world: world}
-	var err error
-	r.policy, err = transition.Compile(transition.PolicyConfig{
-		Noisy: []string{"n"}, MaxNoisyWakes: 1,
+func newTrace(t *testing.T, world transition.Observation, field, terminal string, maxNoisy int) *trace {
+	spock(t) // Skips without the binary.
+	r := &trace{t: t, path: filepath.Join(t.TempDir(), "rouse.db"), now: time.Unix(1, 0), open: true, policies: map[bool]transition.Policy{}, world: world}
+	cfg := transition.PolicyConfig{
+		Noisy: []string{"n"}, MaxNoisyWakes: maxNoisy,
 		AutoComplete: transition.Match{field: {In: []string{terminal}}},
-	})
+	}
+	var err error
+	r.policies[true], err = transition.Compile(cfg)
+	must(t, err)
+	cfg.SuppressWhen = transition.Match{"s": {In: []string{"0", "1", "2"}}}
+	r.policies[false], err = transition.Compile(cfg)
 	must(t, err)
 	r.store, err = store.Open(r.path)
 	must(t, err)
@@ -166,7 +289,7 @@ func (r *trace) change(s, n int) {
 
 func (r *trace) poll() {
 	must(r.t, r.apply(store.Batch{Poll: "w"}, r.world))
-	r.step("poll", true)
+	r.step("poll", r.open)
 }
 
 type message struct {
@@ -186,7 +309,7 @@ func (r *trace) receive(m message) {
 		return
 	}
 	must(r.t, err)
-	r.step("receive", m, true)
+	r.step("receive", m, r.open)
 }
 
 func (r *trace) apply(b store.Batch, obs transition.Observation) error {
@@ -202,7 +325,7 @@ func (r *trace) apply(b store.Batch, obs transition.Observation) error {
 			} else if b.Route != "" {
 				r.replays++
 			}
-			return transition.Evaluate(prev, obs, r.policy, r.now)
+			return transition.Evaluate(prev, obs, r.policies[r.open], r.now)
 		},
 	}}
 	_, err := r.store.Apply(r.t.Context(), r.now, b)
@@ -309,7 +432,7 @@ func (r *trace) step(action string, args ...any) map[string][]string {
 	return byTarget
 }
 
-func checkTrace(t *testing.T, lines []line, badLine int) {
+func checkTrace(t *testing.T, sp spec, lines []line, badLine int) {
 	t.Helper()
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
@@ -318,7 +441,7 @@ func checkTrace(t *testing.T, lines []line, badLine int) {
 	}
 	path := filepath.Join(t.TempDir(), "trace.jsonl")
 	must(t, os.WriteFile(path, buf.Bytes(), 0600))
-	cmd := spock(t, "trace", "RouseCore.spock", path, "--no-daemon", "--json")
+	cmd := spock(t, "trace", sp.write(t), path, "--model", sp.model, "--no-daemon", "--json")
 	out, err := cmd.CombinedOutput()
 	var report struct {
 		Outcome struct {
@@ -332,11 +455,11 @@ func checkTrace(t *testing.T, lines []line, badLine int) {
 	}
 	if badLine != 0 {
 		if cmd.ProcessState.ExitCode() != 14 || report.Outcome.Kind != "diverges" || report.Outcome.Line != badLine || report.Matched != badLine-1 {
-			t.Fatalf("expected FIFO violation on line %d, got %v\n%s", badLine, err, out)
+			t.Fatalf("expected line %d to diverge, got %v\n%s", badLine, err, out)
 		}
-		t.Logf("spock trace rejected FIFO inversion on line %d, matched %d/%d, exit 14", badLine, report.Matched, len(lines))
+		t.Logf("spock trace rejected line %d, matched %d/%d, exit 14", badLine, report.Matched, len(lines))
 	} else if err != nil || report.Outcome.Kind != "matches" || report.Matched != len(lines) {
-		t.Fatalf("trace failed: %v\n%s", err, out)
+		t.Fatalf("trace failed: %v\n%s\n%s", err, out, buf.Bytes())
 	} else {
 		t.Logf("spock trace matched %d/%d, exit 0", report.Matched, len(lines))
 	}

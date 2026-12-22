@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1499,8 +1501,8 @@ func TestUpgradeFromV5ToV6PreservesRowsAndAddsRefExpiryWebhook(t *testing.T) {
 	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 6 || version != len(migrations) {
-		t.Fatalf("user_version = %d, want 6", version)
+	if version != len(migrations) {
+		t.Fatalf("user_version = %d, want %d", version, len(migrations))
 	}
 	for _, idx := range []string{"watches_ref", "watches_expires"} {
 		var n int
@@ -1525,6 +1527,41 @@ func TestUpgradeFromV5ToV6PreservesRowsAndAddsRefExpiryWebhook(t *testing.T) {
 	rows, err := s.Outbox(ctx, Pending, 10)
 	if err != nil || len(rows) != 1 || len(rows[0].Webhook) != 0 || rows[0].WatchRef != "" {
 		t.Fatalf("upgraded outbox = %+v (err %v)", rows, err)
+	}
+}
+
+// Wakes queued before events recorded their watch's origin get it from the
+// watch. One whose watch is already gone stays unknown, which no allowlist
+// check may take for a config watch.
+func TestUpgradeFromV6RecordsTheOriginOfQueuedWakes(t *testing.T) {
+	path := tempDB(t)
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	seed := append(slices.Clone(migrations[:6]), `PRAGMA user_version = 6`,
+		`INSERT INTO watches (id, subject, spec, origin, status, interval_ms, next_poll_at, created_at)
+			VALUES ('w_api', 's', '{}', 'api', 'active', 60000, 1, 1), ('w_cfg', 's', '{}', 'config', 'active', 60000, 1, 1)`,
+		`INSERT INTO events (stream, subject, watch_id, route, kind, summary, transition, created_at)
+			SELECT value, 's', value, '', 'substantive', 'x', '{}', 1 FROM json_each('["w_api","w_cfg","w_gone",""]')`,
+		`INSERT INTO outbox (event_id, stream, target, status, next_attempt_at, created_at)
+			SELECT id, stream, '@webhook', 'pending', 1, 1 FROM events`)
+	for _, q := range seed {
+		if _, err := raw.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	rows, err := open(t, path).Outbox(ctx, Pending, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, r := range rows {
+		got[r.WatchID] = r.WatchOrigin
+	}
+	if want := map[string]string{"w_api": OriginAPI, "w_cfg": OriginConfig, "w_gone": "", "": ""}; !maps.Equal(got, want) {
+		t.Fatalf("origins after the upgrade = %v, want %v", got, want)
 	}
 }
 

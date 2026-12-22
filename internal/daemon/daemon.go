@@ -451,20 +451,10 @@ func (d *Daemon) matchesInlineWebhookAllowlist(rawURL string) bool {
 }
 
 // checkInline holds an API watch's inline webhook to the allowlist as it is
-// now, so taking a prefix off it also stops the watches that already use it.
-// Config watches may post anywhere, and a wake whose watch is gone still
-// delivers.
-func (d *Daemon) checkInline(ctx context.Context, watchID, rawURL string) error {
-	if d.matchesInlineWebhookAllowlist(rawURL) {
-		return nil
-	}
-	w, err := d.store.Watch(ctx, watchID)
-	switch {
-	case errors.Is(err, store.ErrNotFound):
-		return nil
-	case err != nil:
-		return err
-	case w.Origin == store.OriginConfig:
+// now, so taking a prefix off it also stops the wakes already queued. Only
+// config watches may post anywhere.
+func (d *Daemon) checkInline(watchOrigin, rawURL string) error {
+	if watchOrigin == store.OriginConfig || d.matchesInlineWebhookAllowlist(rawURL) {
 		return nil
 	}
 	return errInlineNotAllowed(rawURL)

@@ -64,6 +64,79 @@ func TestRevokedInlinePrefixStopsExistingAPIWatches(t *testing.T) {
 	}
 }
 
+// Unwatching deletes the watch and keeps the wakes it queued. A refused wake
+// must stay refused then, while one from a config watch, which may post
+// anywhere, still arrives after its watch leaves the config.
+func TestInlineWakeKeepsItsPolicyAfterItsWatchIsGone(t *testing.T) {
+	ctx := context.Background()
+	var status atomic.Value
+	status.Store("a")
+	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"status":%q}`, status.Load())
+	}))
+	defer src.Close()
+	var up atomic.Bool
+	var revoked, configured atomic.Int32
+	cb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case !up.Load():
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case r.URL.Path == "/config":
+			configured.Add(1)
+		default:
+			revoked.Add(1)
+		}
+	}))
+	defer cb.Close()
+	rows := func(h *harness) map[string]store.OutboxRow {
+		list, err := h.d.store.Outbox(ctx, "", 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		byWatch := map[string]store.OutboxRow{}
+		for _, r := range list {
+			byWatch[r.WatchID] = r
+		}
+		return byWatch
+	}
+
+	dir := t.TempDir()
+	h := startIn(t, dir, fmt.Sprintf(`
+inline_webhooks: {allowed_url_prefixes: [%q]}
+watches:
+  - {id: cfg, kind: http.json, ref: %q, fields: {status: status}, interval: 20ms, webhook: {url: %q}}
+`, cb.URL+"/public/", src.URL, cb.URL+"/config"), quiet())
+	id := h.watch(api.WatchSpec{
+		Kind: "http.json", Ref: src.URL, Fields: map[string]string{"status": "status"}, Interval: "20ms",
+		Webhook: &target.WebhookSpec{URL: cb.URL + "/public/ok"},
+	}).ID
+	eventually(t, "the config watch's baseline", func() bool { return !h.get("cfg").LastPollAt.IsZero() })
+	status.Store("b")
+	eventually(t, "both wakes to fail once", func() bool {
+		r := rows(h)
+		return r[id].Attempts > 0 && r["cfg"].Attempts > 0
+	})
+	h.stop()
+
+	h = startIn(t, dir, "inline_webhooks: {allowed_url_prefixes: []}\n", quiet())
+	eventually(t, "the wake to be refused", func() bool {
+		return strings.Contains(rows(h)[id].LastError, "allowed_url_prefixes")
+	})
+	if err := h.client.DeleteWatch(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	refused := rows(h)[id].Attempts
+	up.Store(true)
+	eventually(t, "two more attempts after the unwatch", func() bool {
+		r := rows(h)[id]
+		return r.Attempts >= refused+2 || r.Status != store.Pending && r.Status != store.Delivering
+	})
+	if r := rows(h)[id]; revoked.Load() != 0 || !strings.Contains(r.LastError, "allowed_url_prefixes") {
+		t.Errorf("unwatching sent the refused wake to the revoked URL: %d deliveries, row %+v", revoked.Load(), r)
+	}
+	eventually(t, "the wake of the removed config watch", func() bool { return configured.Load() == 1 })
+}
+
 // One endpoint with a nonsense reset time must not take down the watch list.
 func TestFarFutureTimesNeverBreakTheWatchList(t *testing.T) {
 	ctx := context.Background()

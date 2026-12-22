@@ -131,8 +131,8 @@ func (s *Store) prepare(ctx context.Context) error {
 			ON CONFLICT(stream) DO UPDATE SET state = excluded.state, cursor = excluded.cursor, updated_at = excluded.updated_at`},
 		{&s.stmts.touchSnapshot, `UPDATE snapshots SET updated_at = MAX(updated_at, ?) WHERE stream = ?`},
 		{&s.stmts.insertEvent, `
-			INSERT INTO events (stream, subject, watch_id, watch_ref, route, kind, summary, transition, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`},
+			INSERT INTO events (stream, subject, watch_id, watch_ref, route, kind, summary, transition, created_at, watch_origin)
+			VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, COALESCE((SELECT origin FROM watches WHERE id = ?3), ''))`},
 		{&s.stmts.insertOutbox, `
 			INSERT INTO outbox (event_id, stream, target, args, webhook, status, next_attempt_at, created_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`},
@@ -275,6 +275,9 @@ CREATE INDEX watches_ref ON watches(ref) WHERE ref != '';
 CREATE INDEX watches_expires ON watches(expires_at, id) WHERE status = 'active' AND expires_at > 0;
 ALTER TABLE events ADD COLUMN watch_ref TEXT NOT NULL DEFAULT '';
 ALTER TABLE outbox ADD COLUMN webhook TEXT NOT NULL DEFAULT '';
+`, `
+ALTER TABLE events ADD COLUMN watch_origin TEXT NOT NULL DEFAULT '';
+UPDATE events SET watch_origin = COALESCE((SELECT origin FROM watches WHERE id = watch_id), '') WHERE watch_id != '';
 `}
 
 func (s *Store) migrate(ctx context.Context) error {

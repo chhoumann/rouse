@@ -3,6 +3,7 @@ package daemon
 import (
 	"bufio"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -70,7 +71,9 @@ func TestRevokedInlinePrefixStopsExistingAPIWatches(t *testing.T) {
 
 // Unwatching deletes the watch and keeps the wakes it queued. A refused wake
 // must stay refused then, while one from a config watch, which may post
-// anywhere, still arrives after its watch leaves the config.
+// anywhere, still arrives after its watch leaves the config. A wake whose watch
+// was gone before events recorded origins is refused too, as nothing says it
+// came from the config.
 func TestInlineWakeKeepsItsPolicyAfterItsWatchIsGone(t *testing.T) {
 	ctx := context.Background()
 	var status atomic.Value
@@ -110,33 +113,52 @@ inline_webhooks: {allowed_url_prefixes: [%q]}
 watches:
   - {id: cfg, kind: http.json, ref: %q, fields: {status: status}, interval: 20ms, webhook: {url: %q}}
 `, cb.URL+"/public/", src.URL, cb.URL+"/config"), quiet())
-	id := h.watch(api.WatchSpec{
+	inline := api.WatchSpec{
 		Kind: "http.json", Ref: src.URL, Fields: map[string]string{"status": "status"}, Interval: "20ms",
 		Webhook: &target.WebhookSpec{URL: cb.URL + "/public/ok"},
-	}).ID
+	}
+	id, unknown := h.watch(inline).ID, h.watch(inline).ID
 	eventually(t, "the config watch's baseline", func() bool { return !h.get("cfg").LastPollAt.IsZero() })
 	status.Store("b")
-	eventually(t, "both wakes to fail once", func() bool {
+	eventually(t, "every wake to fail once", func() bool {
 		r := rows(h)
-		return r[id].Attempts > 0 && r["cfg"].Attempts > 0
+		return r[id].Attempts > 0 && r[unknown].Attempts > 0 && r["cfg"].Attempts > 0
 	})
 	h.stop()
+	// What the upgrade leaves of a watch unwatched before it.
+	db, err := sql.Open("sqlite", filepath.Join(dir, "rouse.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{`UPDATE events SET watch_origin = '' WHERE watch_id = ?`, `DELETE FROM watches WHERE id = ?`} {
+		if _, err := db.Exec(q, unknown); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
 
 	h = startIn(t, dir, "inline_webhooks: {allowed_url_prefixes: []}\n", quiet())
-	eventually(t, "the wake to be refused", func() bool {
-		return strings.Contains(rows(h)[id].LastError, "allowed_url_prefixes")
+	eventually(t, "both API wakes to be attempted again", func() bool {
+		r := rows(h)
+		refused := func(id string) bool { return strings.Contains(r[id].LastError, "allowed_url_prefixes") }
+		return refused(id) && (refused(unknown) || r[unknown].Attempts > 3)
 	})
 	if err := h.client.DeleteWatch(ctx, id); err != nil {
 		t.Fatal(err)
 	}
-	refused := rows(h)[id].Attempts
+	before := rows(h)
 	up.Store(true)
-	eventually(t, "two more attempts after the unwatch", func() bool {
-		r := rows(h)[id]
-		return r.Attempts >= refused+2 || r.Status != store.Pending && r.Status != store.Delivering
-	})
-	if r := rows(h)[id]; revoked.Load() != 0 || !strings.Contains(r.LastError, "allowed_url_prefixes") {
-		t.Errorf("unwatching sent the refused wake to the revoked URL: %d deliveries, row %+v", revoked.Load(), r)
+	for name, watch := range map[string]string{"unwatched": id, "of unknown origin": unknown} {
+		eventually(t, "two more attempts at the wake "+name, func() bool {
+			r := rows(h)[watch]
+			return r.Attempts >= before[watch].Attempts+2 || r.Status != store.Pending && r.Status != store.Delivering
+		})
+		if r := rows(h)[watch]; !strings.Contains(r.LastError, "allowed_url_prefixes") {
+			t.Errorf("the refused wake %s went to the revoked URL: row %+v", name, r)
+		}
+	}
+	if n := revoked.Load(); n != 0 {
+		t.Errorf("the revoked URL got %d deliveries, want none", n)
 	}
 	eventually(t, "the wake of the removed config watch", func() bool { return configured.Load() == 1 })
 }

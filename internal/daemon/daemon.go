@@ -96,6 +96,7 @@ type poller struct {
 	cache   *source.Cache
 	polling bool
 	rerun   bool
+	retired bool // the watch went during a poll, so the poller goes with that poll
 }
 
 type route struct {
@@ -645,11 +646,7 @@ func (d *Daemon) addWatch(ctx context.Context, spec api.WatchSpec, w store.Watch
 				d.log.Info("transition", "watch", w.ID, "subject", w.Subject)
 				d.outbox.Notify()
 			}
-			stored, err := d.store.Watch(ctx, w.ID)
-			if err != nil {
-				return api.Watch{}, err
-			}
-			return d.toAPIWatch(stored)
+			return d.toAPIWatch(res.Watch)
 		}
 	}
 	return api.Watch{}, errors.New("watch id collision, try again")
@@ -850,7 +847,7 @@ func (d *Daemon) expireDueWatches(ctx context.Context) {
 	}
 	d.mu.Lock()
 	for _, w := range expired {
-		delete(d.pollers, w.ID)
+		d.dropPollerLocked(w.ID)
 	}
 	d.mu.Unlock()
 	for _, w := range expired {
@@ -860,22 +857,43 @@ func (d *Daemon) expireDueWatches(ctx context.Context) {
 }
 
 // poll polls w, and again right away if it came due while polling (a fold
-// nudged it), unless the upstream asked to wait.
+// nudged it), unless the watch is held back.
 func (d *Daemon) poll(ctx context.Context, w store.Watch, p *poller) {
 	defer d.polls.Done()
 	for {
-		again := d.pollOnce(ctx, w, p)
+		again := d.pollOnce(ctx, w, p) || d.mayRetry(ctx, w.ID)
 		d.mu.Lock()
-		rerun := p.rerun && again && ctx.Err() == nil
+		rerun := p.rerun && again && !p.retired && ctx.Err() == nil
 		p.polling, p.rerun = rerun, false
+		if p.retired {
+			delete(d.pollers, w.ID)
+		}
 		d.mu.Unlock()
 		if !again {
 			d.dropRetired(ctx, w.ID)
+			d.outbox.Notify() // Retiring or holding a watch releases its folded wakes.
 		}
 		if !rerun {
 			return
 		}
 	}
+}
+
+// mayRetry reports whether a watch whose poll failed may poll again now.
+func (d *Daemon) mayRetry(ctx context.Context, id string) bool {
+	w, err := d.store.Watch(ctx, id)
+	return err == nil && w.Status == store.Active && !d.now().Before(w.HoldUntil)
+}
+
+// dropPollerLocked drops a retired watch's poller, or has its running poll do
+// so at the end. Until then it stays filed, so that a claim made before the
+// watch went cannot start a second poll beside it.
+func (d *Daemon) dropPollerLocked(id string) {
+	if p := d.pollers[id]; p != nil && p.polling {
+		p.retired = true
+		return
+	}
+	delete(d.pollers, id)
 }
 
 // dropRetired drops the poller of a watch that was deleted or expired between
@@ -885,7 +903,7 @@ func (d *Daemon) dropRetired(ctx context.Context, id string) {
 	w, err := d.store.Watch(ctx, id)
 	if errors.Is(err, store.ErrNotFound) || err == nil && w.Status != store.Active {
 		d.mu.Lock()
-		delete(d.pollers, id)
+		d.dropPollerLocked(id)
 		d.mu.Unlock()
 	}
 }

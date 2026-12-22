@@ -229,8 +229,9 @@ func (d *Daemon) apiDeleteWatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d.mu.Lock()
-	delete(d.pollers, id)
+	d.dropPollerLocked(id)
 	d.mu.Unlock()
+	d.outbox.Notify()
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -248,9 +249,10 @@ func (d *Daemon) apiDeleteWatchesByRef(w http.ResponseWriter, r *http.Request) {
 	if len(ids) > 0 {
 		d.mu.Lock()
 		for _, id := range ids {
-			delete(d.pollers, id)
+			d.dropPollerLocked(id)
 		}
 		d.mu.Unlock()
+		d.outbox.Notify()
 	}
 	writeJSON(w, http.StatusOK, api.CancelByRefResult{Ref: ref, Cancelled: len(ids), IDs: ids})
 }
@@ -300,10 +302,10 @@ func (d *Daemon) apiOutbox(w http.ResponseWriter, r *http.Request) {
 	}
 	status := r.URL.Query().Get("status")
 	switch status {
-	case "", store.Pending, store.Delivering, store.Delivered, store.Dead:
+	case "", store.Pending, store.Delivering, store.Delivered, store.Dead, store.Folded:
 	default:
-		writeError(w, http.StatusBadRequest, fmt.Errorf("unknown status %q (want %s, %s, %s, %s)",
-			status, store.Pending, store.Delivering, store.Delivered, store.Dead))
+		writeError(w, http.StatusBadRequest, fmt.Errorf("unknown status %q (want %s, %s, %s, %s, %s)",
+			status, store.Pending, store.Delivering, store.Delivered, store.Dead, store.Folded))
 		return
 	}
 	rows, err := d.store.Outbox(r.Context(), status, limit)

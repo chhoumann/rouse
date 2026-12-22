@@ -146,7 +146,7 @@ func Open(path string) (*Store, error) {
 // them costs more than running them, so they are prepared once per connection.
 // SQLite recompiles them itself when the schema or its statistics change.
 type statements struct {
-	cursor, watchState, finishPoll                 *sql.Stmt
+	cursor, watchState, finishPoll, dropFolded     *sql.Stmt
 	insertDelivery, countDelivery                  *sql.Stmt
 	snapshot, putSnapshot, touchSnapshot           *sql.Stmt
 	insertEvent, insertOutbox                      *sql.Stmt
@@ -161,7 +161,10 @@ func (s *Store) prepare(ctx context.Context) error {
 	}{
 		{&s.stmts.cursor, `SELECT cursor FROM snapshots WHERE stream = ?`},
 		{&s.stmts.watchState, `SELECT status, expires_at FROM watches WHERE id = ?`},
-		{&s.stmts.finishPoll, `UPDATE watches SET last_poll_at = ?, last_error = '', consecutive_failures = 0, error_woken = 0 WHERE id = ? RETURNING status`},
+		{&s.stmts.finishPoll, `UPDATE watches SET last_poll_at = ?, last_error = '', consecutive_failures = 0, error_woken = 0, hold_until = 0 WHERE id = ? RETURNING status`},
+		{&s.stmts.dropFolded, `DELETE FROM outbox INDEXED BY outbox_status
+			WHERE status = '` + Folded + `' AND created_at <= ?
+			  AND (SELECT subject FROM events WHERE id = outbox.event_id) = (SELECT subject FROM watches WHERE id = ?)`},
 		{&s.stmts.insertDelivery, `INSERT INTO seen_deliveries (route, delivery_id, seen_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING`},
 		{&s.stmts.countDelivery, `UPDATE webhook_routes SET deliveries = deliveries + 1, last_delivery_at = ? WHERE name = ?`},
 		{&s.stmts.snapshot, `SELECT state, cursor FROM snapshots WHERE stream = ?`},
@@ -317,6 +320,8 @@ ALTER TABLE outbox ADD COLUMN webhook TEXT NOT NULL DEFAULT '';
 `, `
 ALTER TABLE events ADD COLUMN watch_origin TEXT NOT NULL DEFAULT '';
 UPDATE events SET watch_origin = COALESCE((SELECT origin FROM watches WHERE id = watch_id), '') WHERE watch_id != '';
+`, `
+ALTER TABLE watches ADD COLUMN hold_until INTEGER NOT NULL DEFAULT 0;
 `}
 
 func (s *Store) migrate(ctx context.Context) error {

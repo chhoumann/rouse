@@ -793,8 +793,8 @@ routes:
 		t.Fatalf("nudge: %d %v", code, out)
 	}
 	close(release)
-	eventually(t, "the change seen by a second poll", func() bool { return len(h.events(w.Subject)) == 1 })
-	wantEvents(t, h.events(w.Subject), "substantive: "+w.Subject+": s A -> B")
+	eventually(t, "the change seen by a second poll", func() bool { return len(h.events(w.Subject)) == 2 })
+	wantEvents(t, h.events(w.Subject), "initial: "+w.Subject+": first observation", "substantive: "+w.Subject+": s A -> B")
 }
 
 func TestDeletedWatchDropsItsPoller(t *testing.T) {
@@ -833,7 +833,7 @@ func TestUnwatchRacingAPollLeavesNoPoller(t *testing.T) {
 		if err := h.d.store.DeleteWatch(context.Background(), id); err != nil {
 			t.Fatal(err)
 		}
-		delete(h.d.pollers, id)
+		h.d.dropPollerLocked(id)
 	}
 	pollers := func(h *harness) int {
 		h.d.mu.Lock()
@@ -846,10 +846,14 @@ func TestUnwatchRacingAPollLeavesNoPoller(t *testing.T) {
 		var code atomic.Int32
 		code.Store(http.StatusOK)
 		url := newServer(t, &code, h.d.mu.Lock) // The baseline probe pins the window.
-		added := make(chan struct{})
+		type result struct {
+			watch api.Watch
+			err   error
+		}
+		added := make(chan result, 1)
 		go func() {
-			defer close(added)
-			h.client.AddWatch(context.Background(), spec(url, "1h"), api.AddWatchOptions{})
+			w, err := h.client.AddWatch(context.Background(), spec(url, "1h"), api.AddWatchOptions{})
+			added <- result{w, err}
 		}()
 		var id string
 		eventually(t, "the registration to commit", func() bool {
@@ -862,7 +866,9 @@ func TestUnwatchRacingAPollLeavesNoPoller(t *testing.T) {
 		})
 		unwatchLocked(t, h, id)
 		h.d.mu.Unlock()
-		<-added
+		if got := <-added; got.err != nil || got.watch.ID != id {
+			t.Errorf("registering a watch unwatched right after = %+v, %v; want %s", got.watch, got.err, id)
+		}
 		if n := pollers(h); n != 0 {
 			t.Fatalf("%d pollers outlive their unwatched registration", n)
 		}

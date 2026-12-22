@@ -67,8 +67,16 @@ func scanWatch(row interface{ Scan(...any) error }) (Watch, error) {
 	return w, err
 }
 
+// Route is a webhook route of the config.
+type Route struct {
+	Name string
+	Fold bool
+}
+
 // Reconcile makes the database match the config in one transaction. The route
-// table holds exactly routes, keeping the counters of routes that stay. The
+// table holds exactly routes, keeping the counters of routes that stay. A route
+// that no longer folds evaluates its folded deliveries. Those of a removed route
+// go with it, as the config no longer says where to send them. The
 // config watches are exactly watches: a new or retargeted one is due at now,
 // and multiple fresh watches sharing the same interval are staggered evenly
 // across that interval to avoid lockstep polling bursts. A kept watch keeps its
@@ -76,9 +84,16 @@ func scanWatch(row interface{ Scan(...any) error }) (Watch, error) {
 // active and due again. One whose subject or reset key changed starts over. The
 // subject names the kind, but can hide part of the target, such as an http.json
 // URL's query.
-func (s *Store) Reconcile(ctx context.Context, routes []string, watches []Watch, now time.Time) error {
+func (s *Store) Reconcile(ctx context.Context, routes []Route, watches []Watch, now time.Time) error {
 	return s.tx(ctx, func(tx *sql.Tx) error {
-		keep, err := json.Marshal(append([]string{}, routes...))
+		names, folding := []string{}, []string{}
+		for _, r := range routes {
+			names = append(names, r.Name)
+			if r.Fold {
+				folding = append(folding, r.Name)
+			}
+		}
+		keep, err := json.Marshal(names)
 		if err != nil {
 			return err
 		}
@@ -91,6 +106,15 @@ func (s *Store) Reconcile(ctx context.Context, routes []string, watches []Watch,
 		if _, err := tx.ExecContext(ctx, `DELETE FROM folds WHERE route NOT IN (SELECT value FROM json_each(?))`, string(keep)); err != nil {
 			return err
 		}
+		fold, err := json.Marshal(folding)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM fold_watches
+			WHERE fold_id IN (SELECT id FROM folds WHERE route NOT IN (SELECT value FROM json_each(?)))`, string(fold)); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `
 			DELETE FROM snapshots
 			WHERE stream LIKE '["route",%'
@@ -99,7 +123,7 @@ func (s *Store) Reconcile(ctx context.Context, routes []string, watches []Watch,
 			  AND json_extract(stream, '$[1]') NOT IN (SELECT value FROM json_each(?))`, string(keep)); err != nil {
 			return err
 		}
-		for _, name := range routes {
+		for _, name := range names {
 			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO webhook_routes (name) VALUES (?)`, name); err != nil {
 				return err
 			}
@@ -203,6 +227,10 @@ func reconcileWatch(ctx context.Context, tx *sql.Tx, w Watch, now time.Time) (bo
 		UPDATE watches SET subject = ?, reset_key = ?, ref = ?, spec = ?, interval_ms = ?, expires_at = ?, status = ?, next_poll_at = ?, hold_until = 0, last_poll_at = 0, last_error = '', consecutive_failures = 0, error_woken = 0, created_at = ?
 		WHERE id = ?`,
 		w.Subject, w.ResetKey, w.Ref, string(w.Spec), w.Interval.Milliseconds(), expires, Active, ms(now), ms(now), w.ID); err != nil {
+		return false, err
+	}
+	// Starting over, it cannot report the deliveries folded before.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM fold_watches WHERE watch_id = ?`, w.ID); err != nil {
 		return false, err
 	}
 	_, err = tx.ExecContext(ctx, `DELETE FROM snapshots WHERE stream = ?`, WatchStream(w.ID))

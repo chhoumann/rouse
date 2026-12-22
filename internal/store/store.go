@@ -168,7 +168,7 @@ func (s *Store) prepare(ctx context.Context) error {
 		{&s.stmts.watchState, `SELECT status, expires_at FROM watches WHERE id = ?`},
 		{&s.stmts.finishPoll, `UPDATE watches SET last_poll_at = ?, last_error = '', consecutive_failures = 0, error_woken = 0, hold_until = 0 WHERE id = ? RETURNING status`},
 		{&s.stmts.lastFold, `SELECT COALESCE(MAX(id), 0) FROM folds`},
-		{&s.stmts.dropFolds, `DELETE FROM folds WHERE id <= ? AND subject = (SELECT subject FROM watches WHERE id = ?)`},
+		{&s.stmts.dropFolds, `DELETE FROM folds WHERE id <= ? AND EXISTS (SELECT 1 FROM fold_watches WHERE fold_id = folds.id AND watch_id = ?)`},
 		{&s.stmts.insertDelivery, `INSERT INTO seen_deliveries (route, delivery_id, seen_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING`},
 		{&s.stmts.countDelivery, `UPDATE webhook_routes SET deliveries = deliveries + 1, last_delivery_at = ? WHERE name = ?`},
 		{&s.stmts.snapshot, `SELECT state, cursor FROM snapshots WHERE stream = ?`},
@@ -328,8 +328,9 @@ UPDATE events SET watch_origin = COALESCE((SELECT origin FROM watches WHERE id =
 ALTER TABLE watches ADD COLUMN hold_until INTEGER NOT NULL DEFAULT 0;
 -- A rate limit or backoff so far showed only in next_poll_at. A successful poll
 -- clears last_error and error_woken, so these watches have not had one since.
+-- Expired ones count too, since a config watch can be given more time.
 UPDATE watches SET hold_until = next_poll_at
-WHERE status = 'active' AND (error_woken != 0 OR last_error LIKE '%rate limited%');
+WHERE error_woken != 0 OR last_error LIKE '%rate limited%';
 -- Deliveries waiting for a watch to report them. AUTOINCREMENT because a poll
 -- remembers the last id it covers, so ids must never come back.
 CREATE TABLE folds (
@@ -339,6 +340,13 @@ CREATE TABLE folds (
 	observation TEXT NOT NULL,
 	folded_at   INTEGER NOT NULL
 );
+-- The watches each delivery nudged. Only they can report it: one added later
+-- starts from the changed state.
+CREATE TABLE fold_watches (
+	fold_id  INTEGER NOT NULL REFERENCES folds(id) ON DELETE CASCADE,
+	watch_id TEXT NOT NULL,
+	PRIMARY KEY (fold_id, watch_id)
+) WITHOUT ROWID;
 `}
 
 func (s *Store) migrate(ctx context.Context) error {

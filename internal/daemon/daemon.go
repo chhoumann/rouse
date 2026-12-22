@@ -211,12 +211,12 @@ func New(cfg Config, opts Options) (*Daemon, error) {
 			return nil, fmt.Errorf("defaults.%s: %w", name, err)
 		}
 	}
-	var routeNames []string
+	var routes []store.Route
 	for _, rc := range cfg.Routes {
 		if err := d.addRoute(rc); err != nil {
 			return nil, fmt.Errorf("route %s: %w", rc.Name, err)
 		}
-		routeNames = append(routeNames, rc.Name)
+		routes = append(routes, store.Route{Name: rc.Name, Fold: rc.Fold})
 	}
 	watches, err := d.configWatches()
 	if err != nil {
@@ -232,7 +232,7 @@ func New(cfg Config, opts Options) (*Daemon, error) {
 	}
 	d.store.SetNow(d.now)
 	d.store.Unfold = d.routeUpdate
-	if err := d.store.Reconcile(context.Background(), routeNames, watches, d.now()); err != nil {
+	if err := d.store.Reconcile(context.Background(), routes, watches, d.now()); err != nil {
 		d.Close()
 		return nil, err
 	}
@@ -864,19 +864,19 @@ func (d *Daemon) expireDueWatches(ctx context.Context) {
 }
 
 // poll polls w, and again right away if it came due while polling (a fold
-// nudged it), unless the watch is held back.
+// nudged it).
 func (d *Daemon) poll(ctx context.Context, w store.Watch, p *poller) {
 	defer d.polls.Done()
 	for {
-		again := d.pollOnce(ctx, w, p) || d.mayRetry(ctx, w.ID)
+		ok := d.pollOnce(ctx, w.ID, p)
 		d.mu.Lock()
-		rerun := p.rerun && again && !p.retired && ctx.Err() == nil
+		rerun := p.rerun && !p.retired && ctx.Err() == nil
 		p.polling, p.rerun = rerun, false
 		if p.retired {
 			delete(d.pollers, w.ID)
 		}
 		d.mu.Unlock()
-		if !again {
+		if !ok {
 			d.dropRetired(ctx, w.ID)
 			d.outbox.Notify() // Retiring or holding a watch releases its folds.
 		}
@@ -884,12 +884,6 @@ func (d *Daemon) poll(ctx context.Context, w store.Watch, p *poller) {
 			return
 		}
 	}
-}
-
-// mayRetry reports whether a watch whose poll failed may poll again now.
-func (d *Daemon) mayRetry(ctx context.Context, id string) bool {
-	w, err := d.store.Watch(ctx, id)
-	return err == nil && w.Status == store.Active && !d.now().Before(w.HoldUntil)
 }
 
 // dropPollerLocked drops a retired watch's poller, or has its running poll do
@@ -929,10 +923,20 @@ func (d *Daemon) pollWatch(ctx context.Context, k Kind, base *source.Cache, curs
 	return obs, nextCursor, changed, cache, err
 }
 
-// pollOnce reports whether the watch may poll again now: it is still active
-// and succeeded.
-func (d *Daemon) pollOnce(ctx context.Context, w store.Watch, p *poller) bool {
+// pollOnce polls a watch unless it has gone or been held back since it was
+// claimed. It reports whether the poll succeeded and left the watch active.
+func (d *Daemon) pollOnce(ctx context.Context, id string, p *poller) bool {
+	w, err := d.store.Watch(ctx, id)
+	if err != nil {
+		if !errors.Is(err, store.ErrNotFound) && ctx.Err() == nil {
+			d.log.Error("read claimed watch", "watch", id, "err", err)
+		}
+		return false
+	}
 	started := d.now()
+	if w.Status != store.Active || started.Before(w.HoldUntil) {
+		return false
+	}
 	if !w.ExpiresAt.IsZero() && !started.Before(w.ExpiresAt) {
 		signal(d.pollWake)
 		return false

@@ -71,7 +71,7 @@ func TestOpenIsIdempotent(t *testing.T) {
 
 func TestApplyDedupesDeliveries(t *testing.T) {
 	s := open(t, tempDB(t))
-	if err := s.Reconcile(ctx, []string{"alerts"}, nil, t0); err != nil {
+	if err := s.Reconcile(ctx, []Route{{Name: "alerts"}}, nil, t0); err != nil {
 		t.Fatal(err)
 	}
 	b := Batch{Route: "alerts", DeliveryID: "d1", Updates: []Update{observe("x", transition.Observation{"status": "firing"}, "bot")}}
@@ -339,6 +339,72 @@ func TestFolds(t *testing.T) {
 	}
 }
 
+// A watch that starts over takes the changed state as its baseline, so the
+// deliveries folded on it before are the route's again.
+func TestFoldLeavesAWatchThatStartsOver(t *testing.T) {
+	s := open(t, tempDB(t))
+	s.Unfold = unfoldBot
+	s.SetNow(func() time.Time { return t0 })
+	routes := []Route{{Name: "r", Fold: true}}
+	w := configWatch("w1", "x")
+	if err := s.Reconcile(ctx, routes, []Watch{w}, t0); err != nil {
+		t.Fatal(err)
+	}
+	fold := unfoldBot("r", "x", transition.Observation{"v": 1}, t0)
+	fold.Fold = true
+	if got, err := s.Apply(ctx, t0, Batch{Updates: []Update{fold}}); err != nil || got.Nudged != 1 {
+		t.Fatalf("fold: %+v %v", got, err)
+	}
+	w.ResetKey = "another target"
+	if err := s.Reconcile(ctx, routes, []Watch{w}, t0); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := s.Outbox(ctx, "", 10); err != nil || len(rows) != 1 {
+		t.Fatalf("%d wakes (err %v), want the folded delivery's", len(rows), err)
+	}
+}
+
+// A watch back from a hold must not keep an older delivery waiting while a
+// newer one, folded during the hold, goes out.
+func TestFoldsStayInOrderAcrossAHold(t *testing.T) {
+	s := open(t, tempDB(t))
+	s.Unfold = unfoldBot
+	now := t0
+	s.SetNow(func() time.Time { return now })
+	for _, id := range []string{"w1", "w2"} {
+		insert(t, s, Watch{ID: id, Subject: "x", Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Hour, NextPollAt: t0, CreatedAt: t0})
+	}
+	hook := func(v, nudged int) {
+		t.Helper()
+		fold := unfoldBot("r", "x", transition.Observation{"v": v}, now)
+		fold.Fold = true
+		if got, err := s.Apply(ctx, now, Batch{Updates: []Update{fold}}); err != nil || got.Nudged != nudged {
+			t.Fatalf("fold %d: %+v (err %v), want %d nudged", v, got, err, nudged)
+		}
+	}
+	hook(1, 2)
+	if err := s.RecordPoll(ctx, "w1", now, now.Add(time.Minute), "rate limited"); err != nil {
+		t.Fatal(err)
+	}
+	hook(2, 1)
+	now = now.Add(time.Minute)
+	for _, id := range []string{"w2", "w1"} {
+		if err := s.DeleteWatch(ctx, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	evs, err := s.Events(ctx, "x", 10)
+	if err != nil || len(evs) != 2 {
+		t.Fatalf("%d events (err %v), want 2", len(evs), err)
+	}
+	slices.SortFunc(evs, func(a, b Event) int { return int(a.ID - b.ID) })
+	for i, want := range []string{`"v":1`, `"v":2`} {
+		if !strings.Contains(string(evs[i].Transition), want) {
+			t.Errorf("event %d is %s, want %s", i, evs[i].Transition, want)
+		}
+	}
+}
+
 func insert(t *testing.T, s *Store, w Watch) {
 	t.Helper()
 	if ok, got, err := s.InsertWatchWithBaseline(ctx, w, t0, nil); err != nil || !ok || !got.Active {
@@ -400,12 +466,12 @@ func TestReconcileRetargetStartsOver(t *testing.T) {
 
 func TestReconcileIsAllOrNothing(t *testing.T) {
 	s := open(t, tempDB(t))
-	if err := s.Reconcile(ctx, []string{"old"}, []Watch{configWatch("keep", "x:1")}, t0); err != nil {
+	if err := s.Reconcile(ctx, []Route{{Name: "old"}}, []Watch{configWatch("keep", "x:1")}, t0); err != nil {
 		t.Fatal(err)
 	}
 	insert(t, s, Watch{ID: "api1", Subject: "x:2", Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Minute, NextPollAt: t0, CreatedAt: t0})
 
-	err := s.Reconcile(ctx, []string{"new"}, []Watch{configWatch("fresh", "x:3"), configWatch("api1", "x:4")}, t0)
+	err := s.Reconcile(ctx, []Route{{Name: "new"}}, []Watch{configWatch("fresh", "x:3"), configWatch("api1", "x:4")}, t0)
 	if err == nil {
 		t.Fatal("a config watch took over an API watch's id")
 	}
@@ -971,15 +1037,14 @@ func TestRecordPollFailurePermanentTransientAndRecovery(t *testing.T) {
 	}
 }
 
-// Version 7 kept a rate limit or backoff only in next_poll_at. A fold must not
-// cut one short after the upgrade.
-func TestMigrationKeepsV7Holds(t *testing.T) {
-	path := tempDB(t)
+// openV7 creates a version 7 database. The caller closes it.
+func openV7(t *testing.T, path string) (raw *sql.DB, exec func(query string, args ...any)) {
+	t.Helper()
 	raw, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	exec := func(query string, args ...any) {
+	exec = func(query string, args ...any) {
 		t.Helper()
 		if _, err := raw.Exec(query, args...); err != nil {
 			raw.Close()
@@ -990,6 +1055,62 @@ func TestMigrationKeepsV7Holds(t *testing.T) {
 		exec(m)
 	}
 	exec(`PRAGMA user_version = 7`)
+	return raw, exec
+}
+
+// A config watch that expired while held is still held when a later deadline
+// revives it after the upgrade.
+func TestMigrationKeepsV7HoldsOfExpiredWatches(t *testing.T) {
+	path := tempDB(t)
+	raw, exec := openV7(t, path)
+	one, two := t0.Add(time.Hour), t0.Add(2*time.Hour)
+	var watches []Watch
+	for _, w := range []struct {
+		id, lastErr string
+		woken       int
+	}{
+		{id: "backing off", lastErr: "GET http://x: 404 not found", woken: 1},
+		{id: "healthy"},
+		{id: "limited", lastErr: "rate limited until 2026-01-01T02:00:00Z"},
+	} {
+		exec(`INSERT INTO watches (id, subject, spec, origin, status, interval_ms, expires_at, next_poll_at, last_poll_at, last_error, consecutive_failures, error_woken, created_at)
+			VALUES (?1, ?1, '{}', 'config', 'expired', 3600000, ?2, ?3, ?4, ?5, ?6, ?6, ?4)`, w.id, ms(one), ms(two), ms(t0), w.lastErr, w.woken)
+		watches = append(watches, Watch{ID: w.id, Subject: w.id, Spec: json.RawMessage(`{}`), Interval: time.Hour, ExpiresAt: t0.Add(24 * time.Hour)})
+	}
+	raw.Close()
+
+	s := open(t, path)
+	if err := s.Reconcile(ctx, nil, watches, one); err != nil {
+		t.Fatal(err)
+	}
+	claimed := func(at time.Time) (ids []string) {
+		due, err := s.ClaimDuePolls(ctx, at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, w := range due {
+			ids = append(ids, w.ID)
+		}
+		return ids
+	}
+	if got := claimed(one); !slices.Equal(got, []string{"healthy"}) {
+		t.Errorf("claimed %q at 01:00, want only the healthy watch: the others are held until 02:00", got)
+	}
+	for _, id := range []string{"backing off", "limited"} {
+		if w, err := s.Watch(ctx, id); err != nil || w.Status != Active || !w.HoldUntil.Equal(two) {
+			t.Errorf("%s: %s, held until %v (err %v), want active and held until %v", id, w.Status, w.HoldUntil, err, two)
+		}
+	}
+	if got := claimed(two); !slices.Equal(got, []string{"backing off", "healthy", "limited"}) {
+		t.Errorf("claimed %q at 02:00, want all three", got)
+	}
+}
+
+// Version 7 kept a rate limit or backoff only in next_poll_at. A fold must not
+// cut one short after the upgrade.
+func TestMigrationKeepsV7Holds(t *testing.T) {
+	path := tempDB(t)
+	raw, exec := openV7(t, path)
 	// What version 7 leaves after each poll, with the next one an hour away.
 	next := t0.Add(time.Hour)
 	for _, w := range []struct {
@@ -2297,7 +2418,7 @@ func TestPruneHistoryCleansRetiredWatchesAndStaleSnapshots(t *testing.T) {
 		ID: "cfg-done", Subject: "http.json:http://cfg", ResetKey: "http://cfg",
 		Spec: json.RawMessage(`{}`), Interval: time.Minute,
 	}
-	if err := s.Reconcile(ctx, []string{"alerts", "oneshot"}, []Watch{cfgWatch}, oldTime); err != nil {
+	if err := s.Reconcile(ctx, []Route{{Name: "alerts"}, {Name: "oneshot"}}, []Watch{cfgWatch}, oldTime); err != nil {
 		t.Fatal(err)
 	}
 
@@ -2448,7 +2569,7 @@ func TestPruneHistoryCleansRetiredWatchesAndStaleSnapshots(t *testing.T) {
 func TestReconcileRemovesDroppedRouteSnapshots(t *testing.T) {
 	s := open(t, tempDB(t))
 	routePolicy := mustCompilePolicy(transition.PolicyConfig{EmitInitial: true})
-	if err := s.Reconcile(ctx, []string{"keep", "drop"}, nil, t0); err != nil {
+	if err := s.Reconcile(ctx, []Route{{Name: "keep"}, {Name: "drop"}}, nil, t0); err != nil {
 		t.Fatal(err)
 	}
 	for _, rt := range []string{"keep", "drop"} {
@@ -2466,7 +2587,7 @@ func TestReconcileRemovesDroppedRouteSnapshots(t *testing.T) {
 		}
 	}
 
-	if err := s.Reconcile(ctx, []string{"keep"}, nil, t0.Add(time.Minute)); err != nil {
+	if err := s.Reconcile(ctx, []Route{{Name: "keep"}}, nil, t0.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	var dropSnaps, keepSnaps, dropSeen int

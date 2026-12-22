@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/chhoumann/rouse/internal/transition"
@@ -37,8 +38,8 @@ type Update struct {
 	WatchRef string // external correlation key (--ref) carried into events and outbound envelopes
 	Route    string
 	// Fold makes the watches on Subject poll now and report the change. The
-	// Observation is kept until one has. With no watch that may poll now, the
-	// update evaluates as usual, after any kept before it.
+	// Observation is kept until one of them has. With no watch that may poll
+	// now, the update evaluates as usual, after any kept before it.
 	Fold          bool
 	Observation   transition.Observation // what Eval compares; needed only to Fold
 	Targets       []string
@@ -90,6 +91,12 @@ func (s *Store) Apply(ctx context.Context, now time.Time, b Batch) (Applied, err
 		if b.Poll != "" {
 			active, err := s.watchActiveAndUnexpired(ctx, tx, b.Poll, commitAt)
 			if err != nil || !active {
+				return err
+			}
+		}
+		if slices.ContainsFunc(b.Updates, func(u Update) bool { return u.Fold }) {
+			// A watch can pass its deadline before the sweep retires it.
+			if err := s.releaseFolds(ctx, tx, commitAt); err != nil {
 				return err
 			}
 		}
@@ -150,12 +157,19 @@ func (s *Store) LastFold(ctx context.Context) (id int64, err error) {
 }
 
 // releaseFolds evaluates, in order, the folded deliveries that no watch is left
-// to report. Every transaction that retires or holds a watch needs it.
+// to report. Every transaction that retires or holds a watch needs it. A watch
+// that may not poll now gives up its folds for good. A later fold on a subject
+// therefore always has the watches of an earlier one, and never goes first.
 func (s *Store) releaseFolds(ctx context.Context, tx *sql.Tx, now time.Time) error {
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM fold_watches
+		WHERE NOT EXISTS (SELECT 1 FROM watches WHERE id = watch_id AND `+mayPoll+`)`, ms(now), ms(now)); err != nil {
+		return err
+	}
 	rows, err := tx.QueryContext(ctx, `
 		SELECT id, route, subject, observation, folded_at FROM folds
-		WHERE NOT EXISTS (SELECT 1 FROM watches WHERE subject = folds.subject AND `+mayPoll+`)
-		ORDER BY id`, ms(now), ms(now))
+		WHERE NOT EXISTS (SELECT 1 FROM fold_watches WHERE fold_id = folds.id)
+		ORDER BY id`)
 	if err != nil {
 		return err
 	}
@@ -222,10 +236,15 @@ func (s *Store) applyUpdate(ctx context.Context, tx *sql.Tx, now, commitAt time.
 			if err != nil {
 				return err
 			}
-			_, err = tx.ExecContext(ctx, `INSERT INTO folds (route, subject, observation, folded_at) VALUES (?, ?, ?, ?)`, u.Route, u.Subject, string(raw), ms(now))
-			return err
-		}
-		if err := s.releaseFolds(ctx, tx, commitAt); err != nil {
+			res, err := tx.ExecContext(ctx, `INSERT INTO folds (route, subject, observation, folded_at) VALUES (?, ?, ?, ?)`, u.Route, u.Subject, string(raw), ms(now))
+			if err != nil {
+				return err
+			}
+			id, err := res.LastInsertId()
+			if err != nil {
+				return err
+			}
+			_, err = tx.ExecContext(ctx, `INSERT INTO fold_watches (fold_id, watch_id) SELECT ?, id FROM watches WHERE subject = ? AND `+mayPoll, id, u.Subject, ms(commitAt), ms(commitAt))
 			return err
 		}
 	}

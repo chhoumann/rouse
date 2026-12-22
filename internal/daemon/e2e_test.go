@@ -812,84 +812,45 @@ func TestDeletedWatchDropsItsPoller(t *testing.T) {
 	}
 }
 
-// An unwatch can land between a watch's commit (its registration, or the claim
-// of its next poll) and the moment the daemon files its poller. Holding d.mu
-// pins that window; the test then takes the two steps of apiDeleteWatch.
-func TestUnwatchRacingAPollLeavesNoPoller(t *testing.T) {
-	newServer := func(t *testing.T, code *atomic.Int32, onGet func()) string {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			onGet()
-			w.WriteHeader(int(code.Load()))
-			w.Write([]byte(`{"s":1}`))
-		}))
-		t.Cleanup(srv.Close)
-		return srv.URL
+// An unwatch can land between a watch's registration and the moment the daemon
+// files its poller. Holding d.mu pins that window; the test then takes the two
+// steps of apiDeleteWatch.
+func TestUnwatchRacingRegistrationLeavesNoPoller(t *testing.T) {
+	h := start(t, "targets:\n  a: {type: exec, command: [\"true\"]}\n")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.d.mu.Lock() // The baseline probe pins the window.
+		w.Write([]byte(`{"s":1}`))
+	}))
+	defer srv.Close()
+	type result struct {
+		watch api.Watch
+		err   error
 	}
-	const cfg = "targets:\n  a: {type: exec, command: [\"true\"]}\n"
-	spec := func(url, interval string) api.WatchSpec {
-		return api.WatchSpec{Kind: "http.json", Ref: url, Fields: map[string]string{"s": "s"}, Target: "a", Interval: interval}
-	}
-	unwatchLocked := func(t *testing.T, h *harness, id string) {
-		if err := h.d.store.DeleteWatch(context.Background(), id); err != nil {
-			t.Fatal(err)
+	added := make(chan result, 1)
+	go func() {
+		w, err := h.client.AddWatch(context.Background(), api.WatchSpec{Kind: "http.json", Ref: srv.URL, Fields: map[string]string{"s": "s"}, Target: "a", Interval: "1h"}, api.AddWatchOptions{})
+		added <- result{w, err}
+	}()
+	var id string
+	eventually(t, "the registration to commit", func() bool {
+		ws, err := h.d.store.WatchesFiltered(context.Background(), "", store.Active)
+		if err != nil || len(ws) == 0 {
+			return false
 		}
-		h.d.dropPollerLocked(id)
-	}
-	pollers := func(h *harness) int {
-		h.d.mu.Lock()
-		defer h.d.mu.Unlock()
-		return len(h.d.pollers)
-	}
-
-	t.Run("registration", func(t *testing.T) {
-		h := start(t, cfg)
-		var code atomic.Int32
-		code.Store(http.StatusOK)
-		url := newServer(t, &code, h.d.mu.Lock) // The baseline probe pins the window.
-		type result struct {
-			watch api.Watch
-			err   error
-		}
-		added := make(chan result, 1)
-		go func() {
-			w, err := h.client.AddWatch(context.Background(), spec(url, "1h"), api.AddWatchOptions{})
-			added <- result{w, err}
-		}()
-		var id string
-		eventually(t, "the registration to commit", func() bool {
-			ws, err := h.d.store.WatchesFiltered(context.Background(), "", store.Active)
-			if err != nil || len(ws) == 0 {
-				return false
-			}
-			id = ws[0].ID
-			return true
-		})
-		unwatchLocked(t, h, id)
-		h.d.mu.Unlock()
-		if got := <-added; got.err != nil || got.watch.ID != id {
-			t.Errorf("registering a watch unwatched right after = %+v, %v; want %s", got.watch, got.err, id)
-		}
-		if n := pollers(h); n != 0 {
-			t.Fatalf("%d pollers outlive their unwatched registration", n)
-		}
+		id = ws[0].ID
+		return true
 	})
-
-	t.Run("failing poll", func(t *testing.T) {
-		h := start(t, cfg)
-		var code atomic.Int32
-		var gets atomic.Int32
-		code.Store(http.StatusOK)
-		w := h.watch(spec(newServer(t, &code, func() { gets.Add(1) }), "300ms"))
-		code.Store(http.StatusBadGateway)
-		h.d.mu.Lock()
-		before := gets.Load()
-		claimed := h.get(w.ID).NextPollAt
-		eventually(t, "the next poll to be claimed", func() bool { return h.get(w.ID).NextPollAt.After(claimed) })
-		unwatchLocked(t, h, w.ID)
-		h.d.mu.Unlock()
-		eventually(t, "the claimed poll to run", func() bool { return gets.Load() > before })
-		eventually(t, "the unwatched watch's poller to go", func() bool { return pollers(h) == 0 })
-	})
+	if err := h.d.store.DeleteWatch(context.Background(), id); err != nil {
+		t.Fatal(err)
+	}
+	h.d.dropPollerLocked(id)
+	h.d.mu.Unlock()
+	if got := <-added; got.err != nil || got.watch.ID != id {
+		t.Errorf("registering a watch unwatched right after = %+v, %v; want %s", got.watch, got.err, id)
+	}
+	if h.hasPoller(id) {
+		t.Fatal("the poller outlives its unwatched registration")
+	}
 }
 
 func hmacHeader(secret, delivery, body string) http.Header {

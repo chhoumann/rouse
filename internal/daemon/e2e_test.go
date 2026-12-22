@@ -812,6 +812,80 @@ func TestDeletedWatchDropsItsPoller(t *testing.T) {
 	}
 }
 
+// An unwatch can land between a watch's commit (its registration, or the claim
+// of its next poll) and the moment the daemon files its poller. Holding d.mu
+// pins that window; the test then takes the two steps of apiDeleteWatch.
+func TestUnwatchRacingAPollLeavesNoPoller(t *testing.T) {
+	newServer := func(t *testing.T, code *atomic.Int32, onGet func()) string {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			onGet()
+			w.WriteHeader(int(code.Load()))
+			w.Write([]byte(`{"s":1}`))
+		}))
+		t.Cleanup(srv.Close)
+		return srv.URL
+	}
+	const cfg = "targets:\n  a: {type: exec, command: [\"true\"]}\n"
+	spec := func(url, interval string) api.WatchSpec {
+		return api.WatchSpec{Kind: "http.json", Ref: url, Fields: map[string]string{"s": "s"}, Target: "a", Interval: interval}
+	}
+	unwatchLocked := func(t *testing.T, h *harness, id string) {
+		if err := h.d.store.DeleteWatch(context.Background(), id); err != nil {
+			t.Fatal(err)
+		}
+		delete(h.d.pollers, id)
+	}
+	pollers := func(h *harness) int {
+		h.d.mu.Lock()
+		defer h.d.mu.Unlock()
+		return len(h.d.pollers)
+	}
+
+	t.Run("registration", func(t *testing.T) {
+		h := start(t, cfg)
+		var code atomic.Int32
+		code.Store(http.StatusOK)
+		url := newServer(t, &code, h.d.mu.Lock) // The baseline probe pins the window.
+		added := make(chan struct{})
+		go func() {
+			defer close(added)
+			h.client.AddWatch(context.Background(), spec(url, "1h"), api.AddWatchOptions{})
+		}()
+		var id string
+		eventually(t, "the registration to commit", func() bool {
+			ws, err := h.d.store.WatchesFiltered(context.Background(), "", store.Active)
+			if err != nil || len(ws) == 0 {
+				return false
+			}
+			id = ws[0].ID
+			return true
+		})
+		unwatchLocked(t, h, id)
+		h.d.mu.Unlock()
+		<-added
+		if n := pollers(h); n != 0 {
+			t.Fatalf("%d pollers outlive their unwatched registration", n)
+		}
+	})
+
+	t.Run("failing poll", func(t *testing.T) {
+		h := start(t, cfg)
+		var code atomic.Int32
+		var gets atomic.Int32
+		code.Store(http.StatusOK)
+		w := h.watch(spec(newServer(t, &code, func() { gets.Add(1) }), "300ms"))
+		code.Store(http.StatusBadGateway)
+		h.d.mu.Lock()
+		before := gets.Load()
+		claimed := h.get(w.ID).NextPollAt
+		eventually(t, "the next poll to be claimed", func() bool { return h.get(w.ID).NextPollAt.After(claimed) })
+		unwatchLocked(t, h, w.ID)
+		h.d.mu.Unlock()
+		eventually(t, "the claimed poll to run", func() bool { return gets.Load() > before })
+		eventually(t, "the unwatched watch's poller to go", func() bool { return pollers(h) == 0 })
+	})
+}
+
 func hmacHeader(secret, delivery, body string) http.Header {
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write([]byte(body))
@@ -2858,10 +2932,10 @@ func TestTransientFailuresEmitSingleErrorWakeAtThresholdAndReset(t *testing.T) {
 
 	agent := newWakeRecorder(t)
 	opts := quiet()
-	opts.PollBackoffMax = 100 * time.Millisecond
+	opts.PollBackoffMax = 500 * time.Millisecond
 	h := startIn(t, t.TempDir(), fmt.Sprintf("targets:\n  agent: {type: webhook, url: %s}\n", agent.srv.URL), opts)
 
-	w := h.watch(api.WatchSpec{Kind: "http.json", Ref: srv.URL, Fields: map[string]string{"s": "s"}, Target: "agent", Interval: "40ms"})
+	w := h.watch(api.WatchSpec{Kind: "http.json", Ref: srv.URL, Fields: map[string]string{"s": "s"}, Target: "agent", Interval: "250ms"})
 
 	// First N-1 (4) transient 500s must NOT emit an error wake and must stay at
 	// normal interval cadence (no exponential doubling yet).
@@ -2874,8 +2948,8 @@ func TestTransientFailuresEmitSingleErrorWakeAtThresholdAndReset(t *testing.T) {
 	if st.ErrorWoken || len(agent.got()) != 0 {
 		t.Fatalf("emitted error wake before threshold: error_woken=%v wakes=%+v", st.ErrorWoken, agent.got())
 	}
-	if gap := st.NextPollAt.Sub(st.LastPollAt); gap >= 70*time.Millisecond {
-		t.Fatalf("transient failure %d backed off before error wake: gap=%s (want normal ~40ms interval)", st.ConsecutiveFailures, gap)
+	if gap := st.NextPollAt.Sub(st.LastPollAt); gap >= 450*time.Millisecond {
+		t.Fatalf("transient failure %d backed off before error wake: gap=%s (want normal ~250ms interval)", st.ConsecutiveFailures, gap)
 	}
 
 	// Failure N (5) emits exactly one error wake and starts exponential backoff;
@@ -2886,8 +2960,8 @@ func TestTransientFailuresEmitSingleErrorWakeAtThresholdAndReset(t *testing.T) {
 		st, err := h.d.store.Watch(context.Background(), w.ID)
 		return err == nil && st.ConsecutiveFailures >= DefaultTransientFailureThreshold+2
 	})
-	if st, _ := h.d.store.Watch(context.Background(), w.ID); st.NextPollAt.Sub(st.LastPollAt) < 80*time.Millisecond {
-		t.Fatalf("expected backoff >= 80ms after error wake, got %s", st.NextPollAt.Sub(st.LastPollAt))
+	if st, _ := h.d.store.Watch(context.Background(), w.ID); st.NextPollAt.Sub(st.LastPollAt) < 500*time.Millisecond {
+		t.Fatalf("expected backoff >= 500ms after error wake, got %s", st.NextPollAt.Sub(st.LastPollAt))
 	}
 	if len(agent.got()) != 1 {
 		t.Fatalf("got %d wakes during transient outage, want 1", len(agent.got()))

@@ -679,6 +679,7 @@ func (d *Daemon) addWatch(ctx context.Context, spec api.WatchSpec, w store.Watch
 						d.pollers[w.ID] = &poller{spec: spec, kind: k, policy: policy, ready: true, cache: cache}
 					}
 					d.mu.Unlock()
+					d.dropRetired(context.WithoutCancel(ctx), w.ID)
 				}
 				signal(d.pollWake)
 			}
@@ -912,9 +913,24 @@ func (d *Daemon) poll(ctx context.Context, w store.Watch, p *poller) {
 		rerun := p.rerun && again && ctx.Err() == nil
 		p.polling, p.rerun = rerun, false
 		d.mu.Unlock()
+		if !again {
+			d.dropRetired(ctx, w.ID)
+		}
 		if !rerun {
 			return
 		}
+	}
+}
+
+// dropRetired drops the poller of a watch that was deleted or expired between
+// the commit that made it pollable and the moment its poller was filed, too
+// late for the deletion to find it.
+func (d *Daemon) dropRetired(ctx context.Context, id string) {
+	w, err := d.store.Watch(ctx, id)
+	if errors.Is(err, store.ErrNotFound) || err == nil && w.Status != store.Active {
+		d.mu.Lock()
+		delete(d.pollers, id)
+		d.mu.Unlock()
 	}
 }
 

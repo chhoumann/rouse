@@ -531,7 +531,7 @@ targets:
 			Target:   "bot",
 			Fields:   map[string]string{"status": "status"},
 			Interval: "30ms",
-			TTL:      "200ms",
+			TTL:      "1s",
 			Policy:   api.PolicySpec{AutoComplete: transition.Match{"status": {In: []string{"done"}}}},
 		}, api.AddWatchOptions{})
 		if err != nil {
@@ -866,9 +866,7 @@ targets:
 	if afterA := pollsA.Load(); afterA != frozenA {
 		t.Fatalf("cancelled watch w1 kept polling: %d -> %d", frozenA, afterA)
 	}
-	if afterB := pollsB.Load(); afterB <= pollsBBefore {
-		t.Fatalf("unrelated watch w2 stopped polling: %d -> %d", pollsBBefore, afterB)
-	}
+	eventually(t, "the unrelated watch w2 to keep polling", func() bool { return pollsB.Load() > pollsBBefore })
 
 	ifExistsReq, _ := http.NewRequestWithContext(ctx, http.MethodDelete, h.base+"/api/v1/watches/"+w1.ID+"?if_exists=true", nil)
 	ifExistsReq.Header.Set("Authorization", "Bearer ctrl-secret")

@@ -1,13 +1,16 @@
 package daemon
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,6 +19,7 @@ import (
 	"time"
 
 	"github.com/chhoumann/rouse/internal/api"
+	"github.com/chhoumann/rouse/internal/fakegithub"
 	"github.com/chhoumann/rouse/internal/store"
 	"github.com/chhoumann/rouse/internal/target"
 )
@@ -231,6 +235,26 @@ func (l *pipeListener) Accept() (net.Conn, error) {
 func (l *pipeListener) Close() error   { l.once.Do(func() { close(l.done) }); return nil }
 func (l *pipeListener) Addr() net.Addr { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)} }
 
+// servePipe serves d inside a synctest bubble, where no real socket works, and
+// returns the client's end of one connection to its HTTP listener.
+func servePipe(t *testing.T, d *Daemon) net.Conn {
+	ln := &pipeListener{conns: make(chan net.Conn), done: make(chan struct{})}
+	d.httpLn = ln
+	ctx, cancel := context.WithCancel(context.Background())
+	served := make(chan error, 1)
+	go func() { served <- d.Serve(ctx) }()
+	client, server := net.Pipe()
+	t.Cleanup(func() {
+		client.Close()
+		cancel()
+		if err := <-served; err != nil {
+			t.Errorf("serve: %v", err)
+		}
+	})
+	ln.conns <- server
+	return client
+}
+
 // A client that never reads its response must not hold a connection and its
 // goroutine for as long as it likes. No credentials are needed to try.
 func TestStalledReaderIsDisconnected(t *testing.T) {
@@ -241,23 +265,68 @@ func TestStalledReaderIsDisconnected(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ln := &pipeListener{conns: make(chan net.Conn), done: make(chan struct{})}
-		d.httpLn = ln
-		ctx, cancel := context.WithCancel(context.Background())
-		served := make(chan error, 1)
-		go func() { served <- d.Serve(ctx) }()
-
-		client, server := net.Pipe()
-		ln.conns <- server
+		client := servePipe(t, d)
 		io.WriteString(client, "GET /healthz HTTP/1.1\r\nHost: rouse\r\n\r\n")
 		time.Sleep(time.Hour)
 		if n, err := client.Read(make([]byte, 64)); err != io.EOF {
 			t.Errorf("an hour later the server still holds the stalled connection open: read %d bytes, err %v", n, err)
 		}
-		client.Close()
-		cancel()
-		if err := <-served; err != nil {
-			t.Errorf("serve: %v", err)
-		}
 	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// Verifying a pull request takes several requests, each of which may be slow.
+// The client must still learn the ID of the watch it added, or it adds another.
+// Once the answer is ready, a client that does not read it is disconnected.
+func TestSlowRegistrationStillAnswers(t *testing.T) {
+	gh := fakegithub.New()
+	defer gh.Close()
+	gh.SetPR("acme/app#7", func(p *fakegithub.PR) { p.HeadSHA = "abc" })
+	t.Setenv("GITHUB_TOKEN", "test-token")
+	cfg := testConfig(t)
+	cfg.UnixSocket = ""
+	t.Setenv("ROUSE_TOKEN", "tok")
+	for name, stalled := range map[string]bool{"reader": false, "stalled reader": true} {
+		t.Run(name, func(t *testing.T) {
+			cfg.DB = filepath.Join(t.TempDir(), "rouse.db")
+			synctest.Test(t, func(t *testing.T) {
+				d, err := New(cfg, quiet())
+				if err != nil {
+					t.Fatal(err)
+				}
+				d.fetcher.Client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					time.Sleep(20 * time.Second)
+					rec := httptest.NewRecorder()
+					gh.Config.Handler.ServeHTTP(rec, r)
+					return rec.Result(), nil
+				})
+				client := servePipe(t, d)
+				began := time.Now()
+				body := `{"kind":"github.pr","ref":"acme/app#7","target":"a","interval":"24h"}`
+				fmt.Fprintf(client, "POST /api/v1/watches HTTP/1.1\r\nHost: rouse\r\nAuthorization: Bearer tok\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+				if stalled {
+					time.Sleep(time.Hour)
+					if n, err := client.Read(make([]byte, 64)); err != io.EOF {
+						t.Errorf("an hour later the server still holds the stalled connection open: read %d bytes, err %v", n, err)
+					}
+					return
+				}
+				resp, err := http.ReadResponse(bufio.NewReader(client), nil)
+				if err != nil {
+					ws, _ := d.store.WatchesFiltered(context.Background(), "", "")
+					t.Fatalf("no answer after %s, with %d watch stored: %v", time.Since(began), len(ws), err)
+				}
+				var w api.Watch
+				if err := json.NewDecoder(resp.Body).Decode(&w); err != nil || resp.StatusCode != http.StatusCreated || w.ID == "" {
+					t.Fatalf("status %d, watch %+v, err %v; want 201 with its ID", resp.StatusCode, w, err)
+				}
+				if took := time.Since(began); took <= 30*time.Second {
+					t.Fatalf("registration took %s, too fast to outlast the write timeout", took)
+				}
+			})
+		})
+	}
 }

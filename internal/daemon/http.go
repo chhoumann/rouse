@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/chhoumann/rouse/internal/api"
 	"github.com/chhoumann/rouse/internal/redact"
@@ -116,6 +117,11 @@ const (
 	maxLimit   = 1000
 )
 
+// writeTimeout bounds how long a response may take to write. The rouse client
+// gives up on a request after 30 seconds, so a response still being written
+// after that has no reader.
+const writeTimeout = 30 * time.Second
+
 func (d *Daemon) apiAddWatch(w http.ResponseWriter, r *http.Request) {
 	noVerify, err := boolParam(r, "no_verify")
 	if err != nil {
@@ -148,7 +154,13 @@ func (d *Daemon) apiAddWatch(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
+	// The server's write deadline runs from the request, and once past it cannot
+	// be extended. Verifying polls the source, which may take longer, so the
+	// deadline waits until there is a response to write.
+	rc := http.NewResponseController(w)
+	rc.SetWriteDeadline(time.Time{})
 	watch, err := d.addWatch(r.Context(), spec, prepared, noVerify)
+	rc.SetWriteDeadline(time.Now().Add(writeTimeout))
 	if err != nil {
 		var ve *verifyError
 		if errors.As(err, &ve) {

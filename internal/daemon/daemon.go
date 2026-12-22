@@ -774,9 +774,7 @@ func (d *Daemon) Serve(ctx context.Context) error {
 	serve := func(ln net.Listener, h http.Handler) {
 		// GitHub abandons a webhook delivery after 10 seconds, so a request
 		// still arriving after that has no sender waiting on it.
-		// The rouse client gives up on a request after 30 seconds, so a response
-		// still being written after that has no reader.
-		srv := &http.Server{Handler: h, ReadTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second}
+		srv := &http.Server{Handler: h, ReadTimeout: 10 * time.Second, WriteTimeout: writeTimeout}
 		servers = append(servers, srv)
 		go func() {
 			if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {

@@ -71,7 +71,7 @@ func TestOpenIsIdempotent(t *testing.T) {
 
 func TestApplyDedupesDeliveries(t *testing.T) {
 	s := open(t, tempDB(t))
-	if err := s.Reconcile(ctx, []string{"alerts"}, nil, t0); err != nil {
+	if err := s.Reconcile(ctx, []Route{{Name: "alerts"}}, nil, t0); err != nil {
 		t.Fatal(err)
 	}
 	b := Batch{Route: "alerts", DeliveryID: "d1", Updates: []Update{observe("x", transition.Observation{"status": "firing"}, "bot")}}
@@ -185,6 +185,226 @@ func TestFoldNudgesWatchesOnTheSubject(t *testing.T) {
 	}
 }
 
+func unfoldBot(route, subject string, obs transition.Observation, at time.Time) Update {
+	u := observe(RouteStream(route, subject), obs, "bot")
+	u.Subject, u.Route, u.Observation = subject, route, obs
+	return u
+}
+
+// A poll holds on to the last fold it covers while another drops that fold. The
+// next fold must not take over its id.
+func TestFoldIDsAreNotReused(t *testing.T) {
+	s := open(t, tempDB(t))
+	insert(t, s, Watch{ID: "w1", Subject: "x", Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Hour, NextPollAt: t0, CreatedAt: t0})
+	fold := unfoldBot("r", "x", transition.Observation{"v": 1}, t0)
+	fold.Fold = true
+	for _, want := range []int64{1, 2} {
+		if _, err := s.Apply(ctx, t0, Batch{Updates: []Update{fold}}); err != nil {
+			t.Fatal(err)
+		}
+		if id, err := s.LastFold(ctx); err != nil || id != want {
+			t.Fatalf("fold id %d (err %v), want %d", id, err, want)
+		}
+		if _, err := s.Apply(ctx, t0, Batch{Poll: "w1", Folded: want}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A waiting delivery still has to be compared with the route's last state.
+func TestPruneKeepsTheSnapshotOfAWaitingFold(t *testing.T) {
+	s := open(t, tempDB(t))
+	for _, subject := range []string{"x", "idle"} {
+		if _, err := s.Apply(ctx, t0, Batch{Updates: []Update{unfoldBot("r", subject, transition.Observation{"v": 1}, t0)}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c, err := s.Claim(ctx, "bot", t0, false)
+	for ; err == nil && c != nil; c, err = s.Claim(ctx, "bot", t0, false) {
+		if err := s.Delivered(ctx, c, t0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	insert(t, s, Watch{ID: "w1", Subject: "x", Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Hour, NextPollAt: t0, CreatedAt: t0})
+	fold := unfoldBot("r", "x", transition.Observation{"v": 2}, t0)
+	fold.Fold = true
+	if _, err := s.Apply(ctx, t0, Batch{Updates: []Update{fold}}); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := s.PruneHistory(ctx, t0.Add(time.Hour)); err != nil || st.Snapshots != 1 {
+		t.Fatalf("pruned %+v (err %v), want only the idle snapshot gone", st, err)
+	}
+	var left string
+	if err := s.db.QueryRow(`SELECT subject FROM snapshots`).Scan(&left); err != nil || left != "x" {
+		t.Fatalf("kept the snapshot of %q (err %v), want x", left, err)
+	}
+}
+
+// Deadlines are stored in milliseconds, so one later in the commit's own
+// millisecond has passed. The watch must not go in active with its verified
+// observation dropped.
+func TestInsertWatchWithADeadlineInTheSameMillisecond(t *testing.T) {
+	s := open(t, tempDB(t))
+	at := t0.Add(200 * time.Microsecond)
+	s.SetNow(func() time.Time { return at })
+	u := observe(WatchStream("w1"), transition.Observation{"status": "done"}, "bot")
+	u.WatchID = "w1"
+	ok, got, err := s.InsertWatchWithBaseline(ctx, Watch{ID: "w1", Subject: "x", Spec: json.RawMessage(`{}`), Origin: OriginAPI,
+		Interval: time.Hour, ExpiresAt: at.Add(700 * time.Microsecond)}, at, &u)
+	if err != nil || !ok || got.Active || got.Transitions != 1 {
+		t.Fatalf("inserted %v, %+v, %v; want one expired wake and no active watch", ok, got, err)
+	}
+	if w, err := s.Watch(ctx, "w1"); err != nil || w.Status != Expired {
+		t.Fatalf("status %q (err %v), want expired", w.Status, err)
+	}
+}
+
+// A folded delivery waits only for a poll that can still report its change.
+func TestFolds(t *testing.T) {
+	at := func(n int) time.Time { return t0.Add(time.Duration(n) * time.Second) }
+	backoff := func(time.Duration, int) time.Duration { return time.Hour }
+	for name, tc := range map[string]struct {
+		poll func(s *Store) error
+		want string
+	}{
+		"a poll started later succeeds": {want: "dropped", poll: func(s *Store) error {
+			_, err := s.Apply(ctx, at(3), Batch{Poll: "w1", Folded: 1})
+			return err
+		}},
+		"a poll started earlier succeeds": {want: "waiting", poll: func(s *Store) error {
+			_, err := s.Apply(ctx, at(3), Batch{Poll: "w1"})
+			return err
+		}},
+		"a poll started earlier completes the watch": {want: "evaluated", poll: func(s *Store) error {
+			done := observe(WatchStream("w1"), transition.Observation{"v": 0})
+			done.WatchID, done.Eval = "w1", func(transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
+				return transition.Snapshot{Completed: true}, nil, nil
+			}
+			_, err := s.Apply(ctx, at(3), Batch{Poll: "w1", Updates: []Update{done}})
+			return err
+		}},
+		"another subject's watch polls": {want: "waiting", poll: func(s *Store) error {
+			_, err := s.Apply(ctx, at(3), Batch{Poll: "other", Folded: 1})
+			return err
+		}},
+		"the route leaves the config": {want: "dropped", poll: func(s *Store) error {
+			return s.Reconcile(ctx, nil, nil, at(3))
+		}},
+		"a poll fails in passing": {want: "waiting", poll: func(s *Store) error {
+			_, err := s.RecordPollFailure(ctx, PollFailure{WatchID: "w1", Started: at(2), Threshold: 5, Backoff: backoff})
+			return err
+		}},
+		"the watch backs off": {want: "evaluated", poll: func(s *Store) error {
+			_, err := s.RecordPollFailure(ctx, PollFailure{WatchID: "w1", Started: at(2), Permanent: true, Backoff: backoff})
+			return err
+		}},
+		"the upstream asks to wait": {want: "evaluated", poll: func(s *Store) error {
+			return s.RecordPoll(ctx, "w1", at(2), at(3600), "rate limited")
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := open(t, tempDB(t))
+			s.SetNow(func() time.Time { return at(3) })
+			for id, subject := range map[string]string{"w1": "x", "other": "y"} {
+				insert(t, s, Watch{ID: id, Subject: subject, Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Hour, NextPollAt: t0, CreatedAt: t0})
+			}
+			fold := unfoldBot("r", "x", transition.Observation{"v": 1}, at(1))
+			fold.Fold = true
+			s.Unfold = unfoldBot
+			if got, err := s.Apply(ctx, at(1), Batch{Updates: []Update{fold}}); err != nil || got.Nudged != 1 || got.Transitions != 0 {
+				t.Fatalf("fold: %+v %v", got, err)
+			}
+			if last, err := s.LastFold(ctx); err != nil || last != 1 {
+				t.Fatalf("last fold %d (err %v), want 1", last, err)
+			}
+			if err := tc.poll(s); err != nil {
+				t.Fatal(err)
+			}
+			rows, err := s.Outbox(ctx, "", 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c, err := s.Counts(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := map[[2]int]string{{1, 0}: "waiting", {0, 1}: "evaluated", {0, 0}: "dropped"}[[2]int{c.Folds, len(rows)}]
+			if got != tc.want {
+				t.Fatalf("%d folds and %d wakes, want the delivery %s", c.Folds, len(rows), tc.want)
+			}
+		})
+	}
+}
+
+// A watch that starts over takes the changed state as its baseline, so the
+// deliveries folded on it before are the route's again.
+func TestFoldLeavesAWatchThatStartsOver(t *testing.T) {
+	s := open(t, tempDB(t))
+	s.Unfold = unfoldBot
+	s.SetNow(func() time.Time { return t0 })
+	routes := []Route{{Name: "r", Fold: true}}
+	w := configWatch("w1", "x")
+	if err := s.Reconcile(ctx, routes, []Watch{w}, t0); err != nil {
+		t.Fatal(err)
+	}
+	fold := unfoldBot("r", "x", transition.Observation{"v": 1}, t0)
+	fold.Fold = true
+	if got, err := s.Apply(ctx, t0, Batch{Updates: []Update{fold}}); err != nil || got.Nudged != 1 {
+		t.Fatalf("fold: %+v %v", got, err)
+	}
+	w.ResetKey = "another target"
+	if err := s.Reconcile(ctx, routes, []Watch{w}, t0); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := s.Outbox(ctx, "", 10); err != nil || len(rows) != 1 {
+		t.Fatalf("%d wakes (err %v), want the folded delivery's", len(rows), err)
+	}
+}
+
+// A watch back from a hold must not keep an older delivery waiting while a
+// newer one, folded during the hold, goes out.
+func TestFoldsStayInOrderAcrossAHold(t *testing.T) {
+	s := open(t, tempDB(t))
+	s.Unfold = unfoldBot
+	now := t0
+	s.SetNow(func() time.Time { return now })
+	for _, id := range []string{"w1", "w2"} {
+		insert(t, s, Watch{ID: id, Subject: "x", Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Hour, NextPollAt: t0, CreatedAt: t0})
+	}
+	hook := func(v, nudged int) {
+		t.Helper()
+		fold := unfoldBot("r", "x", transition.Observation{"v": v}, now)
+		fold.Fold = true
+		if got, err := s.Apply(ctx, now, Batch{Updates: []Update{fold}}); err != nil || got.Nudged != nudged {
+			t.Fatalf("fold %d: %+v (err %v), want %d nudged", v, got, err, nudged)
+		}
+	}
+	hook(1, 2)
+	if err := s.RecordPoll(ctx, "w1", now, now.Add(time.Minute), "rate limited"); err != nil {
+		t.Fatal(err)
+	}
+	hook(2, 1)
+	now = now.Add(time.Minute)
+	for _, id := range []string{"w2", "w1"} {
+		if err := s.DeleteWatch(ctx, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	evs, err := s.Events(ctx, "x", 10)
+	if err != nil || len(evs) != 2 {
+		t.Fatalf("%d events (err %v), want 2", len(evs), err)
+	}
+	slices.SortFunc(evs, func(a, b Event) int { return int(a.ID - b.ID) })
+	for i, want := range []string{`"v":1`, `"v":2`} {
+		if !strings.Contains(string(evs[i].Transition), want) {
+			t.Errorf("event %d is %s, want %s", i, evs[i].Transition, want)
+		}
+	}
+}
+
 func insert(t *testing.T, s *Store, w Watch) {
 	t.Helper()
 	if ok, got, err := s.InsertWatchWithBaseline(ctx, w, t0, nil); err != nil || !ok || !got.Active {
@@ -246,12 +466,12 @@ func TestReconcileRetargetStartsOver(t *testing.T) {
 
 func TestReconcileIsAllOrNothing(t *testing.T) {
 	s := open(t, tempDB(t))
-	if err := s.Reconcile(ctx, []string{"old"}, []Watch{configWatch("keep", "x:1")}, t0); err != nil {
+	if err := s.Reconcile(ctx, []Route{{Name: "old"}}, []Watch{configWatch("keep", "x:1")}, t0); err != nil {
 		t.Fatal(err)
 	}
 	insert(t, s, Watch{ID: "api1", Subject: "x:2", Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Minute, NextPollAt: t0, CreatedAt: t0})
 
-	err := s.Reconcile(ctx, []string{"new"}, []Watch{configWatch("fresh", "x:3"), configWatch("api1", "x:4")}, t0)
+	err := s.Reconcile(ctx, []Route{{Name: "new"}}, []Watch{configWatch("fresh", "x:3"), configWatch("api1", "x:4")}, t0)
 	if err == nil {
 		t.Fatal("a config watch took over an API watch's id")
 	}
@@ -296,7 +516,8 @@ func TestPollKeepsANudgeButHonorsRateLimits(t *testing.T) {
 	if due, _ := s.ClaimDuePolls(ctx, t0); len(due) != 1 {
 		t.Fatal("not due")
 	}
-	nudge := Update{Subject: "x", Fold: true}
+	nudge := observe("route:r:x", transition.Observation{"v": 1})
+	nudge.Subject, nudge.Fold = "x", true
 	if got, _ := s.Apply(ctx, t0.Add(time.Second), Batch{Updates: []Update{nudge}}); got.Nudged != 1 {
 		t.Fatal("fold did not nudge")
 	}
@@ -791,6 +1012,9 @@ func TestRecordPollFailurePermanentTransientAndRecovery(t *testing.T) {
 	for i, wantDelay := range wantDelays {
 		attempt := i + 1
 		clock = at
+		if due, err := s.ClaimDuePolls(ctx, at); err != nil || len(due) != 1 {
+			t.Fatalf("attempt %d claimed %d polls (err %v), want 1", attempt, len(due), err)
+		}
 		emitted, err := s.RecordPollFailure(ctx, PollFailure{
 			WatchID: "trans", Subject: "http.json:http://x", Started: at, ErrMsg: "GET http://x: 500 error",
 			Permanent: false, Threshold: 5, Backoff: backoff, Targets: []string{"bot"},
@@ -810,6 +1034,109 @@ func TestRecordPollFailurePermanentTransientAndRecovery(t *testing.T) {
 	evs, _ = s.Events(ctx, "http.json:http://x", 10)
 	if len(evs) != 1 || evs[0].Kind != string(transition.Error) {
 		t.Fatalf("transient events = %+v, want 1 error event", evs)
+	}
+}
+
+// openV7 creates a version 7 database. The caller closes it.
+func openV7(t *testing.T, path string) (raw *sql.DB, exec func(query string, args ...any)) {
+	t.Helper()
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec = func(query string, args ...any) {
+		t.Helper()
+		if _, err := raw.Exec(query, args...); err != nil {
+			raw.Close()
+			t.Fatal(err)
+		}
+	}
+	for _, m := range migrations[:7] {
+		exec(m)
+	}
+	exec(`PRAGMA user_version = 7`)
+	return raw, exec
+}
+
+// A config watch that expired while held is still held when a later deadline
+// revives it after the upgrade.
+func TestMigrationKeepsV7HoldsOfExpiredWatches(t *testing.T) {
+	path := tempDB(t)
+	raw, exec := openV7(t, path)
+	one, two := t0.Add(time.Hour), t0.Add(2*time.Hour)
+	var watches []Watch
+	for _, w := range []struct {
+		id, lastErr string
+		woken       int
+	}{
+		{id: "backing off", lastErr: "GET http://x: 404 not found", woken: 1},
+		{id: "healthy"},
+		{id: "limited", lastErr: "rate limited until 2026-01-01T02:00:00Z"},
+	} {
+		exec(`INSERT INTO watches (id, subject, spec, origin, status, interval_ms, expires_at, next_poll_at, last_poll_at, last_error, consecutive_failures, error_woken, created_at)
+			VALUES (?1, ?1, '{}', 'config', 'expired', 3600000, ?2, ?3, ?4, ?5, ?6, ?6, ?4)`, w.id, ms(one), ms(two), ms(t0), w.lastErr, w.woken)
+		watches = append(watches, Watch{ID: w.id, Subject: w.id, Spec: json.RawMessage(`{}`), Interval: time.Hour, ExpiresAt: t0.Add(24 * time.Hour)})
+	}
+	raw.Close()
+
+	s := open(t, path)
+	if err := s.Reconcile(ctx, nil, watches, one); err != nil {
+		t.Fatal(err)
+	}
+	claimed := func(at time.Time) (ids []string) {
+		due, err := s.ClaimDuePolls(ctx, at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, w := range due {
+			ids = append(ids, w.ID)
+		}
+		return ids
+	}
+	if got := claimed(one); !slices.Equal(got, []string{"healthy"}) {
+		t.Errorf("claimed %q at 01:00, want only the healthy watch: the others are held until 02:00", got)
+	}
+	for _, id := range []string{"backing off", "limited"} {
+		if w, err := s.Watch(ctx, id); err != nil || w.Status != Active || !w.HoldUntil.Equal(two) {
+			t.Errorf("%s: %s, held until %v (err %v), want active and held until %v", id, w.Status, w.HoldUntil, err, two)
+		}
+	}
+	if got := claimed(two); !slices.Equal(got, []string{"backing off", "healthy", "limited"}) {
+		t.Errorf("claimed %q at 02:00, want all three", got)
+	}
+}
+
+// Version 7 kept a rate limit or backoff only in next_poll_at. A fold must not
+// cut one short after the upgrade.
+func TestMigrationKeepsV7Holds(t *testing.T) {
+	path := tempDB(t)
+	raw, exec := openV7(t, path)
+	// What version 7 leaves after each poll, with the next one an hour away.
+	next := t0.Add(time.Hour)
+	for _, w := range []struct {
+		id, lastErr     string
+		failures, woken int
+	}{
+		{id: "healthy"},
+		{id: "transient", lastErr: "GET http://x: 502 bad gateway", failures: 2},
+		{id: "limited", lastErr: "rate limited until 2026-06-01T13:00:00Z"},
+		{id: "limited in an outage", lastErr: "rate limited until 2026-06-01T13:00:00Z", failures: 2},
+		{id: "backing off", lastErr: "GET http://x: 404 not found", failures: 1, woken: 1},
+	} {
+		exec(`INSERT INTO watches (id, subject, spec, origin, status, interval_ms, next_poll_at, last_poll_at, last_error, consecutive_failures, error_woken, created_at)
+			VALUES (?, ?, '{}', 'api', 'active', 3600000, ?, ?, ?, ?, ?, ?)`, w.id, w.id, ms(next), ms(t0), w.lastErr, w.failures, w.woken, ms(t0))
+	}
+	raw.Close()
+
+	s := open(t, path)
+	s.SetNow(func() time.Time { return t0 })
+	for id, want := range map[string]int{"healthy": 1, "transient": 1, "limited": 0, "limited in an outage": 0, "backing off": 0} {
+		fold := observe(RouteStream("r", id), transition.Observation{"v": 1}, "bot")
+		fold.Subject, fold.Route, fold.Fold = id, "r", true
+		got, err := s.Apply(ctx, t0, Batch{Updates: []Update{fold}})
+		if err != nil || got.Nudged != want {
+			t.Errorf("%s: a fold nudged %d watches (err %v), want %d", id, got.Nudged, err, want)
+		}
 	}
 }
 
@@ -2091,7 +2418,7 @@ func TestPruneHistoryCleansRetiredWatchesAndStaleSnapshots(t *testing.T) {
 		ID: "cfg-done", Subject: "http.json:http://cfg", ResetKey: "http://cfg",
 		Spec: json.RawMessage(`{}`), Interval: time.Minute,
 	}
-	if err := s.Reconcile(ctx, []string{"alerts", "oneshot"}, []Watch{cfgWatch}, oldTime); err != nil {
+	if err := s.Reconcile(ctx, []Route{{Name: "alerts"}, {Name: "oneshot"}}, []Watch{cfgWatch}, oldTime); err != nil {
 		t.Fatal(err)
 	}
 
@@ -2242,7 +2569,7 @@ func TestPruneHistoryCleansRetiredWatchesAndStaleSnapshots(t *testing.T) {
 func TestReconcileRemovesDroppedRouteSnapshots(t *testing.T) {
 	s := open(t, tempDB(t))
 	routePolicy := mustCompilePolicy(transition.PolicyConfig{EmitInitial: true})
-	if err := s.Reconcile(ctx, []string{"keep", "drop"}, nil, t0); err != nil {
+	if err := s.Reconcile(ctx, []Route{{Name: "keep"}, {Name: "drop"}}, nil, t0); err != nil {
 		t.Fatal(err)
 	}
 	for _, rt := range []string{"keep", "drop"} {
@@ -2260,7 +2587,7 @@ func TestReconcileRemovesDroppedRouteSnapshots(t *testing.T) {
 		}
 	}
 
-	if err := s.Reconcile(ctx, []string{"keep"}, nil, t0.Add(time.Minute)); err != nil {
+	if err := s.Reconcile(ctx, []Route{{Name: "keep"}}, nil, t0.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	var dropSnaps, keepSnaps, dropSeen int

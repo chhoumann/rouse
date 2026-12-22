@@ -85,14 +85,9 @@ func (d *Daemon) hook(w http.ResponseWriter, r *http.Request) {
 	now := d.now()
 	batch := store.Batch{Route: rt.cfg.Name, DeliveryID: del.ID}
 	for _, item := range del.Items {
-		obs := item.Observation
-		batch.Updates = append(batch.Updates, store.Update{
-			Stream: store.RouteStream(rt.cfg.Name, item.Subject), Subject: item.Subject, Route: rt.cfg.Name,
-			Fold: rt.cfg.Fold, Targets: rt.cfg.Targets, Args: rt.cfg.Args,
-			Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
-				return transition.Evaluate(prev, obs, rt.policy, now)
-			},
-		})
+		u := d.routeUpdate(rt.cfg.Name, item.Subject, item.Observation, now)
+		u.Fold = rt.cfg.Fold
+		batch.Updates = append(batch.Updates, u)
 	}
 	res, err := d.store.Apply(r.Context(), now, batch)
 	if errors.Is(err, store.ErrDuplicate) {
@@ -103,13 +98,25 @@ func (d *Daemon) hook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	if res.Transitions > 0 {
+	if res.Transitions > 0 || rt.cfg.Fold { // A delivery that falls back also releases those folded before it.
 		d.outbox.Notify()
 	}
 	if res.Nudged > 0 {
 		signal(d.pollWake)
 	}
 	writeJSON(w, http.StatusAccepted, api.HookResult{Items: len(del.Items), Transitions: res.Transitions, Nudged: res.Nudged})
+}
+
+// routeUpdate is the update a delivery on route makes at the given time.
+func (d *Daemon) routeUpdate(name, subject string, obs transition.Observation, at time.Time) store.Update {
+	rt := d.routes[name]
+	return store.Update{
+		Stream: store.RouteStream(name, subject), Subject: subject, Route: name,
+		Observation: obs, Targets: rt.cfg.Targets, Args: rt.cfg.Args,
+		Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
+			return transition.Evaluate(prev, obs, rt.policy, at)
+		},
+	}
 }
 
 const (
@@ -229,8 +236,9 @@ func (d *Daemon) apiDeleteWatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d.mu.Lock()
-	delete(d.pollers, id)
+	d.dropPollerLocked(id)
 	d.mu.Unlock()
+	d.outbox.Notify()
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -248,9 +256,10 @@ func (d *Daemon) apiDeleteWatchesByRef(w http.ResponseWriter, r *http.Request) {
 	if len(ids) > 0 {
 		d.mu.Lock()
 		for _, id := range ids {
-			delete(d.pollers, id)
+			d.dropPollerLocked(id)
 		}
 		d.mu.Unlock()
+		d.outbox.Notify()
 	}
 	writeJSON(w, http.StatusOK, api.CancelByRefResult{Ref: ref, Cancelled: len(ids), IDs: ids})
 }
@@ -342,7 +351,7 @@ func (d *Daemon) apiStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, api.Status{
 		Version: d.opts.Version, StartedAt: d.started, DB: d.cfg.DB, Listen: d.HTTPAddr(), Socket: d.cfg.UnixSocket,
-		Targets: d.targetNames(), Routes: len(d.routes), Watches: counts.Watches, Outbox: counts.Outbox, Events: counts.Events,
+		Targets: d.targetNames(), Routes: len(d.routes), Watches: counts.Watches, Outbox: counts.Outbox, Events: counts.Events, Folded: counts.Folds,
 	})
 }
 

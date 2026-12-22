@@ -475,6 +475,7 @@ func status(ctx context.Context, c *api.Client, args []string, out io.Writer) er
 	fmt.Fprintf(out, "outbox   %d pending, %d delivering, %d delivered, %d dead\n",
 		s.Outbox["pending"], s.Outbox["delivering"], s.Outbox["delivered"], s.Outbox["dead"])
 	fmt.Fprintf(out, "events   %d\n", s.Events)
+	fmt.Fprintf(out, "folded   %d waiting for a poll\n", s.Folded)
 	return nil
 }
 

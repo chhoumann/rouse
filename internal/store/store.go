@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/chhoumann/rouse/internal/transition"
 	_ "modernc.org/sqlite"
 )
 
@@ -30,6 +31,9 @@ type Store struct {
 	writeSem chan struct{}
 	nowMu    sync.RWMutex
 	nowFn    func() time.Time
+	// Unfold rebuilds the update of a delivery folded on route at the given
+	// time. Set it before a store with fold routes is used.
+	Unfold func(route, subject string, obs transition.Observation, at time.Time) Update
 }
 
 const sqliteDSNQuery = "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_txlock=immediate"
@@ -147,6 +151,7 @@ func Open(path string) (*Store, error) {
 // SQLite recompiles them itself when the schema or its statistics change.
 type statements struct {
 	cursor, watchState, finishPoll                 *sql.Stmt
+	lastFold, dropFolds                            *sql.Stmt
 	insertDelivery, countDelivery                  *sql.Stmt
 	snapshot, putSnapshot, touchSnapshot           *sql.Stmt
 	insertEvent, insertOutbox                      *sql.Stmt
@@ -161,7 +166,9 @@ func (s *Store) prepare(ctx context.Context) error {
 	}{
 		{&s.stmts.cursor, `SELECT cursor FROM snapshots WHERE stream = ?`},
 		{&s.stmts.watchState, `SELECT status, expires_at FROM watches WHERE id = ?`},
-		{&s.stmts.finishPoll, `UPDATE watches SET last_poll_at = ?, last_error = '', consecutive_failures = 0, error_woken = 0 WHERE id = ? RETURNING status`},
+		{&s.stmts.finishPoll, `UPDATE watches SET last_poll_at = ?, last_error = '', consecutive_failures = 0, error_woken = 0, hold_until = 0 WHERE id = ? RETURNING status`},
+		{&s.stmts.lastFold, `SELECT COALESCE(MAX(id), 0) FROM folds`},
+		{&s.stmts.dropFolds, `DELETE FROM folds WHERE id <= ? AND EXISTS (SELECT 1 FROM fold_watches WHERE fold_id = folds.id AND watch_id = ?)`},
 		{&s.stmts.insertDelivery, `INSERT INTO seen_deliveries (route, delivery_id, seen_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING`},
 		{&s.stmts.countDelivery, `UPDATE webhook_routes SET deliveries = deliveries + 1, last_delivery_at = ? WHERE name = ?`},
 		{&s.stmts.snapshot, `SELECT state, cursor FROM snapshots WHERE stream = ?`},
@@ -317,6 +324,29 @@ ALTER TABLE outbox ADD COLUMN webhook TEXT NOT NULL DEFAULT '';
 `, `
 ALTER TABLE events ADD COLUMN watch_origin TEXT NOT NULL DEFAULT '';
 UPDATE events SET watch_origin = COALESCE((SELECT origin FROM watches WHERE id = watch_id), '') WHERE watch_id != '';
+`, `
+ALTER TABLE watches ADD COLUMN hold_until INTEGER NOT NULL DEFAULT 0;
+-- A rate limit or backoff so far showed only in next_poll_at. A successful poll
+-- clears last_error and error_woken, so these watches have not had one since.
+-- Expired ones count too, since a config watch can be given more time.
+UPDATE watches SET hold_until = next_poll_at
+WHERE error_woken != 0 OR last_error LIKE '%rate limited%';
+-- Deliveries waiting for a watch to report them. AUTOINCREMENT because a poll
+-- remembers the last id it covers, so ids must never come back.
+CREATE TABLE folds (
+	id          INTEGER PRIMARY KEY AUTOINCREMENT,
+	route       TEXT NOT NULL,
+	subject     TEXT NOT NULL,
+	observation TEXT NOT NULL,
+	folded_at   INTEGER NOT NULL
+);
+-- The watches each delivery nudged. Only they can report it: one added later
+-- starts from the changed state.
+CREATE TABLE fold_watches (
+	fold_id  INTEGER NOT NULL REFERENCES folds(id) ON DELETE CASCADE,
+	watch_id TEXT NOT NULL,
+	PRIMARY KEY (fold_id, watch_id)
+) WITHOUT ROWID;
 `}
 
 func (s *Store) migrate(ctx context.Context) error {

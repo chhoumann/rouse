@@ -179,7 +179,7 @@ targets:
 	}
 
 	out = must("status")
-	for _, want := range []string{"watches  1 active, 1 completed", "events   2", "targets  wake", "socket   " + sock} {
+	for _, want := range []string{"watches  1 active, 1 completed", "events   2", "folded   0 waiting", "targets  wake", "socket   " + sock} {
 		if !strings.Contains(out, want) {
 			t.Errorf("status lacks %q:\n%s", want, out)
 		}

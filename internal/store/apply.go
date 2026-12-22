@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/chhoumann/rouse/internal/transition"
@@ -25,6 +26,9 @@ type Batch struct {
 	// PollStarted, when non-zero, is recorded as watches.last_poll_at while now
 	// timestamps the resulting snapshot, event, and outbox rows.
 	PollStarted time.Time
+	// Folded is LastFold from before the poll's request. The poll reports the
+	// changes behind the deliveries folded up to it.
+	Folded int64
 }
 
 type Update struct {
@@ -33,9 +37,11 @@ type Update struct {
 	WatchID  string // set for watches; the update is dropped if the watch is no longer active or has expired
 	WatchRef string // external correlation key (--ref) carried into events and outbound envelopes
 	Route    string
-	// Fold makes active watches on Subject poll now in place of evaluating
-	// this update. With no such watch, the update evaluates as usual.
+	// Fold makes the watches on Subject poll now and report the change. The
+	// Observation is kept until one of them has. With no watch that may poll
+	// now, the update evaluates as usual, after any kept before it.
 	Fold          bool
+	Observation   transition.Observation // what Eval compares; needed only to Fold
 	Targets       []string
 	Args          map[string]string
 	WebhookTarget string          // target name in Targets that receives Webhook JSON
@@ -52,6 +58,8 @@ type Applied struct {
 	Nudged      int
 	// Active reports whether Batch.Poll's watch is still active afterwards.
 	Active bool
+	// Watch is the watch InsertWatchWithBaseline committed.
+	Watch Watch
 }
 
 // Apply commits a batch in one transaction: the dedupe record, every
@@ -86,6 +94,12 @@ func (s *Store) Apply(ctx context.Context, now time.Time, b Batch) (Applied, err
 				return err
 			}
 		}
+		if slices.ContainsFunc(b.Updates, func(u Update) bool { return u.Fold }) {
+			// A watch can pass its deadline before the sweep retires it.
+			if err := s.releaseFolds(ctx, tx, commitAt); err != nil {
+				return err
+			}
+		}
 		for _, u := range b.Updates {
 			if err := s.applyUpdate(ctx, tx, now, commitAt, u, &out); err != nil {
 				return err
@@ -100,8 +114,14 @@ func (s *Store) Apply(ctx context.Context, now time.Time, b Batch) (Applied, err
 		}
 		var status string
 		err := tx.StmtContext(ctx, s.stmts.finishPoll).QueryRowContext(ctx, ms(lastPoll), b.Poll).Scan(&status)
+		if err != nil {
+			return err
+		}
 		out.Active = status == Active
-		return err
+		if _, err := tx.StmtContext(ctx, s.stmts.dropFolds).ExecContext(ctx, b.Folded, b.Poll); err != nil || out.Active {
+			return err
+		}
+		return s.releaseFolds(ctx, tx, commitAt)
 	})
 	if err != nil {
 		return Applied{}, err
@@ -126,13 +146,61 @@ func (s *Store) Cursor(ctx context.Context, stream string) (json.RawMessage, err
 	return json.RawMessage(raw), nil
 }
 
-func watchStatus(ctx context.Context, tx *sql.Tx, id string) (string, error) {
-	var status string
-	err := tx.QueryRowContext(ctx, `SELECT status FROM watches WHERE id = ?`, id).Scan(&status)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
+// mayPoll selects the watches a fold can count on to poll now. It takes the
+// current time twice.
+const mayPoll = `status = '` + Active + `' AND (expires_at = 0 OR expires_at > ?) AND hold_until <= ?`
+
+// LastFold identifies the newest folded delivery, or is 0 without one.
+func (s *Store) LastFold(ctx context.Context) (id int64, err error) {
+	err = s.stmts.lastFold.QueryRowContext(ctx).Scan(&id)
+	return id, err
+}
+
+// releaseFolds evaluates, in order, the folded deliveries that no watch is left
+// to report. Every transaction that retires or holds a watch needs it. A watch
+// that may not poll now gives up its folds for good. A later fold on a subject
+// therefore always has the watches of an earlier one, and never goes first.
+func (s *Store) releaseFolds(ctx context.Context, tx *sql.Tx, now time.Time) error {
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM fold_watches
+		WHERE NOT EXISTS (SELECT 1 FROM watches WHERE id = watch_id AND `+mayPoll+`)`, ms(now), ms(now)); err != nil {
+		return err
 	}
-	return status, err
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, route, subject, observation, folded_at FROM folds
+		WHERE NOT EXISTS (SELECT 1 FROM fold_watches WHERE fold_id = folds.id)
+		ORDER BY id`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var ids []int64
+	var updates []Update
+	for rows.Next() {
+		var id, at int64
+		var route, subject, raw string
+		if err := rows.Scan(&id, &route, &subject, &raw, &at); err != nil {
+			return err
+		}
+		var obs transition.Observation
+		if err := transition.Decode([]byte(raw), &obs); err != nil {
+			return err
+		}
+		ids = append(ids, id)
+		updates = append(updates, s.Unfold(route, subject, obs, fromMS(at)))
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for i, u := range updates {
+		if err := s.applyUpdate(ctx, tx, now, now, u, &Applied{}); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM folds WHERE id = ?`, ids[i]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // watchActiveAndUnexpired reports whether watch id exists, is active, and has
@@ -158,14 +226,26 @@ func (s *Store) watchActiveAndUnexpired(ctx context.Context, tx *sql.Tx, id stri
 
 func (s *Store) applyUpdate(ctx context.Context, tx *sql.Tx, now, commitAt time.Time, u Update, out *Applied) error {
 	if u.Fold {
-		commitMS := ms(commitAt)
-		res, err := tx.ExecContext(ctx, `UPDATE watches SET next_poll_at = ? WHERE subject = ? AND status = '`+Active+`' AND (expires_at = 0 OR expires_at > ?)`, ms(now), u.Subject, commitMS)
+		res, err := tx.ExecContext(ctx, `UPDATE watches SET next_poll_at = ? WHERE subject = ? AND `+mayPoll, ms(now), u.Subject, ms(commitAt), ms(commitAt))
 		if err != nil {
 			return err
 		}
 		if n, _ := res.RowsAffected(); n > 0 {
 			out.Nudged += int(n)
-			return nil
+			raw, err := transition.Canonical(u.Observation)
+			if err != nil {
+				return err
+			}
+			res, err := tx.ExecContext(ctx, `INSERT INTO folds (route, subject, observation, folded_at) VALUES (?, ?, ?, ?)`, u.Route, u.Subject, string(raw), ms(now))
+			if err != nil {
+				return err
+			}
+			id, err := res.LastInsertId()
+			if err != nil {
+				return err
+			}
+			_, err = tx.ExecContext(ctx, `INSERT INTO fold_watches (fold_id, watch_id) SELECT ?, id FROM watches WHERE subject = ? AND `+mayPoll, id, u.Subject, ms(commitAt), ms(commitAt))
+			return err
 		}
 	}
 	if u.WatchID != "" {

@@ -55,7 +55,8 @@ type RouteConfig struct {
 	Targets []string          `json:"targets"`
 	Args    map[string]string `json:"args"`
 	// Fold turns a delivery for a subject some watch polls into an immediate
-	// poll of that watch, instead of a separate observation.
+	// poll of that watch, instead of a separate observation. If no such watch
+	// can poll, or none does before it goes, the delivery is observed as usual.
 	Fold bool `json:"fold"`
 }
 

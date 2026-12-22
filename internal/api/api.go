@@ -228,6 +228,7 @@ type Status struct {
 	Watches   map[string]int `json:"watches"`
 	Outbox    map[string]int `json:"outbox"`
 	Events    int            `json:"events"`
+	Folded    int            `json:"folded"` // webhook deliveries waiting for a watch to poll
 }
 
 type Error struct {

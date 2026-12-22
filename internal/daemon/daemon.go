@@ -96,6 +96,7 @@ type poller struct {
 	cache   *source.Cache
 	polling bool
 	rerun   bool
+	retired bool // the watch went during a poll, so the poller goes with that poll
 }
 
 type route struct {
@@ -210,12 +211,12 @@ func New(cfg Config, opts Options) (*Daemon, error) {
 			return nil, fmt.Errorf("defaults.%s: %w", name, err)
 		}
 	}
-	var routeNames []string
+	var routes []store.Route
 	for _, rc := range cfg.Routes {
 		if err := d.addRoute(rc); err != nil {
 			return nil, fmt.Errorf("route %s: %w", rc.Name, err)
 		}
-		routeNames = append(routeNames, rc.Name)
+		routes = append(routes, store.Route{Name: rc.Name, Fold: rc.Fold})
 	}
 	watches, err := d.configWatches()
 	if err != nil {
@@ -230,7 +231,8 @@ func New(cfg Config, opts Options) (*Daemon, error) {
 		return nil, err
 	}
 	d.store.SetNow(d.now)
-	if err := d.store.Reconcile(context.Background(), routeNames, watches, d.now()); err != nil {
+	d.store.Unfold = d.routeUpdate
+	if err := d.store.Reconcile(context.Background(), routes, watches, d.now()); err != nil {
 		d.Close()
 		return nil, err
 	}
@@ -645,11 +647,7 @@ func (d *Daemon) addWatch(ctx context.Context, spec api.WatchSpec, w store.Watch
 				d.log.Info("transition", "watch", w.ID, "subject", w.Subject)
 				d.outbox.Notify()
 			}
-			stored, err := d.store.Watch(ctx, w.ID)
-			if err != nil {
-				return api.Watch{}, err
-			}
-			return d.toAPIWatch(stored)
+			return d.toAPIWatch(res.Watch)
 		}
 	}
 	return api.Watch{}, errors.New("watch id collision, try again")
@@ -793,19 +791,7 @@ func (d *Daemon) pollLoop(ctx context.Context) {
 			d.log.Error("claim polls", "err", err)
 		}
 		for _, w := range due {
-			d.mu.Lock()
-			p := d.pollers[w.ID]
-			if p == nil {
-				p = &poller{}
-				d.pollers[w.ID] = p
-			}
-			start := !p.polling
-			p.polling, p.rerun = true, p.rerun || !start
-			d.mu.Unlock()
-			if start {
-				d.polls.Add(1)
-				go d.poll(ctx, w, p)
-			}
+			d.startPoll(ctx, w)
 		}
 		wait := time.Hour
 		now := d.now()
@@ -825,6 +811,24 @@ func (d *Daemon) pollLoop(ctx context.Context) {
 		}
 		timer.Stop()
 	}
+}
+
+// startPoll polls a claimed watch, after the poll it already has running if any.
+func (d *Daemon) startPoll(ctx context.Context, w store.Watch) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	p := d.pollers[w.ID]
+	if p == nil {
+		p = &poller{}
+		d.pollers[w.ID] = p
+	}
+	if p.polling {
+		p.rerun = true
+		return
+	}
+	p.polling = true
+	d.polls.Add(1)
+	go d.poll(ctx, w, p)
 }
 
 func (d *Daemon) expireDueWatches(ctx context.Context) {
@@ -850,7 +854,7 @@ func (d *Daemon) expireDueWatches(ctx context.Context) {
 	}
 	d.mu.Lock()
 	for _, w := range expired {
-		delete(d.pollers, w.ID)
+		d.dropPollerLocked(w.ID)
 	}
 	d.mu.Unlock()
 	for _, w := range expired {
@@ -860,22 +864,37 @@ func (d *Daemon) expireDueWatches(ctx context.Context) {
 }
 
 // poll polls w, and again right away if it came due while polling (a fold
-// nudged it), unless the upstream asked to wait.
+// nudged it).
 func (d *Daemon) poll(ctx context.Context, w store.Watch, p *poller) {
 	defer d.polls.Done()
 	for {
-		again := d.pollOnce(ctx, w, p)
+		ok := d.pollOnce(ctx, w.ID, p)
 		d.mu.Lock()
-		rerun := p.rerun && again && ctx.Err() == nil
+		rerun := p.rerun && !p.retired && ctx.Err() == nil
 		p.polling, p.rerun = rerun, false
+		if p.retired {
+			delete(d.pollers, w.ID)
+		}
 		d.mu.Unlock()
-		if !again {
+		if !ok {
 			d.dropRetired(ctx, w.ID)
+			d.outbox.Notify() // Retiring or holding a watch releases its folds.
 		}
 		if !rerun {
 			return
 		}
 	}
+}
+
+// dropPollerLocked drops a retired watch's poller, or has its running poll do
+// so at the end. Until then it stays filed, so that a claim made before the
+// watch went cannot start a second poll beside it.
+func (d *Daemon) dropPollerLocked(id string) {
+	if p := d.pollers[id]; p != nil && p.polling {
+		p.retired = true
+		return
+	}
+	delete(d.pollers, id)
 }
 
 // dropRetired drops the poller of a watch that was deleted or expired between
@@ -885,7 +904,7 @@ func (d *Daemon) dropRetired(ctx context.Context, id string) {
 	w, err := d.store.Watch(ctx, id)
 	if errors.Is(err, store.ErrNotFound) || err == nil && w.Status != store.Active {
 		d.mu.Lock()
-		delete(d.pollers, id)
+		d.dropPollerLocked(id)
 		d.mu.Unlock()
 	}
 }
@@ -904,10 +923,20 @@ func (d *Daemon) pollWatch(ctx context.Context, k Kind, base *source.Cache, curs
 	return obs, nextCursor, changed, cache, err
 }
 
-// pollOnce reports whether the watch may poll again now: it is still active
-// and succeeded.
-func (d *Daemon) pollOnce(ctx context.Context, w store.Watch, p *poller) bool {
+// pollOnce polls a watch unless it has gone or been held back since it was
+// claimed. It reports whether the poll succeeded and left the watch active.
+func (d *Daemon) pollOnce(ctx context.Context, id string, p *poller) bool {
+	w, err := d.store.Watch(ctx, id)
+	if err != nil {
+		if !errors.Is(err, store.ErrNotFound) && ctx.Err() == nil {
+			d.log.Error("read claimed watch", "watch", id, "err", err)
+		}
+		return false
+	}
 	started := d.now()
+	if w.Status != store.Active || started.Before(w.HoldUntil) {
+		return false
+	}
 	if !w.ExpiresAt.IsZero() && !started.Before(w.ExpiresAt) {
 		signal(d.pollWake)
 		return false
@@ -940,6 +969,11 @@ func (d *Daemon) pollOnce(ctx context.Context, w store.Watch, p *poller) bool {
 		d.recordPollFailure(ctx, w, spec, started, err, false)
 		return false
 	}
+	folded, err := d.store.LastFold(ctx)
+	if err != nil {
+		d.recordPollFailure(ctx, w, spec, started, err, false)
+		return false
+	}
 	obs, nextCursor, changed, cache, err := d.pollWatch(ctx, k, p.cache, cursor, spec)
 	if err != nil {
 		var limited *source.RateLimitError
@@ -951,7 +985,7 @@ func (d *Daemon) pollOnce(ctx context.Context, w store.Watch, p *poller) bool {
 		return false
 	}
 	observed := d.now()
-	batch := store.Batch{Poll: w.ID, PollStarted: started}
+	batch := store.Batch{Poll: w.ID, PollStarted: started, Folded: folded}
 	if changed {
 		targets, webhookTarget, webhook, err := watchDelivery(spec)
 		if err != nil {
@@ -1024,6 +1058,9 @@ func (d *Daemon) recordRateLimit(ctx context.Context, w store.Watch, started, af
 		return
 	}
 	d.log.Warn("poll failed", "watch", w.ID, "subject", w.Subject, "err", pollErr)
+	if after.IsZero() { // The upstream did not say how long.
+		after = d.now().Add(w.Interval)
+	}
 	if err := d.store.RecordPoll(ctx, w.ID, started, after, pollErr.Error()); err != nil && ctx.Err() == nil {
 		d.log.Error("record poll", "watch", w.ID, "err", err)
 	}

@@ -83,9 +83,10 @@ func RealPath(path string) (string, error) {
 // makePrivate leaves the database at path, created if missing, readable only by
 // its owner: it holds the headers of API watches and what private repositories
 // report. path must be real, since SQLite keeps the -wal and -shm files next to
-// the database and not next to a symlink to it. SQLite gives new -wal and -shm files the database's mode, and a crash
-// can leave old ones behind. An existing file is never opened here, since
-// closing it would drop the locks SQLite holds on it in this process.
+// the database and not next to a symlink to it. SQLite gives new ones the
+// database's mode, and a crash can leave old ones behind. An existing file is
+// never opened here, since closing it would drop the locks SQLite holds on it
+// in this process.
 func makePrivate(path string) error {
 	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
 		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)

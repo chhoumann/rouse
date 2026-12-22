@@ -137,7 +137,7 @@ curl -fsSL https://raw.githubusercontent.com/chhoumann/rouse/main/skills/rouse/S
 - Each subject reaches each target in order. A slow target never holds up another.
 - A watch that keeps failing sends one `error` wake, then backs off until the source recovers.
 
-A [TLA+ model](spec/README.md) of the engine, outbox and dedupe is checked with TLC, and the [test suite](docs/reference.md#verification) runs the daemon against a fake GitHub API.
+[TLA+ models](spec/README.md) of the engine, outbox, dedupe and watch lifecycle are checked with TLC and Spock, and the [test suite](docs/reference.md#verification) runs the daemon against a fake GitHub API.
 
 ## Install
 

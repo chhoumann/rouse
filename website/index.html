@@ -164,11 +164,15 @@ done</code></pre>
   <div class="three">
     <div><h3>At least once</h3><p>A crash in the middle of a delivery repeats the wake. Every wake carries an <code>event_id</code>, so the receiver can drop the repeat.</p></div>
     <div><h3>One transaction</h3><p>Snapshot, event, outbox rows and webhook delivery ID commit together in SQLite. A crash leaves all of them or none.</p></div>
-    <div><h3>Model checked</h3><p>A TLA+ spec covers the engine, outbox and dedupe. Its invariants include <code>NoLostTransition</code>, <code>NoWakeOnUnchangedState</code> and <code>DedupWithinTTL</code>.</p></div>
+    <div><h3>Model checked</h3><p>Two TLA+ specs cover the engine, outbox, dedupe and watch lifecycle. Their invariants include <code>NoLostTransition</code>, <code>NoWakeOnUnchangedState</code> and <code>DedupWithinTTL</code>.</p></div>
   </div>
-  <figure><pre>Model checking completed. No error has been found.
-11175842 states generated, <b>1386514 distinct states found</b>, 0 states left on queue.</pre>
-  <figcaption>Output of the last TLC run recorded in <a href="https://github.com/chhoumann/rouse/blob/main/spec/README.md">spec/README.md</a></figcaption></figure>
+  <figure><table class="runs"><thead><tr><th scope="col">Config</th><th scope="col">Distinct states</th><th scope="col">Depth</th></tr></thead><tbody>
+    <tr><td>RouseCore.cfg</td><td>1,466,140</td><td>22</td></tr>
+    <tr><td>RouseBudget.cfg</td><td>585,188</td><td>17</td></tr>
+    <tr><td>RouseWatch.cfg</td><td>298,315</td><td>34</td></tr>
+    <tr><td>RouseWatchFifo.cfg</td><td>225,989</td><td>37</td></tr>
+  </tbody></table>
+  <figcaption>The last TLC run recorded in <a href="https://github.com/chhoumann/rouse/blob/main/spec/README.md">spec/README.md</a>. No error found and 0 states left on the queue in each.</figcaption></figure>
 </div></section>
 
 <section class="wrap block" id="start">

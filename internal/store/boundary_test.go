@@ -34,3 +34,39 @@ func TestDatabaseIsPrivateToItsOwner(t *testing.T) {
 		s.Close()
 	}
 }
+
+// SQLite keeps the -wal and -shm files next to the real database, so a crash
+// under an older rouse can leave them readable behind a symlink.
+func TestSymlinkedDatabaseIsPrivateToItsOwner(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "real.db")
+	link := filepath.Join(t.TempDir(), "rouse.db")
+	// Holding the database open keeps its -wal and -shm files around.
+	holder, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Close()
+	files := []string{path, path + "-wal", path + "-shm"}
+	for _, name := range files {
+		if err := os.Chmod(name, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(path, link); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, name := range files {
+		fi, err := os.Stat(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mode := fi.Mode().Perm(); mode != 0o600 {
+			t.Errorf("opened through a symlink, %s has mode %o, want 600", filepath.Base(name), mode)
+		}
+	}
+}

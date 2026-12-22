@@ -252,7 +252,7 @@ func lockDB(db string) (*os.File, error) {
 	if err := os.MkdirAll(filepath.Dir(db), 0o700); err != nil {
 		return nil, err
 	}
-	path, err := realPath(db)
+	path, err := store.RealPath(db)
 	if err != nil {
 		return nil, err
 	}
@@ -265,39 +265,6 @@ func lockDB(db string) (*os.File, error) {
 		return nil, fmt.Errorf("another rouse is using %s", db)
 	}
 	return f, nil
-}
-
-// realPath resolves the symlinks in path, also a last one that points at a
-// database not created yet, so every path to one database names the same
-// file before the database exists.
-func realPath(path string) (string, error) {
-	seen := map[string]bool{}
-	for {
-		dir, err := filepath.EvalSymlinks(filepath.Dir(path))
-		if err != nil {
-			return "", err
-		}
-		path = filepath.Join(dir, filepath.Base(path))
-		info, err := os.Lstat(path)
-		if errors.Is(err, fs.ErrNotExist) || err == nil && info.Mode()&fs.ModeSymlink == 0 {
-			return path, nil
-		}
-		if err != nil {
-			return "", err
-		}
-		if seen[path] {
-			return "", fmt.Errorf("%s: symlink loop", path)
-		}
-		seen[path] = true
-		link, err := os.Readlink(path)
-		if err != nil {
-			return "", err
-		}
-		if !filepath.IsAbs(link) {
-			link = filepath.Join(dir, link)
-		}
-		path = link
-	}
 }
 
 // Close releases the database and its lock. Serve closes on its way out.

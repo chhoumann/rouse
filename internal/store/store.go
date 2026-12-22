@@ -47,9 +47,43 @@ func sqliteDSN(path string) string {
 	return u.String()
 }
 
+// RealPath resolves the symlinks in path, also a last one that points at a
+// database not created yet, so every path to one database names the same
+// file before the database exists.
+func RealPath(path string) (string, error) {
+	seen := map[string]bool{}
+	for {
+		dir, err := filepath.EvalSymlinks(filepath.Dir(path))
+		if err != nil {
+			return "", err
+		}
+		path = filepath.Join(dir, filepath.Base(path))
+		info, err := os.Lstat(path)
+		if errors.Is(err, fs.ErrNotExist) || err == nil && info.Mode()&fs.ModeSymlink == 0 {
+			return path, nil
+		}
+		if err != nil {
+			return "", err
+		}
+		if seen[path] {
+			return "", fmt.Errorf("%s: symlink loop", path)
+		}
+		seen[path] = true
+		link, err := os.Readlink(path)
+		if err != nil {
+			return "", err
+		}
+		if !filepath.IsAbs(link) {
+			link = filepath.Join(dir, link)
+		}
+		path = link
+	}
+}
+
 // makePrivate leaves the database at path, created if missing, readable only by
 // its owner: it holds the headers of API watches and what private repositories
-// report. SQLite gives new -wal and -shm files the database's mode, and a crash
+// report. path must be real, since SQLite keeps the -wal and -shm files next to
+// the database and not next to a symlink to it. SQLite gives new -wal and -shm files the database's mode, and a crash
 // can leave old ones behind. An existing file is never opened here, since
 // closing it would drop the locks SQLite holds on it in this process.
 func makePrivate(path string) error {
@@ -76,6 +110,10 @@ func makePrivate(path string) error {
 func Open(path string) (*Store, error) {
 	if path != ":memory:" {
 		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return nil, err
+		}
+		var err error
+		if path, err = RealPath(path); err != nil {
 			return nil, err
 		}
 		if err := makePrivate(path); err != nil {

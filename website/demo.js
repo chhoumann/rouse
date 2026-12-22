@@ -17,7 +17,7 @@
       acts: [
         ["Tests fail", (f) => pr(f, { checks: { ...f.checks, test: "failure" } })],
         ["Lint passes", (f) => pr(f, { checks: { ...f.checks, lint: "success" } })],
-        ["Someone comments", (f) => ({ ...f, comments: [...f.comments, { author: "priya", body: "Can we keep the old timeout?", id: 3101 + f.comments.length, kind: "comment" }] })],
+        ["New comment", (f) => ({ ...f, comments: [...f.comments, { author: "priya", body: "Can we keep the old timeout?", id: 3101 + f.comments.length, kind: "comment" }] })],
         ["PR merges", (f) => ({ ...f, state: "merged" })],
       ],
     },
@@ -28,17 +28,17 @@
       start: { conclusion: "", head_sha: SHA, status: "pending" },
       acts: [
         ["Run completes", (f) => ({ ...f, status: "completed", conclusion: "success" })],
-        ["Runner picks it up", (f) => ({ ...f }), "<b>No wake.</b> GitHub now says <code>in_progress</code>. rouse reads queued and in progress as <code>pending</code>, so the fingerprint is the same."],
+        ["Runner picks it up", (f) => ({ ...f }), "<b>No wake.</b> rouse reads queued and <code>in_progress</code> both as <code>pending</code>, so nothing moved."],
       ],
     },
     http: {
-      tab: "JSON endpoint", target: "agent", subject: "http.json:https://api.example.com/health", watchId: "w_89b2733b7cbadae986d7c27d83ed69a0", ref: "deploy-1182",
-      cmd: "rouse watch http https://api.example.com/health --field status=service.status --target agent --complete-when status=healthy --ref deploy-1182",
+      tab: "JSON endpoint", target: "agent", subject: "http.json:https://api.example.com/health", watchId: "w_89b2733b7cbadae986d7c27d83ed69a0",
+      cmd: "rouse watch http https://api.example.com/health --field status --target agent --complete-when status=healthy",
       policy: { complete: { field: "status", in: ["healthy"] } },
       start: { status: "degraded" },
       acts: [
         ["Service turns healthy", (f) => ({ status: "healthy" })],
-        ["Another field changes", (f) => ({ ...f }), "<b>No wake.</b> The response changed, but not in <code>service.status</code>. rouse compares only the fields you name."],
+        ["Another field changes", (f) => ({ ...f }), "<b>No wake.</b> The response changed, but not in <code>status</code>. rouse compares only the fields you name."],
         ["Service goes down", (f) => ({ status: "down" })],
       ],
     },
@@ -63,7 +63,7 @@
   function reset(key) {
     cur = key;
     const sc = scenarios[key];
-    st = { cells: [], wakes: 0, dup: 0, lastId: 0, changed: [], wake: null, verdict: null, snap: { noisyWakes: 0 }, upstream: sc.start };
+    st = { cells: sc.start ? [["200", "baseline"]] : [], last: -1, wakes: 0, dup: 0, lastId: 0, changed: [], wake: null, verdict: null, snap: { noisyWakes: 0 }, upstream: sc.start };
     if (sc.start) st.snap = { fields: sc.start, fingerprint: rouse.fingerprint(sc.start), noisyWakes: 0 };
     render();
   }
@@ -73,7 +73,7 @@
     capped: (c, max) => max === 0 ? `<b>No wake.</b> Only <code>${c.join(", ")}</code> moved. This route sets it noisy with <code>max_noisy_wakes: 0</code>.`
       : `<b>No wake.</b> <code>${c.join(", ")}</code> is noisy and its ${max} wakes are spent. A substantive change refills them.`,
     noisy: (n, max) => `<b>Wake ${n} of ${max}.</b> Comments are noisy, so they wake a limited number of times between substantive changes.`,
-    substantive: (c) => `<b>One wake.</b> ${c.map((n) => `<code>${n}</code>`).join(" and ")} moved.`,
+    substantive: (n, t) => `<b>One wake.</b> <code>${n}</code> went from <code>${t.before[n]}</code> to <code>${t.state[n]}</code>.`,
   };
 
   function step(make, note) {
@@ -88,62 +88,78 @@
       st.wakes++;
       st.wake = rouse.request({ ...sc, eventId: ++eventId }, r.t, SECRET);
       const main = r.changed.filter((n) => cls(sc, n) === "substantive");
-      st.verdict = r.kind === "initial" ? "<b>One wake.</b> A route wakes on the first delivery for a subject." : r.kind === "noisy" ? why.noisy(r.snap.noisyWakes, sc.policy.maxNoisyWakes) : why.substantive(main);
-      if (r.snap.completed) st.verdict += " That was the terminal state, so the watch is complete and polling stops.";
+      st.verdict = r.kind === "initial" ? "<b>One wake.</b> A route wakes on the first delivery for a subject." : r.kind === "noisy" ? why.noisy(r.snap.noisyWakes, sc.policy.maxNoisyWakes) : why.substantive(main.find((n) => r.t.before[n]), r.t);
+      if (r.snap.completed) st.verdict += " The watch is complete, so polling stops.";
     } else if (r.changed.length) st.verdict = r.kind === "quiet" ? why.quiet(r.changed) : why.capped(r.changed, sc.policy.maxNoisyWakes);
-    else st.verdict = note || (isHook() ? "<b>No wake.</b> A new delivery with the same state. The fingerprint has not moved." : "<b>No wake.</b> The state is already that. The fingerprint has not moved.");
-    st.cells.push([isHook() ? "202" : "200", !!r.t]);
+    else st.verdict = note || (isHook() ? "<b>No wake.</b> A new delivery, but the same state." : "<b>No wake.</b> Nothing moved since the last poll.");
+    if (r.t) st.last = st.cells.length;
+    st.cells.push([isHook() ? "202" : "200", r.t ? "wake" : r.changed.length ? "stored" : "same"]);
     render(true);
   }
 
   function steady() {
     st.changed = [];
     if (isHook()) {
-      st.dup++; st.cells.push(["200", false]);
-      st.verdict = `<b>No wake.</b> Delivery <code>evt_${st.lastId}</code> was seen before. rouse answers <code>{"duplicate":true}</code> and evaluates nothing.`;
+      st.dup++; st.cells.push(["200", "duplicate"]);
+      st.verdict = `<b>No wake.</b> Delivery <code>evt_${st.lastId}</code> was seen before, so rouse answers <code>{"duplicate":true}</code>.`;
     } else {
-      st.cells.push(["304", false]);
+      st.cells.push(["304", ""]);
       st.verdict = "<b>No wake.</b> 304 Not Modified. There is no body to read and nothing to compare.";
     }
     render(true);
   }
   function forged() {
-    st.changed = []; st.cells.push(["401", false, true]);
+    st.changed = []; st.cells.push(["401", "refused"]);
     st.verdict = "<b>No wake.</b> The HMAC does not match the body. rouse answers 401 and stores nothing.";
     render(true);
   }
 
-  // layout indents JSON but keeps a value that fits on one line there.
-  function layout(v, pad) {
-    const flat = JSON.stringify(v, null, 1).replace(/\n\s*/g, " ");
-    if (typeof v !== "object" || v === null || (pad && flat.length < 58)) return flat;
-    const inner = pad + "  ", list = Array.isArray(v);
-    const items = list ? v.map((x) => inner + layout(x, inner)) : Object.entries(v).map(([k, x]) => `${inner}${JSON.stringify(k)}: ${layout(x, inner)}`);
-    return `${list ? "[" : "{"}\n${items.join(",\n")}\n${pad}${list ? "]" : "}"}`;
+  // Lays JSON out as short members filling each line up to cols characters.
+  function layout(env, changed, cols) {
+    const flat = (v) => JSON.stringify(v, null, 1).replace(/\n\s*/g, " ");
+    const key = (k) => `<span class="k">${esc(JSON.stringify(k))}:</span> `;
+    function block(o, pad, top, hot) {
+      const lines = [];
+      let cur = "", len = 0;
+      const flush = () => { if (cur) lines.push(pad + cur); cur = ""; len = 0; };
+      Object.entries(o).forEach(([k, v], i, all) => {
+        const lit = hot || (top === "state" && changed.includes(k));
+        const comma = i < all.length - 1 ? "," : "", text = flat(v), size = k.length + 4 + text.length + comma.length;
+        if (typeof v === "object" && (k === "state" || pad.length + size > cols) && !Array.isArray(v)) {
+          flush(); lines.push(`${pad}${key(k)}{\n${block(v, pad + "  ", k, lit)}\n${pad}}${comma}`);
+          return;
+        }
+        const val = esc(text).replace(/ -&gt; | -> /g, ' <span class="nb">-></span> ');
+        if (cur && pad.length + len + 1 + size > cols) flush();
+        cur += (cur ? " " : "") + key(k) + (lit ? `<mark>${val}</mark>` : val) + comma;
+        len += size + (len ? 1 : 0);
+      });
+      flush();
+      return lines.join("\n");
+    }
+    return `{\n${block(env, "  ", "")}\n}`;
   }
-  function pretty(env, changed) {
-    const lines = layout(env, "").split("\n");
-    let top = "";
-    return lines.map((l) => {
-      const m = l.match(/^( *)"([^"]+)":/);
-      if (m && m[1].length === 2) top = m[2];
-      let h = esc(l).replace(/^( *)("[^"]+":)/, '$1<span class="k">$2</span>').replace(/ -> /g, ' <span class="nb">-></span> ');
-      if (m && m[1].length === 4 && top === "state" && changed.includes(m[2])) h = h.replace(/(<\/span> )(.+?)(,?)$/, "$1<mark>$2</mark>$3");
-      return h;
-    }).join("\n");
-  }
+  const pen = document.createElement("canvas").getContext("2d");
+  const columns = (px) => { pen.font = `${px}px "Chivo Mono"`; return Math.floor(($("wake").clientWidth - (innerWidth > 960 ? 50 : 38)) / pen.measureText("0").width); };
 
   function render(moved) {
-    const sc = scenarios[cur], done = st.snap.completed;
+    const sc = scenarios[cur], done = st.snap.completed, hook = isHook();
     document.querySelectorAll(".tab").forEach((t) => { const on = t.dataset.k === cur; t.setAttribute("aria-selected", on); t.tabIndex = on ? 0 : -1; });
     $("panel").setAttribute("aria-labelledby", "tab-" + cur);
-    $("cmdline").textContent = (isHook() ? "" : "$ ") + sc.cmd;
-    $("status").textContent = isHook() ? `Last delivery ID: ${st.lastId ? "evt_" + st.lastId : "none"}` : done ? "Watch completed" : "Watch active";
+    $("panel").classList.toggle("woke", !!st.wake);
+    $("cmdline").innerHTML = (hook ? "" : "$ ") + sc.cmd.replace(/--[\w-]+/g, '<span class="nb">$&</span>');
+    $("status").textContent = hook ? `Last delivery ID: ${st.lastId ? "evt_" + st.lastId : "none"}` : done ? "Watch completed" : "Watch active";
 
-    const cells = st.cells.map(([code, w, none]) => `<div class="cell${w ? " w" : ""}"><i class="bar${w ? " wake" : none ? " none" : ""}"></i><span>${code}</span></div>`);
-    for (let i = cells.length; i < 22 && !done; i++) cells.push('<div class="cell future"><i class="bar"></i></div>');
+    // The lane shows the latest ticks that fit, and keeps one empty slot ahead.
+    const CELL = 76, fit = Math.max(3, Math.floor($("lane").clientWidth / CELL)), from = Math.max(0, st.cells.length - (fit - 1));
+    const cells = st.cells.slice(from).map(([code, note]) => `<div class="cell${note === "wake" ? " w" : ""}"><i class="${note === "wake" ? "wake" : note === "refused" ? "none" : ""}"></i><span>${code}</span><em>${note}</em></div>`);
+    while (cells.length < fit && !done) cells.push('<div class="cell future"><i></i></div>');
     $("lane").innerHTML = cells.join("");
-    if (moved) $("scope").scrollLeft = Math.max(0, st.cells.length * 52 - $("scope").clientWidth + 120);
+    $("lane").setAttribute("aria-label", st.cells.length ? st.cells.map(([c, n]) => `${c} ${n}`.trim()).join(", ") : "No deliveries yet");
+    const conn = $("conn");
+    conn.hidden = !st.wake;
+    conn.style.setProperty("--x", ($("lane").offsetLeft + Math.max(0, st.last - from) * CELL) + "px");
+    conn.firstChild.hidden = st.last < from;
 
     const acts = $("acts"), had = document.activeElement && document.activeElement.dataset.act;
     acts.innerHTML = "";
@@ -153,26 +169,37 @@
       acts.append(b);
       if (had === label && !off) b.focus({ preventScroll: true });
     };
-    if (done) add("Start over", () => reset(cur), false, true);
-    add(isHook() ? "Sender retries" : "Simulate poll", steady, done || (isHook() && !st.lastId));
-    sc.acts.forEach(([label, make, note], i) => add(label, () => (make ? step(make, note) : forged()), done, i === 0 && !done));
-    if (!done && st.cells.length) add("Start over", () => reset(cur));
+    add(hook ? "Sender retries" : "Simulate poll", steady, done || (hook && !st.lastId));
+    sc.acts.forEach(([label, make, note], i) => add(label, () => (make ? step(make, note) : forged()), done, i === 0 && !st.wakes));
+    add("Start over", () => reset(cur), st.cells.length <= (hook ? 0 : 1), done);
 
-    $("verdict").className = "verdict" + (st.cells.length && st.cells[st.cells.length - 1][1] ? " w" : "");
-    $("verdict").innerHTML = st.verdict || (isHook() ? "The route is open. Nothing has been delivered yet." : "The first poll stored a baseline. Nobody was woken.");
+    const lastNote = st.cells.length ? st.cells[st.cells.length - 1][1] : "";
+    $("verdict").className = "verdict" + (lastNote === "wake" ? " w" : "");
+    $("verdict").innerHTML = st.verdict || (hook ? "<b>Waiting.</b> The route is open and nothing has been delivered yet." : "<b>Baseline stored.</b> The first poll records the state and wakes nobody.");
     const f = st.snap.fields;
     const short = (v) => typeof v !== "object" ? (v === "" ? '""' : String(v).length > 20 ? String(v).slice(0, 7) : String(v))
       : Array.isArray(v) ? (v.length ? v.length + (v.length === 1 ? " item" : " items") : "[]") : Object.entries(v).map(([k, x]) => `${k}: ${x}`).join("\n") || "{}";
     $("fields").innerHTML = f ? Object.keys(f).sort().map((n) => `<tr class="${st.changed.includes(n) ? "ch" : ""}"><td>${n}</td><td>${cls(sc, n)}</td><td>${esc(short(f[n])).replace(/\n/g, "<br>")}</td></tr>`).join("") : '<tr><td colspan="3">No snapshot yet</td></tr>';
+    $("fp").textContent = st.snap.fingerprint || "none";
     const count = (n, l) => `<div><dt>${l}</dt><dd>${n}</dd></div>`;
-    $("counts").innerHTML = isHook() ? count(st.cells.length, "Requests") + count(st.dup, "Duplicates") + count(st.wakes, "Wakes") : count(st.cells.length, "Polls") + count(st.wakes, "Wakes") + count(st.snap.noisyWakes, "Noisy budget used");
+    $("counts").innerHTML = hook ? count(st.cells.length, "Requests") + count(st.dup, "Duplicates") + count(st.wakes, "Wakes")
+      : count(st.cells.length, "Polls") + count(st.wakes, "Wakes") + (sc.policy.noisy ? count(`${st.snap.noisyWakes} of ${sc.policy.maxNoisyWakes}`, "Noisy wakes used") : "");
 
-    const w = $("wake");
-    if (!st.wake) { w.innerHTML = '<p class="empty"><strong>Nothing sent</strong>The agent is still asleep.</p>'; return; }
+    const w = $("wake"), top = w.scrollTop;
+    $("ossl").disabled = !st.wake;
+    $("sent").textContent = st.wake ? `Event ${st.wake.env.event_id}, delivered` : "Nothing sent";
+    if (!st.wake) { w.innerHTML = '<p class="empty"><strong>The agent is asleep.</strong></p>'; w.classList.remove("more"); return; }
     const { env, body, headers } = st.wake;
-    w.innerHTML = `<div class="wakehead"><strong>Event ${env.event_id}, delivered</strong><button type="button" class="copy" id="ossl">Copy openssl check</button></div><pre class="wire" tabindex="0" aria-label="Webhook request"><b>POST /wake</b> <span class="k">HTTP/1.1</span>\n<span class="k">Host:</span> hooks.acme.dev\n${headers.map(([k, v]) => `<span class="k">${k}:</span> ${esc(v)}`).join("\n")}\n\n${pretty(JSON.parse(body), env.changed || Object.keys(env.state))}</pre>`;
+    const shown = headers.filter(([k]) => (innerWidth > 960 ? /^(X-|Idem)/ : /Kind|Signature/).test(k));
+    w.innerHTML = `<pre class="wire"><b>POST /wake</b> <span class="k">HTTP/1.1</span>\n<span class="k">Host:</span> hooks.acme.dev\n${shown.map(([k, v]) => `<span class="k">${k}:</span> ${esc(v)}`).join("\n")}\n\n${layout(JSON.parse(body), env.changed || Object.keys(env.state), columns(innerWidth > 960 ? 13.5 : 12))}</pre>`;
+    w.scrollTop = lastNote === "wake" && moved ? 0 : top;
+    more();
     $("ossl").dataset.copy = `printf '%s' '${body}' | openssl dgst -sha256 -hmac ${SECRET}`;
   }
+  const more = () => { const w = $("wake"); w.classList.toggle("more", w.scrollHeight - w.clientHeight - w.scrollTop > 4); };
+  $("wake").addEventListener("scroll", more);
+  let wide = 0;
+  new ResizeObserver(() => { if (wide && wide !== $("panel").clientWidth) render(); wide = $("panel").clientWidth; }).observe($("panel"));
 
   async function copy(text, b) {
     try { await navigator.clipboard.writeText(text); }
@@ -185,7 +212,7 @@
   }
   document.addEventListener("click", (e) => {
     const b = e.target.closest(".copy");
-    if (b) copy(b.dataset.copy || b.parentElement.querySelector("code").textContent, b);
+    if (b) copy(b.dataset.copy || b.closest(".cmd, .code").querySelector("code").textContent, b);
   });
 
   const tabs = document.querySelector(".tabs"), keys = Object.keys(scenarios);
@@ -206,4 +233,5 @@
   btn.onclick = () => { root.dataset.theme = dark() ? "light" : "dark"; try { localStorage.setItem("theme", root.dataset.theme); } catch (e) {} name(); };
   matchMedia("(prefers-color-scheme: dark)").addEventListener("change", name);
   name(); reset("pr");
+  document.fonts.ready.then(() => render());
 })();

@@ -29,32 +29,47 @@
     <div class="pitch">
       <h1>Wake agents on state transitions, not polls.</h1>
       <p class="lead">Your agent registers a watch on a pull request, a workflow run or any JSON endpoint, then ends its turn. When the state changes, rouse runs your command or posts signed JSON.</p>
-      <div class="cmd"><code>go install github.com/chhoumann/rouse/cmd/rouse@latest</code><button type="button" class="copy" data-copy="go install github.com/chhoumann/rouse/cmd/rouse@latest">Copy</button></div>
+      <div class="cta"><div class="cmd"><code>go install github.com/<wbr>chhoumann/<wbr>rouse/<wbr>cmd/<wbr>rouse@latest</code><button type="button" class="copy">Copy</button></div><a class="btn" href="https://github.com/chhoumann/rouse">View on GitHub</a></div>
     </div>
-    <div class="signal" role="img" aria-label="Ten polls answer 304 Not Modified. The eleventh answers 200, checks_state goes from pending to failure, and the agent wakes.">
-      <div class="ticks"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+    <div class="signal">
+      <div class="ticks" role="img" aria-label="Ten polls answer 304 Not Modified. The eleventh answers 200 and wakes the agent."><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
       <div class="edge"><b class="stem"></b><b class="arm"></b><span class="edge-code">200</span>
-        <p class="edge-note"><span class="mono">checks_state<br>pending -&gt; <em>failure</em></span><strong>Agent wakes.</strong></p></div>
+        <p class="edge-note"><span class="mono">checks_state<br>pending -&gt; <em>failure</em></span><strong>Agent wakes.</strong></p>
+        <div class="edge-post"><pre><b>POST /wake</b>
+X-Rouse-Kind: substantive
+X-Rouse-Signature:
+  sha256=ee18ca05c1...c8217e34
+
+{
+  "changed": ["checks",
+              "checks_state"],
+  "state": {
+    "checks_state": <em>"failure"</em>,
+    ...
+  }, ...
+}</pre><a href="#demo">Send one yourself</a></div></div>
     </div>
   </div>
 </section>
 
 <section class="wrap block" id="demo">
   <h2>Try to wake it</h2>
-  <p class="body">This runs a port of rouse's compare step in your browser. The JSON, fingerprint and signature are computed the way the daemon computes them.</p>
+  <p class="body">This runs a port of rouse's compare step in your browser. Its JSON, fingerprints and signatures match the daemon's byte for byte.</p>
   <div class="demo">
     <div class="tabs" role="tablist" aria-label="Scenario"></div>
     <div class="panel" role="tabpanel" id="panel" aria-labelledby="tab-pr">
       <div class="watchline"><code id="cmdline"></code><span id="status"></span></div>
-      <div class="scope" id="scope" tabindex="0" aria-label="Timeline"><div class="lane" id="lane"></div></div>
       <div class="acts" id="acts"></div>
-      <div class="cols">
-        <div class="left">
-          <p class="verdict" id="verdict" aria-live="polite"></p>
-          <table class="fields"><thead><tr><th scope="col">Field</th><th scope="col">Class</th><th scope="col">Stored value</th></tr></thead><tbody id="fields"></tbody></table>
-          <dl class="counts" id="counts"></dl>
-        </div>
-        <div class="right" id="wake"></div>
+      <div class="scope" id="scope"><div class="conn" id="conn" hidden><b></b><b></b><b></b></div><div class="lane" id="lane" role="img"></div></div>
+      <div class="result" id="result">
+        <p class="verdict" id="verdict" aria-live="polite"></p>
+        <div class="frame" id="wake" tabindex="0" aria-label="Webhook request"></div>
+        <div class="sent"><span id="sent"></span><button type="button" class="copy" id="ossl">Copy openssl check</button></div>
+      </div>
+      <div class="info">
+        <dl class="counts" id="counts"></dl>
+        <table class="fields"><thead><tr><th scope="col">Field</th><th scope="col">Class</th><th scope="col">Stored value</th></tr></thead><tbody id="fields"></tbody></table>
+        <p class="fp"><span>Stored fingerprint</span><code id="fp"></code></p>
       </div>
     </div>
   </div>
@@ -84,107 +99,52 @@ done</code></pre>
 
 <section class="wrap block" id="how">
   <h2>How a poll becomes a wake, or doesn't</h2>
-  <div class="arch"><svg viewBox="28 24 984 490" role="img" aria-label="Ten polls of a pull request. Seven answer 304. A quiet change to checks is stored. A comment and a move of checks_state from pending to failure each cause one wake, which the outbox delivers to an exec or webhook target.">
-<text x="32" y="52" class="h" >Sources observe</text>
-<text x="276" y="52" class="h" >The engine compares</text>
-<text x="800" y="52" class="h" >The outbox delivers</text>
-<rect x="32" y="68" width="204" height="1" class="sq"/>
-<rect x="276" y="68" width="488" height="1" class="sq"/>
-<rect x="800" y="68" width="208" height="1" class="sq"/>
-<path d="M244 68.5H269M263 62.5l6 6l-6 6" fill="none" stroke="var(--ink)" stroke-width="1.5"/>
-<path d="M772 68.5H793M787 62.5l6 6l-6 6" fill="none" stroke="var(--ink)" stroke-width="1.5"/>
-<text x="32" y="100" class="" font-size="15" font-weight="600">Polled</text>
-<text x="32" y="126" class="m" font-size="15.5">github.pr</text>
-<text x="32" y="151" class="m" font-size="15.5">github.issue</text>
-<text x="32" y="176" class="m" font-size="15.5">github.run</text>
-<text x="32" y="201" class="m" font-size="15.5">github.repo</text>
-<text x="32" y="226" class="m" font-size="15.5">http.json</text>
-<text x="32" y="256" class="mut" font-size="15">Conditional requests:</text>
-<text x="32" y="276" class="mut" font-size="15">ETag, Last-Modified</text>
-<text x="32" y="318" class="" font-size="15" font-weight="600">Pushed</text>
-<text x="32" y="344" class="m" font-size="15.5">POST /hooks/&lt;name&gt;</text>
-<text x="32" y="374" class="mut" font-size="15">HMAC, bearer or header</text>
-<text x="32" y="394" class="mut" font-size="15">auth. A repeated delivery</text>
-<text x="32" y="414" class="mut" font-size="15">ID changes nothing.</text>
-<text x="276" y="103" class="mut" font-size="15">10 polls of a PR</text>
-<text x="431.5" y="103" class="m mut" font-size="14.5" text-anchor="middle" >304</text>
-<text x="466.5" y="103" class="m mut" font-size="14.5" text-anchor="middle" >304</text>
-<text x="501.5" y="103" class="m " font-size="14.5" text-anchor="middle" font-weight="650">200</text>
-<text x="536.5" y="103" class="m mut" font-size="14.5" text-anchor="middle" >304</text>
-<text x="571.5" y="103" class="m " font-size="14.5" text-anchor="middle" font-weight="650">200</text>
-<text x="606.5" y="103" class="m mut" font-size="14.5" text-anchor="middle" >304</text>
-<text x="641.5" y="103" class="m mut" font-size="14.5" text-anchor="middle" >304</text>
-<text x="676.5" y="103" class="m " font-size="14.5" text-anchor="middle" font-weight="650">200</text>
-<text x="711.5" y="103" class="m mut" font-size="14.5" text-anchor="middle" >304</text>
-<text x="746.5" y="103" class="m mut" font-size="14.5" text-anchor="middle" >304</text>
-<path d="M501.5 112V152" class="ln" stroke-dasharray="2 4" style="stroke:var(--mut)"/>
-<path d="M571.5 112V214" class="ln" stroke-dasharray="2 4" style="stroke:var(--mut)"/>
-<path d="M676.5 112V276" class="ln" stroke-dasharray="2 4" style="stroke:var(--mut)"/>
-<path d="M571.5 238V352" stroke="var(--v)" stroke-width="1.5" stroke-dasharray="2 4"/>
-<path d="M676.5 300V352" stroke="var(--v)" stroke-width="1.5" stroke-dasharray="2 4"/>
-<text x="276" y="162" class="m" font-size="15.5" font-weight="560">checks</text>
-<text x="276" y="182" class="mut" font-size="15">quiet</text>
-<path d="M414 180H501.5V152H764" fill="none" stroke="var(--mut)" stroke-width="3"/>
-<text x="416" y="170" class="m mut" font-size="14">
-</text>
-<text x="510.5" y="171" class="m mut" font-size="14" font-weight="560" style="paint-order:stroke;stroke:var(--bg);stroke-width:7px">lint passed: stored</text>
-<text x="276" y="224" class="m" font-size="15.5" font-weight="560">comments</text>
-<text x="276" y="244" class="mut" font-size="15">noisy, 3 max</text>
-<path d="M414 242H571.5V214H764" fill="none" stroke="var(--v)" stroke-width="3"/>
-<text x="416" y="232" class="m mut" font-size="14">
-</text>
-<text x="580.5" y="233" class="m vt" font-size="14" font-weight="560" style="paint-order:stroke;stroke:var(--bg);stroke-width:7px">+1 comment</text>
-<text x="276" y="286" class="m" font-size="15.5" font-weight="560">checks_state</text>
-<text x="276" y="306" class="mut" font-size="15">substantive</text>
-<path d="M414 304H676.5V276H764" fill="none" stroke="var(--v)" stroke-width="3"/>
-<text x="416" y="294" class="m mut" font-size="14">pending</text>
-<text x="685.5" y="295" class="m vt" font-size="14" font-weight="560" style="paint-order:stroke;stroke:var(--bg);stroke-width:7px">failure</text>
-<text x="276" y="372" class="m" font-size="15.5" font-weight="650">wakes</text>
-<rect x="426.5" y="361" width="10" height="10" class="sq"/>
-<rect x="461.5" y="361" width="10" height="10" class="sq"/>
-<rect x="496.5" y="361" width="10" height="10" class="sq"/>
-<rect x="531.5" y="361" width="10" height="10" class="sq"/>
-<rect x="601.5" y="361" width="10" height="10" class="sq"/>
-<rect x="636.5" y="361" width="10" height="10" class="sq"/>
-<rect x="706.5" y="361" width="10" height="10" class="sq"/>
-<rect x="741.5" y="361" width="10" height="10" class="sq"/>
-<rect x="565.5" y="352" width="12" height="26" class="v"/>
-<rect x="670.5" y="352" width="12" height="26" class="v"/>
-<text x="276" y="414" class="" font-size="15" font-weight="600">10 polls, 2 wakes. A 304 does no work.</text>
-<text x="800" y="100" class="" font-size="15" font-weight="600">Per target</text>
-<path d="M805 121V171" stroke="var(--sq)" stroke-width="2"/>
-<rect x="800" y="116" width="10" height="10" class="sq"/>
-<rect x="800" y="141" width="10" height="10" class="sq"/>
-<rect x="799" y="165" width="12" height="12" class="v"/>
-<text x="824" y="126" class="m" font-size="15.5">pending</text>
-<text x="824" y="151" class="m" font-size="15.5">delivering</text>
-<text x="824" y="176" class="m" font-size="15.5" font-weight="650">delivered</text>
-<text x="800" y="206" class="mut" font-size="15">Failures back off and retry.</text>
-<text x="800" y="226" class="mut" font-size="15">After 300 attempts, a row</text>
-<text x="800" y="246" class="mut" font-size="15">is marked dead.</text>
-<text x="800" y="288" class="m vt" font-size="15.5" font-weight="650">exec</text>
-<text x="800" y="309" class="mut" font-size="15">Runs your command, no</text>
-<text x="800" y="329" class="mut" font-size="15">shell. JSON on stdin.</text>
-<text x="800" y="366" class="m vt" font-size="15.5" font-weight="650">webhook</text>
-<text x="800" y="387" class="mut" font-size="15">Sends JSON. Set a secret</text>
-<text x="800" y="407" class="mut" font-size="15">and HMAC-SHA256 signs it.</text>
-<path class="ln" style="stroke:var(--mut)" d="M276 442v10H1008v-10"/>
-<text x="276" y="478" class="" font-size="15" font-weight="600">One SQLite transaction commits the delivery ID, snapshot, event and outbox rows.</text>
-<text x="276" y="500" class="mut" font-size="15">A crash leaves all of them or none.</text>
+  <div class="how"><div class="arch"><svg viewBox="-2 0 884 748" role="img" aria-label="Eight polls of a pull request. Six answer 304. A change to checks is stored without a wake. checks_state moves from pending to failure and causes one wake. Snapshot, event, outbox row and delivery ID commit in one SQLite transaction, and exec or webhook delivery happens after the commit.">
+<text x="0" y="34" class="" font-size="28" font-weight="680" style="font-stretch:106%">Observe</text>
+<text x="196" y="34" class="" font-size="24" font-weight="480">GitHub, JSON endpoints, signed webhooks</text>
+<rect x="0" y="62" width="880" height="1.5" class="sq"/>
+<text x="0" y="112" class="" font-size="28" font-weight="680" style="font-stretch:106%">Compare</text>
+<text x="236" y="112" class="m mut" font-size="25" text-anchor="middle" font-weight="480">304</text>
+<text x="316" y="112" class="m mut" font-size="25" text-anchor="middle" font-weight="480">304</text>
+<text x="396" y="112" class="m " font-size="25" text-anchor="middle" font-weight="700">200</text>
+<text x="476" y="112" class="m mut" font-size="25" text-anchor="middle" font-weight="480">304</text>
+<text x="556" y="112" class="m mut" font-size="25" text-anchor="middle" font-weight="480">304</text>
+<text x="636" y="112" class="m mut" font-size="25" text-anchor="middle" font-weight="480">304</text>
+<text x="716" y="112" class="m vt" font-size="25" text-anchor="middle" font-weight="700">200</text>
+<text x="796" y="112" class="m mut" font-size="25" text-anchor="middle" font-weight="480">304</text>
+<path d="M196 214H396V158H880" fill="none" stroke="var(--sq)" stroke-width="5"/>
+<text x="196" y="196" class="m" font-size="24" font-weight="650">checks</text>
+<text x="414" y="195" class="mut" font-size="24" font-weight="480">lint passes: stored, no wake</text>
+<path d="M196 320H716" fill="none" stroke="var(--sq)" stroke-width="5"/>
+<text x="196" y="302" class="m" font-size="24" font-weight="650">checks_state</text>
+<text x="696" y="302" class="m mut" font-size="24" font-weight="480" text-anchor="end">pending</text>
+<text x="738" y="301" class="m" font-size="24" font-weight="700">failure</text>
+<path d="M716 325V256H880" fill="none" stroke="var(--v)" stroke-width="12"/>
+<path d="M716 322V378" fill="none" stroke="var(--v)" stroke-width="6"/>
+<path class="v" d="M704 372h24l-12 18z"/>
+<text x="0" y="446" class="" font-size="28" font-weight="680" style="font-stretch:106%">Commit</text>
+<rect x="197.5" y="392" width="681" height="104" fill="none" stroke="var(--ink)" stroke-width="3"/>
+<text x="220" y="434" class="" font-size="24" font-weight="660">One SQLite transaction</text>
+<text x="220" y="472" class="mut" font-size="24" font-weight="480">snapshot, event, outbox row, delivery ID</text>
+<path d="M716 498V540M278 578V540H716V578" fill="none" stroke="var(--v)" stroke-width="6"/>
+<path class="v" d="M266 572h24l-12 18zM704 572h24l-12 18z"/>
+<text x="694" y="526" class="mut" font-size="24" font-weight="480" text-anchor="end">after the commit</text>
+<text x="0" y="626" class="" font-size="28" font-weight="680" style="font-stretch:106%">Deliver</text>
+<text x="278" y="626" class="m" font-size="24" font-weight="700" text-anchor="middle">exec</text>
+<text x="278" y="660" class="mut" font-size="24" font-weight="480" text-anchor="middle">your command</text>
+<text x="716" y="626" class="m" font-size="24" font-weight="700" text-anchor="middle">webhook</text>
+<text x="716" y="660" class="mut" font-size="24" font-weight="480" text-anchor="middle">signed JSON</text>
+<rect x="0" y="690" width="880" height="1.5" class="sq"/>
+<text x="0" y="730" class="" font-size="24" font-weight="680">8 polls, 1 wake.</text>
+<text x="196" y="730" class="mut" font-size="24" font-weight="480">Failures retry. Delivery is at least once.</text>
 </svg></div>
-  <div class="arch-m">
-    <h3>Sources observe</h3>
-    <p>Polls send <code>ETag</code> and <code>Last-Modified</code>, and a <code>304</code> does no work. Webhooks arrive at <code>POST /hooks/&lt;name&gt;</code>. A repeated delivery ID changes nothing.</p>
-    <h3>The engine compares</h3>
-    <p>Each field has a class, and the class decides who gets woken.</p>
+  <div class="classes"><h3>A field's class decides who gets woken</h3>
     <dl>
-      <dt>Substantive</dt><dd>Always wakes. <code>checks_state</code>, <code>head_sha</code>, <code>reviews</code></dd>
+      <dt>Substantive</dt><dd>Always wakes. <code>checks_state</code>, <code>head_sha</code>, <code>mergeable_state</code>, <code>reviews</code>, <code>state</code></dd>
       <dt>Noisy</dt><dd>Wakes at most 3 times between substantive changes. <code>comments</code></dd>
       <dt>Quiet</dt><dd>Stored, never wakes alone. <code>checks</code></dd>
     </dl>
-    <h3>The outbox delivers</h3>
-    <p>One SQLite transaction commits the delivery ID, snapshot, event and outbox rows. Failed deliveries back off and retry.</p>
-  </div>
+    <p>Move any field with <code>--noisy</code> and <code>--quiet</code>.</p></div></div>
 </section>
 
 <section class="wrap block" id="kinds">
@@ -199,19 +159,30 @@ done</code></pre>
   </dl>
 </section>
 
+<section class="band" id="guarantees"><div class="wrap">
+  <h2>What it guarantees</h2>
+  <div class="three">
+    <div><h3>At least once</h3><p>A crash in the middle of a delivery repeats the wake. Every wake carries an <code>event_id</code>, so the receiver can drop the repeat.</p></div>
+    <div><h3>One transaction</h3><p>Snapshot, event, outbox rows and webhook delivery ID commit together in SQLite. A crash leaves all of them or none.</p></div>
+    <div><h3>Model checked</h3><p>A TLA+ spec covers the engine, outbox and dedupe. Its invariants include <code>NoLostTransition</code>, <code>NoWakeOnUnchangedState</code> and <code>DedupWithinTTL</code>.</p></div>
+  </div>
+  <figure><pre>Model checking completed. No error has been found.
+11175842 states generated, <b>1386514 distinct states found</b>, 0 states left on queue.</pre>
+  <figcaption>Output of the last TLC run recorded in <a href="https://github.com/chhoumann/rouse/blob/main/spec/README.md">spec/README.md</a></figcaption></figure>
+</div></section>
+
 <section class="wrap block" id="start">
   <h2>Quickstart</h2>
   <ol class="steps">
-    <li><h3>Install</h3><div class="code"><button type="button" class="copy">Copy</button><pre><code>go install github.com/chhoumann/rouse/cmd/rouse@latest</code></pre></div><p>Or take a static binary for Linux or macOS from <a href="https://github.com/chhoumann/rouse/releases">Releases</a>.</p></li>
-    <li><h3>Name a target and start the daemon</h3><div class="code"><button type="button" class="copy">Copy</button><pre><code>mkdir -p ~/.rouse
-cat &gt; ~/.rouse/rouse.yaml &lt;&lt;'EOF'
+    <li><h3>Install</h3><div class="code"><div class="bar"><span>Terminal 1</span><button type="button" class="copy">Copy</button></div><pre><code>go install github.com/<wbr>chhoumann/<wbr>rouse/<wbr>cmd/<wbr>rouse@latest</code></pre></div><p>Or take a static binary for Linux or macOS from <a href="https://github.com/chhoumann/rouse/releases">Releases</a>.</p></li>
+    <li><h3>Name a target and start the daemon</h3><div class="code"><div class="bar"><span>Terminal 1</span><button type="button" class="copy">Copy</button></div><pre><code>cat &gt; rouse.yaml &lt;&lt;'EOF'
 targets:
   log:
     type: exec
-    command: [tee, -a, /tmp/rouse-wakes.jsonl]
+    command: [tee, -a, wakes.jsonl]
 EOF
-rouse serve</code></pre></div><p>This target appends each wake to a file. Swap in the command that messages your agent.</p></li>
-    <li><h3>Register a watch</h3><div class="code"><button type="button" class="copy">Copy</button><pre><code>rouse watch pr owner/repo#123 --target log --once-done</code></pre></div><p>Give your agent <a href="https://github.com/chhoumann/rouse/blob/main/skills/rouse/SKILL.md">the rouse skill</a> and it will run this itself.</p></li>
+rouse serve --config rouse.yaml</code></pre></div><p>For GitHub watches, set <code>GITHUB_TOKEN</code> or sign in with <code>gh auth login</code> first. This target appends each wake to a file. Swap in the command that messages your agent.</p></li>
+    <li><h3>In another terminal, register a watch</h3><div class="code"><div class="bar"><span>Terminal 2</span><button type="button" class="copy">Copy</button></div><pre><code>rouse watch pr owner/repo#123 <span class="nb">--target log</span> <span class="nb">--once-done</span></code></pre></div><p>Give your agent <a href="https://github.com/chhoumann/rouse/blob/main/skills/rouse/SKILL.md">the rouse skill</a> and it will run this itself.</p></li>
   </ol>
 </section>
 </main>

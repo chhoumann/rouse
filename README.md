@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/hero-light.png">
-    <img alt="rouse. Wake agents on state transitions, not polls. Nine polls answer 304, the tenth answers 200, checks_state goes from pending to failure, and the agent wakes." src="docs/assets/hero-light.png" width="100%">
+    <img alt="rouse. Wake agents on state transitions, not polls. Seven polls answer 304, the eighth answers 200, checks go from pending to failure, and the agent wakes." src="docs/assets/hero-light.png" width="100%">
   </picture>
 </p>
 
@@ -16,7 +16,7 @@ echo 'targets: {log: {type: exec, command: [tee, -a, wakes.jsonl]}}' > rouse.yam
 rouse serve --config rouse.yaml
 ```
 
-In another terminal, watch a pull request until it merges or closes:
+In another terminal, watch a pull request until it merges or closes. rouse reads your GitHub token from `GITHUB_TOKEN`, `GH_TOKEN` or `gh auth token`:
 
 ```sh
 rouse watch pr owner/repo#123 --target log --once-done
@@ -36,15 +36,17 @@ With rouse, the agent registers a watch and ends its turn. The daemon does the p
 
 ## How it works
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.png">
-  <img alt="Sources feed the engine, and the engine feeds the outbox. In ten polls of a pull request, seven answer 304. A quiet change to checks is stored. A comment and a move of checks_state from pending to failure each cause one wake." src="docs/assets/architecture-light.png" width="100%">
-</picture>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.png">
+    <img alt="Eight polls of a pull request, six of them 304. A passing lint check is stored without a wake. checks_state moves from pending to failure and causes one wake. Snapshot, event, outbox row and delivery ID commit in one SQLite transaction. Delivery to exec or webhook happens after the commit." src="docs/assets/architecture-light.png" width="100%">
+  </picture>
+</p>
 
-Every field has a class, and the class decides who gets woken:
+Every field has a class, and the class decides who gets woken. For a pull request:
 
-- **Substantive** fields always wake: `checks_state`, `head_sha`, `reviews`, `state`.
+- **Substantive** fields always wake: `checks_state`, `head_sha`, `mergeable_state`, `reviews`, `state`.
 - **Noisy** fields wake at most 3 times between substantive changes: `comments`.
 - **Quiet** fields never wake alone. They ride along with the next wake: `checks`.
 
@@ -52,11 +54,13 @@ You can move any field with `--noisy` and `--quiet`, and drop a bot or a broken 
 
 ## What a wake looks like
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/specimen-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/specimen-light.png">
-  <img alt="The command rouse watch pr acme/service#482 --target agent --once-done prints a watch ID and exits. Later a signed POST arrives with changed, before and state fields showing checks_state going from pending to failure." src="docs/assets/specimen-light.png" width="100%">
-</picture>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/specimen-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/specimen-light.png">
+    <img alt="The command rouse watch pr acme/service#482 --target agent --once-done prints a watch ID and exits. Later a signed POST arrives with changed, before and state fields showing checks_state going from pending to failure." src="docs/assets/specimen-light.png" width="100%">
+  </picture>
+</p>
 
 This is a recorded delivery to a webhook target, with the body indented and shortened to fit. An `exec` target gets the same JSON on stdin. The [envelope reference](docs/reference.md#wake-envelope) lists every field.
 
@@ -122,7 +126,8 @@ The [config reference](docs/reference.md#config) covers policies, declarative wa
 
 ```sh
 mkdir -p ~/.claude/skills/rouse
-curl -fsSL https://raw.githubusercontent.com/chhoumann/rouse/main/skills/rouse/SKILL.md -o ~/.claude/skills/rouse/SKILL.md
+curl -fsSL https://raw.githubusercontent.com/chhoumann/rouse/main/skills/rouse/SKILL.md \
+  -o ~/.claude/skills/rouse/SKILL.md
 ```
 
 ## Guarantees
@@ -144,12 +149,13 @@ OS=$(uname -s | tr '[:upper:]' '[:lower:]')
 ARCH=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
 F=rouse_${V}_${OS}_${ARCH}.tar.gz
 curl -fsSLO "https://github.com/chhoumann/rouse/releases/download/$V/$F"
-curl -fsSL "https://github.com/chhoumann/rouse/releases/download/$V/SHA256SUMS" | grep " $F\$" | shasum -a 256 -c
+curl -fsSL "https://github.com/chhoumann/rouse/releases/download/$V/SHA256SUMS" \
+  | grep " $F\$" | shasum -a 256 -c
 tar -xzf "$F" rouse
 sudo install rouse /usr/local/bin/
 ```
 
-Or build it with Go 1.26 or later, as in the quickstart. GitHub watches read a token from `GITHUB_TOKEN`, then `GH_TOKEN`, then `gh auth token`.
+Or build it with Go 1.26 or later, as in the quickstart.
 
 More configs: [a fork pull request](examples/github-fork-pr.yaml), [a whole repository](examples/github-repo.yaml), [Prometheus Alertmanager](examples/alertmanager-alerts.yaml), [a systemd unit](examples/systemd/rouse.service).
 

@@ -2118,16 +2118,22 @@ func TestRepoCommentSummaryNamesTargetAndAuthorWithPRUpdateAndBursts(t *testing.
 	gh.SetIssue("acme/app#2351", func(i *fakegithub.Issue) { i.Title, i.User = "regression", "lai0602-real" })
 	gh.SetPR("acme/app#2352", func(p *fakegithub.PR) { p.Title, p.User, p.HeadSHA = "fix", "dev", "a1" })
 	h := startGitHub(t, gh)
-	w := h.watch(api.WatchSpec{Kind: "github.repo", Ref: "acme/app", Target: "a", Interval: "20ms"})
+	w := h.watch(api.WatchSpec{Kind: "github.repo", Ref: "acme/app", Target: "a", Interval: "1h"})
 	subject := "github.repo:acme/app"
-	h.polled(w.ID)
+	// Each step changes several things, and a poll must see all of them or none.
+	poll := func() {
+		last := h.get(w.ID).LastPollAt
+		h.makeDue(w.ID)
+		eventually(t, "the poll", func() bool { return h.get(w.ID).LastPollAt.After(last) })
+	}
+	poll()
 
 	// (a) Human comment on #2351 alongside PR #2352 push.
 	gh.SetIssue("acme/app#2351", func(i *fakegithub.Issue) {
 		i.Comments = append(i.Comments, fakegithub.Comment{ID: 10, User: "lai0602-real", UserType: "User", Body: "still happens"})
 	})
 	gh.SetPR("acme/app#2352", func(p *fakegithub.PR) { p.HeadSHA = "a2" })
-	h.polled(w.ID)
+	poll()
 
 	// (b) Multiple comments across #2351 and #2352, including repeated bot
 	// review comments (already suffixed [bot] + unsuffixed type=Bot like Copilot).
@@ -2144,7 +2150,7 @@ func TestRepoCommentSummaryNamesTargetAndAuthorWithPRUpdateAndBursts(t *testing.
 			fakegithub.Comment{ID: 32, User: "Copilot", UserType: "Bot", Body: "checked"},
 		)
 	})
-	h.polled(w.ID)
+	poll()
 
 	// (c) Bursty comment storm across 25 issues: stored state stays bounded at
 	// recentItems (20) and summary stays bounded with +N more.
@@ -2157,12 +2163,12 @@ func TestRepoCommentSummaryNamesTargetAndAuthorWithPRUpdateAndBursts(t *testing.
 			})
 		})
 	}
-	h.polled(w.ID)
+	poll()
 
 	// (d) Quiet polls after burst stay 100% 304 Not Modified.
 	full, notModified := gh.FullResponses(), gh.NotModified()
-	h.polled(w.ID)
-	h.polled(w.ID)
+	poll()
+	poll()
 	if gh.FullResponses() != full || gh.NotModified() == notModified {
 		t.Fatalf("quiet polls got %d full responses and %d 304s, want only 304s", gh.FullResponses()-full, gh.NotModified()-notModified)
 	}

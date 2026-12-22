@@ -21,6 +21,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -690,6 +691,17 @@ func normalizeAuthority(u *url.URL) (string, error) {
 	return scheme + "://" + host, nil
 }
 
+var hexEscape = regexp.MustCompile(`%[0-9A-Fa-f]{2}`)
+
+// unescapeLenient decodes every valid percent-escape in s and keeps any other
+// "%" as it is, where url.PathUnescape decodes nothing at all.
+func unescapeLenient(s string) string {
+	return hexEscape.ReplaceAllStringFunc(s, func(esc string) string {
+		b, _ := hex.DecodeString(esc[1:])
+		return string(b)
+	})
+}
+
 // validateCleanURLPath rejects raw or percent-encoded traversal segments,
 // encoded slashes, backslashes, double slashes, and control characters so URL
 // prefix checks cannot be bypassed by path normalization differences. A backend
@@ -714,9 +726,9 @@ func validateCleanURLPath(u *url.URL) (string, error) {
 		if strings.ContainsAny(unesc, `/\`) {
 			return "", errors.New("path contains encoded separator")
 		}
-		twice, err := url.PathUnescape(unesc)
-		if err != nil {
-			twice = unesc
+		twice := unescapeLenient(unesc)
+		if strings.ContainsFunc(twice, unicode.IsControl) {
+			return "", errors.New("path contains double-encoded control characters")
 		}
 		for _, part := range strings.FieldsFunc(twice, func(r rune) bool { return r == '/' || r == '\\' }) {
 			if name, _, _ := strings.Cut(part, ";"); name == "." || name == ".." {

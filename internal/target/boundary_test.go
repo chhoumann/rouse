@@ -37,6 +37,10 @@ func TestURLPrefixRejectsPathsABackendWouldNormalizeOutOfScope(t *testing.T) {
 		"double-encoded dot segment":              "https://api.example.com/items/%252e%252e/admin",
 		"double-encoded separator":                "https://api.example.com/items/..%252fadmin",
 		"double-encoded backslash":                "https://api.example.com/items/..%255Cadmin",
+		"stray percent after a dot segment":       "https://api.example.com/items/%252e%252e;%25/admin",
+		"stray percent after a separator":         "https://api.example.com/items/..%252fadmin%25",
+		"malformed escape after a separator":      "https://api.example.com/items/%252e%252e%252fadmin%25zz",
+		"double-encoded tab inside a dot-dot":     "https://api.example.com/items/.%2509./admin",
 		"encoded CRLF":                            "https://api.example.com/items/x%0d%0aX-Admin:1",
 		"encoded tab inside a would-be dot-dot":   "https://api.example.com/items/.%09./admin",
 		"encoded delete character in the segment": "https://api.example.com/items/x%7f",
@@ -48,6 +52,7 @@ func TestURLPrefixRejectsPathsABackendWouldNormalizeOutOfScope(t *testing.T) {
 	for _, raw := range []string{
 		"https://api.example.com/items/a;v=1/b",
 		"https://api.example.com/items/100%25",
+		"https://api.example.com/items/100%25zz",
 		"https://api.example.com/items/a%20b",
 		"https://api.example.com/items/..x",
 	} {

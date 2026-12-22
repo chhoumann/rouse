@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rouse: wake agents on state transitions, not polls</title>
+<meta name="description" content="A self-hosted daemon that watches pull requests, workflow runs, JSON endpoints and webhooks, and wakes your coding agent only when the state changes.">
+<link rel="icon" type="image/svg+xml" href="logo.svg">
+<link rel="stylesheet" href="style.css">
+<script>try{var t=localStorage.getItem("theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+</head>
+<body>
+<svg width="0" height="0" class="defs" aria-hidden="true"><symbol id="mark" viewBox="0 0 64 64"><path class="mk-s" d="M0 44h12v12H0zM16 44h12v12H16z"/><path class="mk-e" d="M32 8h32v12H44v36H32z"/></symbol></svg>
+
+<header class="wrap nav">
+  <a class="brand" href="#top"><svg width="26" height="26" aria-hidden="true"><use href="#mark"/></svg>rouse</a>
+  <nav aria-label="Page">
+    <a href="#demo">Demo</a>
+    <a href="#how">How it works</a>
+    <a href="#start">Quickstart</a>
+    <a href="https://github.com/chhoumann/rouse">GitHub</a>
+  </nav>
+  <button type="button" class="btn small" id="theme">Dark theme</button>
+</header>
+
+<main id="top">
+<section class="hero">
+  <div class="wrap hero-in">
+    <div class="pitch">
+      <h1>Wake agents on state transitions, not polls.</h1>
+      <p class="lead">Your agent registers a watch on a pull request, a workflow run or any JSON endpoint, then ends its turn. When the state changes, rouse runs your command or posts signed JSON.</p>
+      <div class="cta"><div class="cmd"><code>go install github.com/<wbr>chhoumann/<wbr>rouse/<wbr>cmd/<wbr>rouse@latest</code><button type="button" class="copy">Copy</button></div><a class="btn" href="https://github.com/chhoumann/rouse">View on GitHub</a></div>
+    </div>
+    <div class="signal">
+      <div class="ticks" role="img" aria-label="Ten polls answer 304 Not Modified. The eleventh answers 200 and wakes the agent."><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+      <div class="edge"><b class="stem"></b><b class="arm"></b><span class="edge-code">200</span>
+        <p class="edge-note"><span class="mono">checks_state<br>pending -&gt; <em>failure</em></span><strong>Agent wakes.</strong></p>
+        <div class="edge-post"><pre><b>POST /wake</b>
+X-Rouse-Kind: substantive
+X-Rouse-Signature:
+  sha256=ee18ca05c1...c8217e34
+
+{
+  "changed": ["checks",
+              "checks_state"],
+  "state": {
+    "checks_state": <em>"failure"</em>,
+    ...
+  }, ...
+}</pre><a href="#demo">Send one yourself</a></div></div>
+    </div>
+  </div>
+</section>
+
+<section class="wrap block" id="demo">
+  <h2>Try to wake it</h2>
+  <p class="body">This runs a port of rouse's compare step in your browser. Its JSON, fingerprints and signatures match the daemon's byte for byte.</p>
+  <div class="demo">
+    <div class="tabs" role="tablist" aria-label="Scenario"></div>
+    <div class="panel" role="tabpanel" id="panel" aria-labelledby="tab-pr">
+      <div class="watchline"><code id="cmdline"></code><span id="status"></span></div>
+      <div class="acts" id="acts"></div>
+      <div class="scope" id="scope"><div class="conn" id="conn" hidden><b></b><b></b><b></b></div><div class="lane" id="lane" role="img"></div></div>
+      <div class="result" id="result">
+        <p class="verdict" id="verdict" aria-live="polite"></p>
+        <div class="frame" id="wake" tabindex="0" aria-label="Webhook request"></div>
+        <div class="sent"><span id="sent"></span><button type="button" class="copy" id="ossl">Copy openssl check</button></div>
+      </div>
+      <div class="info">
+        <dl class="counts" id="counts"></dl>
+        <table class="fields"><thead><tr><th scope="col">Field</th><th scope="col">Class</th><th scope="col">Stored value</th></tr></thead><tbody id="fields"></tbody></table>
+        <p class="fp"><span>Stored fingerprint</span><code id="fp"></code></p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="wrap block" id="why">
+  <h2>What it replaces</h2>
+  <div class="versus">
+    <div>
+      <h3>A loop in the agent's terminal</h3>
+      <pre><code>while sleep 60; do
+  gh pr checks 482 &amp;&amp; break
+done</code></pre>
+      <div class="mins busy" aria-hidden="true"></div>
+      <p>For a 30 minute build, the agent's turn stays open through 30 checks. A failing check looks the same as a pending one, so this loop never ends.</p>
+    </div>
+    <div>
+      <h3>A watch</h3>
+      <pre><code>rouse watch pr acme/service#482 \
+  --target agent --once-done
+</code></pre>
+      <div class="mins idle" aria-hidden="true"></div>
+      <p>The agent's turn ends after one command. The daemon does the checks and wakes the agent when <code>checks_state</code> moves, to success or to failure.</p>
+    </div>
+  </div>
+</section>
+
+<section class="wrap block" id="how">
+  <h2>How a poll becomes a wake, or doesn't</h2>
+  <div class="how"><div class="arch"><svg viewBox="-2 0 884 748" role="img" aria-label="Eight polls of a pull request. Six answer 304. A change to checks is stored without a wake. checks_state moves from pending to failure and causes one wake. Snapshot, event, outbox row and delivery ID commit in one SQLite transaction, and exec or webhook delivery happens after the commit.">
+<text x="0" y="34" class="" font-size="28" font-weight="680" style="font-stretch:106%">Observe</text>
+<text x="196" y="34" class="" font-size="24" font-weight="480">GitHub, JSON endpoints, signed webhooks</text>
+<rect x="0" y="62" width="880" height="1.5" class="sq"/>
+<text x="0" y="112" class="" font-size="28" font-weight="680" style="font-stretch:106%">Compare</text>
+<text x="236" y="112" class="m mut" font-size="25" text-anchor="middle" font-weight="480">304</text>
+<text x="316" y="112" class="m mut" font-size="25" text-anchor="middle" font-weight="480">304</text>
+<text x="396" y="112" class="m " font-size="25" text-anchor="middle" font-weight="700">200</text>
+<text x="476" y="112" class="m mut" font-size="25" text-anchor="middle" font-weight="480">304</text>
+<text x="556" y="112" class="m mut" font-size="25" text-anchor="middle" font-weight="480">304</text>
+<text x="636" y="112" class="m mut" font-size="25" text-anchor="middle" font-weight="480">304</text>
+<text x="716" y="112" class="m vt" font-size="25" text-anchor="middle" font-weight="700">200</text>
+<text x="796" y="112" class="m mut" font-size="25" text-anchor="middle" font-weight="480">304</text>
+<path d="M196 214H396V158H880" fill="none" stroke="var(--sq)" stroke-width="5"/>
+<text x="196" y="196" class="m" font-size="24" font-weight="650">checks</text>
+<text x="414" y="195" class="mut" font-size="24" font-weight="480">lint passes: stored, no wake</text>
+<path d="M196 320H716" fill="none" stroke="var(--sq)" stroke-width="5"/>
+<text x="196" y="302" class="m" font-size="24" font-weight="650">checks_state</text>
+<text x="696" y="302" class="m mut" font-size="24" font-weight="480" text-anchor="end">pending</text>
+<text x="738" y="301" class="m" font-size="24" font-weight="700">failure</text>
+<path d="M716 325V256H880" fill="none" stroke="var(--v)" stroke-width="12"/>
+<path d="M716 322V378" fill="none" stroke="var(--v)" stroke-width="6"/>
+<path class="v" d="M704 372h24l-12 18z"/>
+<text x="0" y="446" class="" font-size="28" font-weight="680" style="font-stretch:106%">Commit</text>
+<rect x="197.5" y="392" width="681" height="104" fill="none" stroke="var(--ink)" stroke-width="3"/>
+<text x="220" y="434" class="" font-size="24" font-weight="660">One SQLite transaction</text>
+<text x="220" y="472" class="mut" font-size="24" font-weight="480">snapshot, event, outbox row, delivery ID</text>
+<path d="M716 498V540M278 578V540H716V578" fill="none" stroke="var(--v)" stroke-width="6"/>
+<path class="v" d="M266 572h24l-12 18zM704 572h24l-12 18z"/>
+<text x="694" y="526" class="mut" font-size="24" font-weight="480" text-anchor="end">after the commit</text>
+<text x="0" y="626" class="" font-size="28" font-weight="680" style="font-stretch:106%">Deliver</text>
+<text x="278" y="626" class="m" font-size="24" font-weight="700" text-anchor="middle">exec</text>
+<text x="278" y="660" class="mut" font-size="24" font-weight="480" text-anchor="middle">your command</text>
+<text x="716" y="626" class="m" font-size="24" font-weight="700" text-anchor="middle">webhook</text>
+<text x="716" y="660" class="mut" font-size="24" font-weight="480" text-anchor="middle">signed JSON</text>
+<rect x="0" y="690" width="880" height="1.5" class="sq"/>
+<text x="0" y="730" class="" font-size="24" font-weight="680">8 polls, 1 wake.</text>
+<text x="196" y="730" class="mut" font-size="24" font-weight="480">Failures retry. Delivery is at least once.</text>
+</svg></div>
+  <div class="classes"><h3>A field's class decides who gets woken</h3>
+    <dl>
+      <dt>Substantive</dt><dd>Always wakes. <code>checks_state</code>, <code>head_sha</code>, <code>mergeable_state</code>, <code>reviews</code>, <code>state</code></dd>
+      <dt>Noisy</dt><dd>Wakes at most 3 times between substantive changes. <code>comments</code></dd>
+      <dt>Quiet</dt><dd>Stored, never wakes alone. <code>checks</code></dd>
+    </dl>
+    <p>Move any field with <code>--noisy</code> and <code>--quiet</code>.</p></div></div>
+</section>
+
+<section class="wrap block" id="kinds">
+  <h2>What you can watch</h2>
+  <dl class="kinds">
+    <div><dt><code>rouse watch pr acme/service#482</code></dt><dd>Checks pass or fail, a push, a conflict, a review, a merge or close. Comments, up to 3.</dd></div>
+    <div><dt><code>rouse watch run acme/service#9182736450</code></dt><dd>The run completes, with its conclusion.</dd></div>
+    <div><dt><code>rouse watch issue acme/service#91</code></dt><dd>State, labels or assignees change. Comments, up to 3.</dd></div>
+    <div><dt><code>rouse watch repo acme/service</code></dt><dd>Issues and pull requests open, change or close. CI on the default branch breaks or recovers.</dd></div>
+    <div><dt><code>rouse watch http https://api.example.com/health</code></dt><dd>Any field you name with <code>--field</code> changes.</dd></div>
+    <div><dt><code>POST /hooks/alerts</code></dt><dd>A signed webhook reports a new state for its subject.</dd></div>
+  </dl>
+</section>
+
+<section class="band" id="guarantees"><div class="wrap">
+  <h2>What it guarantees</h2>
+  <div class="three">
+    <div><h3>At least once</h3><p>A crash in the middle of a delivery repeats the wake. Every wake carries an <code>event_id</code>, so the receiver can drop the repeat.</p></div>
+    <div><h3>One transaction</h3><p>Snapshot, event, outbox rows and webhook delivery ID commit together in SQLite. A crash leaves all of them or none.</p></div>
+    <div><h3>Model checked</h3><p>Two TLA+ specs cover the engine, outbox, dedupe and watch lifecycle. Their invariants include <code>NoLostTransition</code>, <code>NoWakeOnUnchangedState</code> and <code>DedupWithinTTL</code>.</p></div>
+  </div>
+  <figure><table class="runs"><thead><tr><th scope="col">Config</th><th scope="col">Distinct states</th><th scope="col">Depth</th></tr></thead><tbody>
+    <tr><td>RouseCore.cfg</td><td>1,466,140</td><td>22</td></tr>
+    <tr><td>RouseBudget.cfg</td><td>585,188</td><td>17</td></tr>
+    <tr><td>RouseWatch.cfg</td><td>298,315</td><td>34</td></tr>
+    <tr><td>RouseWatchFifo.cfg</td><td>225,989</td><td>37</td></tr>
+  </tbody></table>
+  <figcaption>The last TLC run recorded in <a href="https://github.com/chhoumann/rouse/blob/main/spec/README.md">spec/README.md</a>. No error found and 0 states left on the queue in each.</figcaption></figure>
+</div></section>
+
+<section class="wrap block" id="start">
+  <h2>Quickstart</h2>
+  <ol class="steps">
+    <li><h3>Install</h3><div class="code"><div class="bar"><span>Terminal 1</span><button type="button" class="copy">Copy</button></div><pre><code>go install github.com/<wbr>chhoumann/<wbr>rouse/<wbr>cmd/<wbr>rouse@latest</code></pre></div><p>Or take a static binary for Linux or macOS from <a href="https://github.com/chhoumann/rouse/releases">Releases</a>.</p></li>
+    <li><h3>Name a target and start the daemon</h3><div class="code"><div class="bar"><span>Terminal 1</span><button type="button" class="copy">Copy</button></div><pre><code>cat &gt; rouse.yaml &lt;&lt;'EOF'
+targets:
+  log:
+    type: exec
+    command: [tee, -a, wakes.jsonl]
+EOF
+rouse serve --config rouse.yaml</code></pre></div><p>For GitHub watches, set <code>GITHUB_TOKEN</code> or sign in with <code>gh auth login</code> first. This target appends each wake to a file. Swap in the command that messages your agent.</p></li>
+    <li><h3>In another terminal, register a watch</h3><div class="code"><div class="bar"><span>Terminal 2</span><button type="button" class="copy">Copy</button></div><pre><code>rouse watch pr owner/repo#123 <span class="nb">--target log</span> <span class="nb">--once-done</span></code></pre></div><p>Give your agent <a href="https://github.com/chhoumann/rouse/blob/main/skills/rouse/SKILL.md">the rouse skill</a> and it will run this itself.</p></li>
+  </ol>
+</section>
+</main>
+
+<footer><div class="wrap foot">
+  <a class="brand" href="#top"><svg width="22" height="22" aria-hidden="true"><use href="#mark"/></svg>rouse</a>
+  <p>One static Go binary with embedded SQLite. MIT licensed.</p>
+  <nav aria-label="Project"><a href="https://github.com/chhoumann/rouse">Source</a><a href="https://github.com/chhoumann/rouse/blob/main/docs/reference.md">Reference</a><a href="https://github.com/chhoumann/rouse/tree/main/examples">Examples</a><a href="https://github.com/chhoumann/rouse/tree/main/spec">TLA+ spec</a></nav>
+</div></footer>
+<script src="engine.js"></script>
+<script src="demo.js"></script>
+</body>
+</html>

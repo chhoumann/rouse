@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/chhoumann/rouse/internal/redact"
 	"github.com/chhoumann/rouse/internal/target"
 	"github.com/chhoumann/rouse/internal/transition"
 )
@@ -263,13 +264,27 @@ type Client struct {
 func NewClient(baseURL, token, socket string) *Client {
 	if baseURL != "" {
 		base := strings.TrimRight(baseURL, "/")
-		return &Client{base: base, token: token, endpoint: base, http: &http.Client{Timeout: 30 * time.Second}}
+		return &Client{base: base, token: token, endpoint: base, http: &http.Client{Timeout: 30 * time.Second, CheckRedirect: sameHost}}
 	}
 	tr := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		var d net.Dialer
 		return d.DialContext(ctx, "unix", socket)
 	}}
 	return &Client{base: "http://rouse", endpoint: socket, http: &http.Client{Transport: tr, Timeout: 30 * time.Second}}
+}
+
+// sameHost follows a redirect only on the same host and port, or from http to
+// https there. net/http itself would carry the token to another port, a
+// subdomain or plain http, and the request body anywhere.
+func sameHost(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 { // net/http's own limit
+		return errors.New("stopped after 10 redirects")
+	}
+	from, to := via[len(via)-1].URL, req.URL
+	if to.Host != from.Host || (to.Scheme != from.Scheme && to.Scheme != "https") {
+		return fmt.Errorf("refusing a redirect to another origin: %s", redact.URL(to.String()))
+	}
+	return nil
 }
 
 type APIError struct {
@@ -414,7 +429,8 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 		if json.Unmarshal(data, &e) != nil || e.Error == "" {
 			e.Error = resp.Status
 		}
-		return &APIError{Code: resp.StatusCode, Message: e.Error}
+		// The error may quote what a polled source answered.
+		return &APIError{Code: resp.StatusCode, Message: transition.OneLine(e.Error)}
 	}
 	if out == nil || len(data) == 0 {
 		return nil

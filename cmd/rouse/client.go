@@ -313,7 +313,7 @@ func list(ctx context.Context, c *api.Client, args []string, out io.Writer) erro
 			expCell = w.ExpiresAt.UTC().Format(time.RFC3339)
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			w.ID, w.Status, w.Subject, watchTargetLabel(w.Spec), refCell, expCell, ago(w.LastPollAt), w.LastError)
+			w.ID, w.Status, w.Subject, watchTargetLabel(w.Spec), refCell, expCell, ago(w.LastPollAt), transition.OneLine(w.LastError))
 	}
 	return tw.Flush()
 }
@@ -376,7 +376,7 @@ func show(ctx context.Context, c *api.Client, args []string, out io.Writer) erro
 	fmt.Fprintf(out, "interval    %s\n", every)
 	fmt.Fprintf(out, "last_poll   %s\n", ago(w.LastPollAt))
 	if w.LastError != "" {
-		fmt.Fprintf(out, "last_error  %s\n", w.LastError)
+		fmt.Fprintf(out, "last_error  %s\n", transition.OneLine(w.LastError))
 	}
 	fmt.Fprintf(out, "created_at  %s\n", w.CreatedAt.UTC().Format(time.RFC3339))
 	return nil
@@ -577,7 +577,7 @@ func outbox(ctx context.Context, c *api.Client, args []string, out io.Writer) er
 	}
 	tw := table(out, "ID", "STATUS", "ATTEMPTS", "TARGET", "SUMMARY", "ERROR")
 	for _, r := range rows {
-		fmt.Fprintf(tw, "%d\t%s\t%d\t%s\t%s\t%s\n", r.ID, r.Status, r.Attempts, r.Target, r.Summary, firstLine(r.LastError))
+		fmt.Fprintf(tw, "%d\t%s\t%d\t%s\t%s\t%s\n", r.ID, r.Status, r.Attempts, r.Target, r.Summary, transition.OneLine(firstLine(r.LastError)))
 	}
 	return tw.Flush()
 }

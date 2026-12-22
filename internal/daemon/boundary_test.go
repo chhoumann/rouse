@@ -1,0 +1,190 @@
+package daemon
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/chhoumann/rouse/internal/api"
+	"github.com/chhoumann/rouse/internal/store"
+	"github.com/chhoumann/rouse/internal/target"
+)
+
+// Taking a prefix off the allowlist must stop the API watches that already use
+// it, the way narrowing a target's url_prefix does.
+func TestRevokedInlinePrefixStopsExistingAPIWatches(t *testing.T) {
+	ctx := context.Background()
+	var status atomic.Value
+	status.Store("a")
+	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"status":%q}`, status.Load())
+	}))
+	defer src.Close()
+	var delivered atomic.Int32
+	cb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { delivered.Add(1) }))
+	defer cb.Close()
+
+	dir := t.TempDir()
+	h := startIn(t, dir, fmt.Sprintf("inline_webhooks: {allowed_url_prefixes: [%q]}\n", cb.URL+"/public/"), quiet())
+	h.watch(api.WatchSpec{
+		Kind: "http.json", Ref: src.URL, Fields: map[string]string{"status": "status"}, Interval: "20ms",
+		Webhook: &target.WebhookSpec{URL: cb.URL + "/public/ok"},
+	})
+	status.Store("b")
+	// Stopping before the row is marked delivered would send it again.
+	eventually(t, "a callback under the allowed prefix", func() bool {
+		rows, err := h.client.Outbox(ctx, store.Delivered, 1)
+		return err == nil && len(rows) == 1
+	})
+	h.stop()
+
+	h = startIn(t, dir, "inline_webhooks: {allowed_url_prefixes: []}\n", quiet())
+	status.Store("c")
+	var row api.OutboxRow
+	eventually(t, "the callback after the revocation to be attempted", func() bool {
+		rows, err := h.client.Outbox(ctx, "", 1)
+		if err != nil || len(rows) == 0 || rows[0].ID < 2 {
+			return false
+		}
+		row = rows[0]
+		return row.LastError != "" || row.Status == store.Delivered
+	})
+	if n := delivered.Load(); n != 1 || !strings.Contains(row.LastError, "allowed_url_prefixes") {
+		t.Fatalf("a revoked inline prefix still got its callback: %d deliveries, row %+v", n, row)
+	}
+}
+
+// One endpoint with a nonsense reset time must not take down the watch list.
+func TestFarFutureTimesNeverBreakTheWatchList(t *testing.T) {
+	ctx := context.Background()
+	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.Header().Set("X-RateLimit-Reset", "1797897600000") // epoch milliseconds
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer src.Close()
+	h := start(t, "targets:\n  a: {type: exec, command: [\"true\"]}\n")
+	id := h.watchNoVerify(api.WatchSpec{Kind: "http.json", Ref: src.URL, Fields: map[string]string{"s": "s"}, Target: "a"}).ID
+	eventually(t, "the rate-limited poll", func() bool {
+		w, err := h.d.store.Watch(ctx, id)
+		return err == nil && w.LastError != ""
+	})
+	if ws, err := h.client.WatchesFiltered(ctx, api.WatchListOptions{}); err != nil || len(ws) != 1 {
+		t.Errorf("after a reset in the year 58943 the list shows %d watches (err %v), want 1", len(ws), err)
+	}
+
+	// 9999-12-31T23:59:59-01:00 is in the year 10000 in UTC, which JSON cannot carry.
+	_, err := h.client.AddWatch(ctx, api.WatchSpec{
+		Kind: "http.json", Ref: src.URL, Fields: map[string]string{"s": "s"}, Target: "a", ExpiresAt: "9999-12-31T23:59:59-01:00",
+	}, api.AddWatchOptions{NoVerify: true})
+	var apiErr *api.APIError
+	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusBadRequest {
+		t.Errorf("expires_at in the year 10000 UTC: err = %v, want 400", err)
+	}
+}
+
+// The store keeps intervals in milliseconds, so a shorter one is stored as 0
+// and the watch is due again the moment it is claimed.
+func TestIntervalBelowTheStoredResolutionIsRejected(t *testing.T) {
+	var polls atomic.Int32
+	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		polls.Add(1)
+		io.WriteString(w, `{"s":1}`)
+	}))
+	defer src.Close()
+	h := start(t, "targets:\n  a: {type: exec, command: [\"true\"]}\n")
+	_, err := h.client.AddWatch(context.Background(), api.WatchSpec{
+		Kind: "http.json", Ref: src.URL, Fields: map[string]string{"s": "s"}, Target: "a", Interval: "1ns",
+	}, api.AddWatchOptions{NoVerify: true})
+	if err == nil {
+		eventually(t, "polls", func() bool { return polls.Load() >= 20 })
+		t.Fatal("interval 1ns accepted: the watch polls its source back to back")
+	}
+}
+
+// Linux caps one argument or environment string at 128 KiB. A longer summary
+// would make every attempt to run the target fail, so a sender who controls a
+// field's text could suppress the wake.
+func TestHugeFieldStillWakesAnExecTarget(t *testing.T) {
+	h := start(t, `
+targets:
+  a: {type: exec, command: ["true", "{{.Summary}}"]}
+routes:
+  - {name: alerts, auth: {type: none}, subject: s, fields: {message: message}, targets: [a]}
+`)
+	for _, fill := range []string{"x", "y"} {
+		if code, out := h.post("/hooks/alerts", http.Header{}, `{"message":"`+strings.Repeat(fill, 200<<10)+`"}`); code != http.StatusAccepted {
+			t.Fatalf("post: %d %v", code, out)
+		}
+	}
+	var row api.OutboxRow
+	eventually(t, "the second wake to be attempted", func() bool {
+		rows, err := h.client.Outbox(context.Background(), "", 1)
+		if err != nil || len(rows) == 0 || rows[0].ID != 2 {
+			return false
+		}
+		row = rows[0]
+		return row.LastError != "" || row.Status == store.Delivered
+	})
+	if row.Status != store.Delivered {
+		t.Fatalf("a 200 KiB field suppressed the wake: %s", row.LastError)
+	}
+}
+
+type pipeListener struct {
+	conns chan net.Conn
+	done  chan struct{}
+	once  sync.Once
+}
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.done:
+		return nil, net.ErrClosed
+	}
+}
+func (l *pipeListener) Close() error   { l.once.Do(func() { close(l.done) }); return nil }
+func (l *pipeListener) Addr() net.Addr { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)} }
+
+// A client that never reads its response must not hold a connection and its
+// goroutine for as long as it likes. No credentials are needed to try.
+func TestStalledReaderIsDisconnected(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.UnixSocket = ""
+	synctest.Test(t, func(t *testing.T) {
+		d, err := New(cfg, quiet())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ln := &pipeListener{conns: make(chan net.Conn), done: make(chan struct{})}
+		d.httpLn = ln
+		ctx, cancel := context.WithCancel(context.Background())
+		served := make(chan error, 1)
+		go func() { served <- d.Serve(ctx) }()
+
+		client, server := net.Pipe()
+		ln.conns <- server
+		io.WriteString(client, "GET /healthz HTTP/1.1\r\nHost: rouse\r\n\r\n")
+		time.Sleep(time.Hour)
+		if n, err := client.Read(make([]byte, 64)); err != io.EOF {
+			t.Errorf("an hour later the server still holds the stalled connection open: read %d bytes, err %v", n, err)
+		}
+		client.Close()
+		cancel()
+		if err := <-served; err != nil {
+			t.Errorf("serve: %v", err)
+		}
+	})
+}

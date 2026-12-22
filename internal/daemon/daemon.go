@@ -238,7 +238,7 @@ func New(cfg Config, opts Options) (*Daemon, error) {
 		return nil, err
 	}
 	d.outbox = &outbox.Worker{
-		Store: d.store, Targets: d.targets, Now: d.now, Log: d.log,
+		Store: d.store, Targets: d.targets, CheckInline: d.checkInline, Now: d.now, Log: d.log,
 		BackoffBase: d.opts.BackoffBase, BackoffMax: d.opts.BackoffMax,
 	}
 	return d, nil
@@ -430,6 +430,9 @@ func parseWatchLifetime(spec api.WatchSpec, now time.Time, requireFuture bool) (
 			return time.Time{}, 0, fmt.Errorf("expires_at: want an RFC3339 timestamp, got %q", spec.ExpiresAt)
 		}
 		t = t.UTC()
+		if t.Year() > 9999 { // the last year JSON timestamps can carry
+			return time.Time{}, 0, fmt.Errorf("expires_at: %q is past the year 9999 in UTC", spec.ExpiresAt)
+		}
 		if requireFuture && !t.After(now) {
 			return time.Time{}, 0, errors.New("expires_at must be in the future")
 		}
@@ -445,6 +448,30 @@ func (d *Daemon) matchesInlineWebhookAllowlist(rawURL string) bool {
 		}
 	}
 	return false
+}
+
+// checkInline holds an API watch's inline webhook to the allowlist as it is
+// now, so taking a prefix off it also stops the watches that already use it.
+// Config watches may post anywhere, and a wake whose watch is gone still
+// delivers.
+func (d *Daemon) checkInline(ctx context.Context, watchID, rawURL string) error {
+	if d.matchesInlineWebhookAllowlist(rawURL) {
+		return nil
+	}
+	w, err := d.store.Watch(ctx, watchID)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		return nil
+	case err != nil:
+		return err
+	case w.Origin == store.OriginConfig:
+		return nil
+	}
+	return errInlineNotAllowed(rawURL)
+}
+
+func errInlineNotAllowed(rawURL string) error {
+	return fmt.Errorf("inline webhook url %q does not match any inline_webhooks.allowed_url_prefixes", redact.URL(rawURL))
 }
 
 func (d *Daemon) prepareWatch(spec *api.WatchSpec, now time.Time, isAPI bool) (store.Watch, error) {
@@ -506,7 +533,7 @@ func (d *Daemon) prepareWatch(spec *api.WatchSpec, now time.Time, isAPI bool) (s
 				if !d.matchesInlineWebhookAllowlist(spec.Webhook.URL) {
 					return store.Watch{}, &policyError{
 						code: http.StatusForbidden,
-						msg:  fmt.Sprintf("inline webhook url %q does not match any inline_webhooks.allowed_url_prefixes", redact.URL(spec.Webhook.URL)),
+						msg:  errInlineNotAllowed(spec.Webhook.URL).Error(),
 					}
 				}
 			} else {
@@ -528,8 +555,10 @@ func (d *Daemon) prepareWatch(spec *api.WatchSpec, now time.Time, isAPI bool) (s
 	}
 	interval := api.DefaultInterval
 	if spec.Interval != "" {
-		if interval, err = time.ParseDuration(spec.Interval); err != nil || interval <= 0 {
-			return store.Watch{}, fmt.Errorf("interval: want a positive duration, got %q", spec.Interval)
+		// The store keeps milliseconds, so a shorter interval would become 0 and
+		// poll back to back.
+		if interval, err = time.ParseDuration(spec.Interval); err != nil || interval < time.Millisecond {
+			return store.Watch{}, fmt.Errorf("interval: want a positive duration of at least 1ms, got %q", spec.Interval)
 		}
 	}
 	var raw json.RawMessage
@@ -754,7 +783,9 @@ func (d *Daemon) Serve(ctx context.Context) error {
 	serve := func(ln net.Listener, h http.Handler) {
 		// GitHub abandons a webhook delivery after 10 seconds, so a request
 		// still arriving after that has no sender waiting on it.
-		srv := &http.Server{Handler: h, ReadTimeout: 10 * time.Second}
+		// The rouse client gives up on a request after 30 seconds, so a response
+		// still being written after that has no reader.
+		srv := &http.Server{Handler: h, ReadTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second}
 		servers = append(servers, srv)
 		go func() {
 			if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {

@@ -23,7 +23,9 @@ import (
 type Worker struct {
 	Store   *store.Store
 	Targets map[string]*target.Target
-	Now     func() time.Time
+	// CheckInline, when set, vets an inline webhook's URL before each delivery.
+	CheckInline func(ctx context.Context, watchID, url string) error
+	Now         func() time.Time
 	// Backoff after the nth failure is BackoffBase * 2^(n-1), capped at
 	// BackoffMax, with jitter down to half.
 	BackoffBase, BackoffMax time.Duration
@@ -192,7 +194,11 @@ func (w *Worker) DeliverOne(ctx context.Context, targetName string) (bool, error
 				err = errors.New("inline webhook row missing webhook spec")
 			} else {
 				var spec target.WebhookSpec
-				if err = json.Unmarshal(last.Webhook, &spec); err == nil {
+				err = json.Unmarshal(last.Webhook, &spec)
+				if err == nil && w.CheckInline != nil {
+					err = w.CheckInline(ctx, last.WatchID, spec.URL)
+				}
+				if err == nil {
 					err = target.DeliverWebhook(ctx, spec, env)
 				}
 			}

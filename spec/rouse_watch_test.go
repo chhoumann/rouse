@@ -126,6 +126,7 @@ type watchTrace struct {
 	target   *httptest.Server
 	arrived  chan target.Envelope
 	verdict  chan int
+	gone     chan struct{} // the target saw its request cancelled
 	accepted map[int64]int // by event, as the target counts them
 
 	poll     *watchPoll
@@ -149,7 +150,7 @@ type delivery struct {
 func newWatchTrace(t *testing.T, coalesce bool) *watchTrace {
 	r := &watchTrace{
 		t: t, path: filepath.Join(t.TempDir(), "rouse.db"), coalesce: coalesce,
-		arrived: make(chan target.Envelope), verdict: make(chan int), accepted: map[int64]int{},
+		arrived: make(chan target.Envelope), verdict: make(chan int), gone: make(chan struct{}, 1), accepted: map[int64]int{},
 	}
 	r.clock.Store(time.Unix(1000, 0).UnixNano())
 	r.expires = r.now().Add(1000 * time.Hour)
@@ -166,6 +167,7 @@ func newWatchTrace(t *testing.T, coalesce bool) *watchTrace {
 		case code := <-r.verdict:
 			w.WriteHeader(code)
 		case <-req.Context().Done():
+			r.gone <- struct{}{}
 		}
 	}))
 	t.Cleanup(r.target.Close)
@@ -400,6 +402,7 @@ func (r *watchTrace) shutdown() {
 	}
 	r.inFlight.cancel()
 	must(r.t, <-r.inFlight.done)
+	<-r.gone // Until then the target could take the next delivery's verdict.
 	r.inFlight = nil
 	r.restart()
 	r.step("shutdown")

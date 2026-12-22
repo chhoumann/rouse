@@ -164,7 +164,7 @@ func TestWebhookErrorNeverQuotesPartOfASecret(t *testing.T) {
 
 // A raw secret pasted where a secret ref belongs must not reach the log.
 func TestInvalidSecretRefIsNotQuoted(t *testing.T) {
-	for _, raw := range []string{"sk-live-0123456789", "user:sk-live-0123456789"} {
+	for _, raw := range []string{"sk-live-0123456789", "user:sk-live-0123456789", "env:sk-live-0123456789", "file:sk-live-0123456789"} {
 		_, err := New("bot", Config{Type: "webhook", URL: "https://a.example.com/x", Bearer: raw})
 		if err == nil {
 			t.Fatalf("raw secret %q accepted as a ref", raw)

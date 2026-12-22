@@ -141,6 +141,19 @@ watches:
 	eventually(t, "the wake of the removed config watch", func() bool { return configured.Load() == 1 })
 }
 
+func TestExternalRefRejectsControlCharacters(t *testing.T) {
+	h := start(t, "targets:\n  a: {type: exec, command: [\"true\"]}\n")
+	for _, ref := range []string{"job\x1b", "job\x7f", "job\u009b2J"} {
+		_, err := h.client.AddWatch(context.Background(), api.WatchSpec{
+			Kind: "http.json", Ref: "http://127.0.0.1:1/x", Fields: map[string]string{"s": "s"}, Target: "a", ExternalRef: ref,
+		}, api.AddWatchOptions{NoVerify: true})
+		var apiErr *api.APIError
+		if !errors.As(err, &apiErr) || apiErr.Code != http.StatusBadRequest {
+			t.Errorf("external_ref %q: err = %v, want 400", ref, err)
+		}
+	}
+}
+
 // One endpoint with a nonsense reset time must not take down the watch list.
 func TestFarFutureTimesNeverBreakTheWatchList(t *testing.T) {
 	ctx := context.Background()

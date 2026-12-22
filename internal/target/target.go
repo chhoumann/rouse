@@ -519,7 +519,8 @@ func ExpandEnv(s string) (string, error) {
 	return out, nil
 }
 
-// errBadSecretRef does not quote the ref, which may be a raw secret.
+// errBadSecretRef does not quote the ref, which may be a raw secret, and neither
+// do the other errors for a ref that does not parse.
 var errBadSecretRef = errors.New("invalid secret ref: want env:VAR or file:/abs/path")
 
 // parseSecretRef parses a secret reference of the form "env:VAR_NAME" or
@@ -532,12 +533,12 @@ func parseSecretRef(ref string) (kind, loc string, err error) {
 	switch kind {
 	case "env":
 		if !isValidEnvName(loc) {
-			return "", "", fmt.Errorf("invalid env secret ref %q: invalid environment variable name %q", ref, loc)
+			return "", "", errors.New("invalid env secret ref: want env:VAR with a valid environment variable name")
 		}
 		return kind, loc, nil
 	case "file":
 		if loc == "" || strings.ContainsRune(loc, '\x00') || !filepath.IsAbs(loc) {
-			return "", "", fmt.Errorf("invalid file secret ref %q: want an absolute file path", ref)
+			return "", "", errors.New("invalid file secret ref: want file: and an absolute path")
 		}
 		return kind, loc, nil
 	default:

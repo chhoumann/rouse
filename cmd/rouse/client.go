@@ -233,7 +233,7 @@ func watch(ctx context.Context, c *api.Client, args []string, out io.Writer) err
 	}
 	fmt.Fprintf(out, "%s watching %s -> %s every %s", w.ID, w.Subject, watchTargetLabel(w.Spec), every)
 	if w.Ref != "" {
-		fmt.Fprintf(out, " ref=%s", w.Ref)
+		fmt.Fprintf(out, " ref=%s", transition.OneLine(w.Ref))
 	}
 	if !w.ExpiresAt.IsZero() {
 		fmt.Fprintf(out, " expires=%s", w.ExpiresAt.UTC().Format(time.RFC3339))
@@ -304,7 +304,7 @@ func list(ctx context.Context, c *api.Client, args []string, out io.Writer) erro
 	}
 	tw := table(out, "ID", "STATUS", "SUBJECT", "TARGET", "REF", "EXPIRES", "LAST POLL", "ERROR")
 	for _, w := range watches {
-		refCell := w.Ref
+		refCell := transition.OneLine(w.Ref)
 		if refCell == "" {
 			refCell = "-"
 		}
@@ -339,7 +339,7 @@ func show(ctx context.Context, c *api.Client, args []string, out io.Writer) erro
 	fmt.Fprintf(out, "subject     %s\n", w.Subject)
 	fmt.Fprintf(out, "origin      %s\n", w.Origin)
 	if w.Ref != "" {
-		fmt.Fprintf(out, "ref         %s\n", w.Ref)
+		fmt.Fprintf(out, "ref         %s\n", transition.OneLine(w.Ref))
 	}
 	if w.Spec.Target != "" {
 		fmt.Fprintf(out, "target      %s\n", w.Spec.Target)

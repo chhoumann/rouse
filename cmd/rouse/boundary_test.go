@@ -51,3 +51,30 @@ func TestRemoteErrorTextCannotDriveTheTerminal(t *testing.T) {
 		}
 	}
 }
+
+// A ref stored before the daemon refused C1 control characters must not reach
+// the terminal raw either.
+func TestStoredRefCannotDriveTheTerminal(t *testing.T) {
+	watch := api.Watch{ID: "w_1", Ref: "job\u009b2J"}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/watches" {
+			json.NewEncoder(w).Encode([]api.Watch{watch})
+			return
+		}
+		json.NewEncoder(w).Encode(watch)
+	}))
+	defer srv.Close()
+	for name, args := range map[string][]string{
+		"list":  {},
+		"show":  {"w_1"},
+		"watch": {"http", "https://example.com", "--field", "s", "--target", "a"},
+	} {
+		var out bytes.Buffer
+		if err := clientCommands[name](context.Background(), api.NewClient(srv.URL, "", ""), args, &out); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if shown := out.String(); !strings.Contains(shown, "job") || strings.Contains(shown, "\u009b") {
+			t.Errorf("%s prints the ref raw: %q", name, shown)
+		}
+	}
+}

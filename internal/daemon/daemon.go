@@ -24,6 +24,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/chhoumann/rouse/internal/api"
 	"github.com/chhoumann/rouse/internal/outbox"
@@ -500,7 +501,7 @@ func (d *Daemon) prepareWatch(spec *api.WatchSpec, now time.Time, isAPI bool) (s
 			}
 		}
 	}
-	if strings.ContainsFunc(spec.ExternalRef, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+	if strings.ContainsFunc(spec.ExternalRef, unicode.IsControl) {
 		return store.Watch{}, errors.New("external_ref must not contain control characters")
 	}
 	expiresAt, ttl, err := parseWatchLifetime(*spec, now, isAPI)

@@ -118,6 +118,38 @@ func TestWatchCannotStripOperatorHeadersAtAProxy(t *testing.T) {
 	}
 }
 
+// CGI and WSGI backends read X_Tenant and X-Tenant as one variable, so a watch
+// must not send either spelling of a header it may not set.
+func TestWatchCannotRespellAProtectedHeader(t *testing.T) {
+	t.Setenv("OP_KEY", "k")
+	tg, err := New("api", Config{Type: "webhook", URLPrefix: "https://a.example.com/items/",
+		Headers: map[string]string{"X-Tenant": "acme", "X_Region": "eu"}, SecretHeaders: map[string]string{"X-Api-Key": "env:OP_KEY"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	onTarget := func(name string) error {
+		return tg.ValidateWatchWebhook(&WebhookSpec{Target: "api", URL: "https://a.example.com/items/1", Headers: map[string]string{name: "x"}})
+	}
+	inline := func(name string) error {
+		return NormalizeAndValidateWebhookSpec(&WebhookSpec{URL: "https://a.example.com/x", Headers: map[string]string{name: "x"}}, false)
+	}
+	for _, name := range []string{"X_Tenant", "x_tenant", "X-Region", "X_Api-Key", "Idempotency_Key", "X_Rouse-Event", "Proxy_Authorization"} {
+		if onTarget(name) == nil {
+			t.Errorf("a watch may send %s through a target that protects its other spelling", name)
+		}
+	}
+	for _, name := range []string{"Idempotency_Key", "X_Rouse-Event", "Proxy_Authorization"} {
+		if inline(name) == nil {
+			t.Errorf("an inline webhook may send %s", name)
+		}
+	}
+	for _, check := range []func(string) error{onTarget, inline} {
+		if err := check("X_Trace_Id"); err != nil {
+			t.Errorf("an unprotected header with underscores is refused: %v", err)
+		}
+	}
+}
+
 // Redaction must see each secret whole: neither the read limit nor the cut to
 // a short excerpt may split one first.
 func TestWebhookErrorNeverQuotesPartOfASecret(t *testing.T) {

@@ -628,6 +628,12 @@ func isValidHeaderName(s string) bool {
 	return true
 }
 
+// foldHeader is the key a watch's header is compared by. CGI and WSGI backends
+// read "_" and "-" in a header name alike, so X_Tenant would pass for X-Tenant.
+func foldHeader(name string) string {
+	return http.CanonicalHeaderKey(strings.ReplaceAll(name, "_", "-"))
+}
+
 func hasHeaderControlChar(s string) bool {
 	return strings.ContainsAny(s, "\r\n\x00")
 }
@@ -896,7 +902,7 @@ func NormalizeAndValidateWebhookSpec(spec *WebhookSpec, resolveSecrets bool) err
 		if hasHeaderControlChar(val) {
 			return fmt.Errorf("webhook header %s: value contains control characters", name)
 		}
-		canon := http.CanonicalHeaderKey(name)
+		canon := foldHeader(name)
 		if forbiddenStaticWebhookHeaders[canon] {
 			return fmt.Errorf("webhook header %s cannot be set directly; use bearer or secret_headers with a secret ref (env:VAR or file:/abs/path)", name)
 		}
@@ -929,7 +935,7 @@ func NormalizeAndValidateWebhookSpec(spec *WebhookSpec, resolveSecrets bool) err
 		if !isValidHeaderName(name) {
 			return fmt.Errorf("webhook secret_header: invalid name %q", name)
 		}
-		canon := http.CanonicalHeaderKey(name)
+		canon := foldHeader(name)
 		if reservedRouseWebhookHeaders[canon] {
 			return fmt.Errorf("webhook secret_header %s is reserved by rouse", name)
 		}
@@ -964,7 +970,7 @@ func NormalizeAndValidateWebhookSpec(spec *WebhookSpec, resolveSecrets bool) err
 		sigHeader = "X-Rouse-Signature"
 	}
 	if spec.Secret != "" {
-		if seenHeaders[http.CanonicalHeaderKey(sigHeader)] {
+		if seenHeaders[foldHeader(sigHeader)] {
 			return fmt.Errorf("webhook header %s conflicts with signature header", sigHeader)
 		}
 		if _, _, err := parseSecretRef(spec.Secret); err != nil {
@@ -1026,7 +1032,7 @@ func (t *Target) ValidateWatchWebhook(spec *WebhookSpec) error {
 		if hasHeaderControlChar(val) {
 			return fmt.Errorf("webhook header %s: value contains control characters", name)
 		}
-		canon := http.CanonicalHeaderKey(name)
+		canon := foldHeader(name)
 		if forbiddenStaticWebhookHeaders[canon] {
 			return fmt.Errorf("webhook header %s cannot be set on a watch; configure credentials on target %q", name, t.Name)
 		}
@@ -1164,7 +1170,7 @@ type webhookTargetState struct {
 	secretRef          string
 	secretEnvVal       []byte
 	sigHeader          string
-	reservedHeaderKeys map[string]bool
+	reservedHeaderKeys map[string]bool // by foldHeader
 }
 
 func (w *webhookTargetState) resolveDelivery(rawURL, methodOverride string, watchHeaders map[string]string, bodySpec, expireBodySpec json.RawMessage, payload []byte, env Envelope) (webhookRequest, []byte, error) {
@@ -1480,6 +1486,10 @@ func webhookTarget(cfg Config) (*webhookTargetState, func(context.Context, []byt
 		reserved[canonSig] = true
 	}
 
+	folded := make(map[string]bool, len(reserved))
+	for name := range reserved {
+		folded[foldHeader(name)] = true
+	}
 	st := &webhookTargetState{
 		fixedURL:           fixedURL,
 		urlPrefix:          urlPrefix,
@@ -1490,7 +1500,7 @@ func webhookTarget(cfg Config) (*webhookTargetState, func(context.Context, []byt
 		secretRef:          cfg.Secret,
 		secretEnvVal:       secretEnvVal,
 		sigHeader:          sigHeader,
-		reservedHeaderKeys: reserved,
+		reservedHeaderKeys: folded,
 	}
 	deliver := func(ctx context.Context, payload []byte, env Envelope) error {
 		if st.fixedURL == "" {

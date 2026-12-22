@@ -115,29 +115,40 @@
   }
 
   // Lays JSON out as short members filling each line up to cols characters.
-  function layout(env, changed, cols) {
+  // In state, it marks only the values that differ from before.
+  function layout(env, cols) {
     const flat = (v) => JSON.stringify(v, null, 1).replace(/\n\s*/g, " ");
+    const isMap = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+    const same = (a, b) => b !== undefined && rouse.canonical(a) === rouse.canonical(b);
     const key = (k) => `<span class="k">${esc(JSON.stringify(k))}:</span> `;
-    function block(o, pad, top, hot) {
+    const text = (v) => esc(flat(v)).replace(/ -> /g, ' <span class="nb">-></span> ');
+    const pair = (k, v, was, diff) => {
+      if (!diff || same(v, was)) return key(k) + text(v);
+      if (isMap(v) && isMap(was)) return `${key(k)}{ ${Object.entries(v).map(([n, x]) => pair(n, x, was[n], true)).join(", ")} }`;
+      if (Array.isArray(v) && Array.isArray(was)) return `${key(k)}[ ${v.map((x) => (was.some((y) => same(x, y)) ? text(x) : `<mark>${text(x)}</mark>`)).join(", ")} ]`;
+      return `<mark>${key(k)}${text(v)}</mark>`;
+    };
+    function block(o, pad, was, diff) {
       const lines = [];
       let cur = "", len = 0;
       const flush = () => { if (cur) lines.push(pad + cur); cur = ""; len = 0; };
       Object.entries(o).forEach(([k, v], i, all) => {
-        const lit = hot || (top === "state" && changed.includes(k));
-        const comma = i < all.length - 1 ? "," : "", text = flat(v), size = k.length + 4 + text.length + comma.length;
-        if (typeof v === "object" && (k === "state" || pad.length + size > cols) && !Array.isArray(v)) {
-          flush(); lines.push(`${pad}${key(k)}{\n${block(v, pad + "  ", k, lit)}\n${pad}}${comma}`);
+        const state = pad === "  " && k === "state";
+        // A field missing from before did not move. A first observation has no before, so all of it is new.
+        const moved = diff && (pad !== "    " || !env.before || k in env.before);
+        const comma = i < all.length - 1 ? "," : "", size = k.length + 4 + flat(v).length + comma.length;
+        if (isMap(v) && (state || pad.length + size > cols)) {
+          flush(); lines.push(`${pad}${key(k)}{\n${block(v, pad + "  ", state ? env.before || {} : (was || {})[k] || {}, state || moved)}\n${pad}}${comma}`);
           return;
         }
-        const val = esc(text).replace(/ -&gt; | -> /g, ' <span class="nb">-></span> ');
         if (cur && pad.length + len + 1 + size > cols) flush();
-        cur += (cur ? " " : "") + key(k) + (lit ? `<mark>${val}</mark>` : val) + comma;
+        cur += (cur ? " " : "") + pair(k, v, (was || {})[k], moved) + comma;
         len += size + (len ? 1 : 0);
       });
       flush();
       return lines.join("\n");
     }
-    return `{\n${block(env, "  ", "")}\n}`;
+    return `{\n${block(env, "  ")}\n}`;
   }
   const pen = document.createElement("canvas").getContext("2d");
   const columns = (px) => { pen.font = `${px}px "Chivo Mono"`; return Math.floor(($("wake").clientWidth - (innerWidth > 960 ? 50 : 38)) / pen.measureText("0").width); };
@@ -188,16 +199,13 @@
     const w = $("wake"), top = w.scrollTop;
     $("ossl").disabled = !st.wake;
     $("sent").textContent = st.wake ? `Event ${st.wake.env.event_id}, delivered` : "Nothing sent";
-    if (!st.wake) { w.innerHTML = '<p class="empty"><strong>The agent is asleep.</strong></p>'; w.classList.remove("more"); return; }
+    if (!st.wake) { w.innerHTML = '<p class="empty"><strong>The agent is asleep.</strong></p>'; return; }
     const { env, body, headers } = st.wake;
     const shown = headers.filter(([k]) => (innerWidth > 960 ? /^(X-|Idem)/ : /Kind|Signature/).test(k));
-    w.innerHTML = `<pre class="wire"><b>POST /wake</b> <span class="k">HTTP/1.1</span>\n<span class="k">Host:</span> hooks.acme.dev\n${shown.map(([k, v]) => `<span class="k">${k}:</span> ${esc(v)}`).join("\n")}\n\n${layout(JSON.parse(body), env.changed || Object.keys(env.state), columns(innerWidth > 960 ? 13.5 : 12))}</pre>`;
+    w.innerHTML = `<pre class="wire"><b>POST /wake</b> <span class="k">HTTP/1.1</span>\n<span class="k">Host:</span> hooks.acme.dev\n${shown.map(([k, v]) => `<span class="k">${k}:</span> ${esc(v)}`).join("\n")}\n\n${layout(JSON.parse(body), columns(innerWidth > 960 ? 13.5 : 12))}</pre>`;
     w.scrollTop = lastNote === "wake" && moved ? 0 : top;
-    more();
     $("ossl").dataset.copy = `printf '%s' '${body}' | openssl dgst -sha256 -hmac ${SECRET}`;
   }
-  const more = () => { const w = $("wake"); w.classList.toggle("more", w.scrollHeight - w.clientHeight - w.scrollTop > 4); };
-  $("wake").addEventListener("scroll", more);
   let wide = 0;
   new ResizeObserver(() => { if (wide && wide !== $("panel").clientWidth) render(); wide = $("panel").clientWidth; }).observe($("panel"));
 

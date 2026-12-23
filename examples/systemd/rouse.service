@@ -6,8 +6,9 @@
 #   systemctl enable --now rouse
 #
 # The socket belongs to the service user. Clients on other accounts or hosts
-# use the HTTP API: set `listen:` in rouse.yaml, then ROUSE_URL and
-# ROUSE_TOKEN on the client.
+# use the HTTP API: set `listen:` and per-client `api_tokens:` (via token_file
+# or token_env) or a legacy ROUSE_TOKEN in rouse.yaml / /etc/rouse/env, then
+# set ROUSE_URL and the client's ROUSE_TOKEN on each client.
 #
 # GitHub watches need GITHUB_TOKEN=... in /etc/rouse/env. DynamicUser=yes and
 # ProtectHome=yes keep `gh auth token` from reading a user's ~/.config/gh.

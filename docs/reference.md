@@ -65,7 +65,7 @@ Watch options: `--target <name>`, `--arg k=v`, `--ref <key>`, `--ttl <duration>`
 
 By default, `rouse watch` runs an initial poll to verify the source and record the baseline, failing fast if the source cannot be read; pass `--no-verify` to skip that check and register immediately (for example when offline or targeting a not-yet-live endpoint). A watch fails when its target's command reads an `--arg` it was not given. Poll `--header` values are sent as written: only watches in the config file expand `${ENV}`, so an API client cannot send the daemon's secrets to a poll URL it picks. Every command takes `-h` or `--help`.
 
-Client commands talk to the daemon over a Unix socket (`$ROUSE_SOCKET`, default `~/.rouse/rouse.sock`). To reach a remote daemon, set `ROUSE_URL` and `ROUSE_TOKEN`. The daemon serves the API over HTTP only when the env var named by `api_token_env` (default `ROUSE_TOKEN`) is set, and every request needs `Authorization: Bearer <token>`. Exit code 2 means bad usage. Exit code 1 means the command failed.
+Client commands talk to the daemon over a Unix socket (`$ROUSE_SOCKET`, default `~/.rouse/rouse.sock`). To reach a remote daemon, set `ROUSE_URL` and `ROUSE_TOKEN` (using either a client's dedicated token from `api_tokens` or the legacy shared token). The daemon serves the API over HTTP only when `api_tokens` is configured or the env var named by `api_token_env` (default `ROUSE_TOKEN`) is set, and every request needs `Authorization: Bearer <token>`. Exit code 2 means bad usage. Exit code 1 means the command failed.
 
 [`skills/rouse/SKILL.md`](../skills/rouse/SKILL.md) teaches coding agents to register a watch and stop, instead of running `gh pr checks --watch` or a sleep loop.
 
@@ -77,7 +77,15 @@ Client commands talk to the daemon over a Unix socket (`$ROUSE_SOCKET`, default 
 listen: 127.0.0.1:7979        # TCP for /hooks/* and the token-protected API
 unix_socket: ~/.rouse/rouse.sock
 db: ~/.rouse/rouse.db
-api_token_env: ROUSE_TOKEN
+api_token_env: ROUSE_TOKEN    # optional legacy single bearer token env var
+api_tokens:                   # named, individually revocable client tokens (preferred)
+  - name: ci-runner
+    token_file: /run/credentials/rouse/ci-runner
+  - name: worker-a
+    token_env: ROUSE_TOKEN_WORKER_A
+  - name: ops-client
+    token_file: /run/credentials/rouse/ops-client
+    revoked: true
 github_api_url: https://api.github.com
 dedupe_ttl: 24h               # how long webhook delivery IDs are remembered
 retention: 30d                # how long delivered/dead outbox rows, events, retired API watches, and idle snapshots are kept (off or 0s disables)
@@ -144,6 +152,37 @@ A delivery with an ID seen within `dedupe_ttl` changes nothing. A delivery witho
 With `fold: true`, a delivery for a subject that a watch polls makes the watch poll now, and the watch reports the change. The delivery waits until that watch succeeds in a poll that started after it, and is then dropped without a trace in the route. A watch added later does not count. If the watch is unwatched, retires, is rate limited or backs off after errors before that, the route evaluates the delivery as if it had just arrived. The same goes for a delivery that arrives while the watch is rate limited or backing off, and the watch may then report the same change once it polls again. Turning `fold` off has the route evaluate its waiting deliveries at the next start, before any new one. Removing the route drops them. `rouse status` counts the deliveries that wait.
 
 Delivered and dead outbox rows, unreferenced events, retired API watches (completed or expired), dead snapshots for retired watches, and idle webhook route snapshots are pruned hourly once older than `retention` (default `30d`; accepts Go durations like `720h` or `<N>d`, and `off`, `0s`, or `0` to keep history indefinitely). Active watches, config watches, actively reminded webhook route subjects, and pending or delivering outbox rows and their events are never pruned.
+
+### HTTP API authentication (`api_tokens` and `api_token_env`)
+
+Over TCP (`listen`), `/api/v1/*` requires `Authorization: Bearer <token>`. If neither `api_tokens` nor the env var named by `api_token_env` (default `ROUSE_TOKEN`) is configured, HTTP API requests fail with `403 Forbidden`. Over the Unix socket, filesystem permissions control access.
+
+`api_tokens` defines named, individually revocable client principals:
+
+- `name` (required): unique principal identifier starting with an ASCII letter or digit and containing only ASCII letters, digits, `.`, `_`, or `-`. The name `legacy` (case-insensitive) is reserved for requests authenticated via `api_token_env`.
+- `token_file` or `token_env` (mutually exclusive, one required):
+  - `token_file`: absolute path to a regular secret file (follows symlinks, such as systemd credentials or secret-manager mounts; max 64 KiB; trailing `\r`/`\n` trimmed).
+  - `token_env`: environment variable name holding the token.
+- `revoked` (optional boolean, default `false`): keeps the principal's token digest registered as explicitly revoked so requests using it are rejected with `reason=revoked_token`.
+
+All configured tokens are validated fail-closed at startup before the database is opened: invalid or duplicate principal names, duplicate token values across named principals, unset/empty env vars, missing/non-regular/empty token files, and tokens containing whitespace or control characters prevent startup. Only SHA-256 digests are kept in memory, and incoming bearer tokens are compared in constant time across all configured digests without early exit. Raw tokens and `Authorization` header values are never included in errors, HTTP responses, or logs.
+
+**Precedence and attribution:**
+
+1. Active named principal in `api_tokens`: accepted and attributed to that principal's `name`.
+2. Revoked named principal in `api_tokens` (`revoked: true`): rejected with `401 Unauthorized` (`reason=revoked_token`, `principal=<name>`), even if the same token is also configured as the legacy token.
+3. Legacy token from `api_token_env` (when set): accepted and attributed to `principal=legacy`.
+4. Missing, malformed, duplicate `Authorization` headers, or unrecognized token: rejected with a uniform `401 Unauthorized` response (`bad or missing bearer token`) and logged with `reason=missing_token` or `reason=invalid_token`.
+
+Authenticated HTTP API requests log `api request` with `principal`, `method`, `path`, and `status`, and attach the principal to the request context.
+
+**Zero-downtime migration from a single shared token:**
+
+1. Keep `api_token_env` (e.g. `ROUSE_TOKEN`) set on the daemon while adding per-client entries under `api_tokens` in `rouse.yaml`, then restart `rouse`.
+2. Update each client's `ROUSE_TOKEN` to its dedicated token and verify `api request` logs attribute traffic to that client's `principal` rather than `legacy`.
+3. Once no `principal=legacy` traffic remains, unset the legacy token on the daemon and restart.
+
+**Revoking a single client:** set `revoked: true` on that entry (useful during dual-mode migration or to retain `revoked_token` audit attribution) or remove the entry from `api_tokens`, then restart `rouse`. Other clients continue working unaffected.
 
 ## Wake envelope
 

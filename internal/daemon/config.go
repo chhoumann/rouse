@@ -17,14 +17,17 @@ import (
 
 type Config struct {
 	// Listen is an optional TCP address for webhooks, and for the API when
-	// the token env var is set.
+	// api_tokens or the legacy token env var is configured.
 	Listen     string `json:"listen"`
 	UnixSocket string `json:"unix_socket"`
 	DB         string `json:"db"`
-	// APITokenEnv names the env var holding the bearer token for the API over
-	// HTTP. Default ROUSE_TOKEN.
-	APITokenEnv  string `json:"api_token_env"`
-	GitHubAPIURL string `json:"github_api_url"`
+	// APITokenEnv names the env var holding the legacy single bearer token for
+	// the API over HTTP. Default ROUSE_TOKEN.
+	APITokenEnv string `json:"api_token_env"`
+	// APITokens configures named, individually revocable bearer tokens for the
+	// API over HTTP. May be combined with APITokenEnv during migration.
+	APITokens    []APITokenConfig `json:"api_tokens"`
+	GitHubAPIURL string           `json:"github_api_url"`
 	// DedupeTTL is how long webhook delivery IDs are remembered. Default 24h.
 	DedupeTTL string `json:"dedupe_ttl"`
 	// Retention is how long delivered/dead outbox rows, unreferenced events,
@@ -37,6 +40,15 @@ type Config struct {
 	InlineWebhooks InlineWebhooksConfig      `json:"inline_webhooks"`
 	Routes         []RouteConfig             `json:"routes"`
 	Watches        []api.WatchSpec           `json:"watches"`
+}
+
+// APITokenConfig declares one named API client principal and its token source.
+// Exactly one of TokenEnv or TokenFile must be set.
+type APITokenConfig struct {
+	Name      string `json:"name"`
+	TokenEnv  string `json:"token_env,omitempty"`
+	TokenFile string `json:"token_file,omitempty"`
+	Revoked   bool   `json:"revoked,omitempty"`
 }
 
 // InlineWebhooksConfig controls whether API watches without a named webhook

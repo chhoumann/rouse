@@ -539,6 +539,19 @@ targets:
 			t.Fatalf("logs leaked legacy token")
 		}
 	})
+
+	t.Run("legacy token with leading space fails closed at startup", func(t *testing.T) {
+		const secret = " leading-space-legacy-secret"
+		t.Setenv("ROUSE_TOKEN", secret)
+		d, err := New(testConfig(t), quiet())
+		if err == nil {
+			d.Close()
+			t.Fatalf("New accepted legacy token with leading space")
+		}
+		if strings.Contains(err.Error(), "leading-space-legacy-secret") {
+			t.Errorf("startup error leaked legacy token: %v", err)
+		}
+	})
 }
 
 func TestAllRevokedRegistryStillEnforces401Not403(t *testing.T) {
@@ -900,9 +913,6 @@ func TestAuthHeaderEdgeCasesAndZeroSecretLeakage(t *testing.T) {
 	defer d.Close()
 
 	// Verify registry stores digests only, not raw tokens.
-	if fmt.Sprintf("%+v", d.tokens) == "" {
-		t.Fatal("unexpected empty registry string")
-	}
 	regDump := fmt.Sprintf("%#v", d.tokens)
 	for _, secret := range []string{shortTok, longTok, revokedTok} {
 		if strings.Contains(regDump, secret) {
@@ -932,9 +942,12 @@ func TestAuthHeaderEdgeCasesAndZeroSecretLeakage(t *testing.T) {
 		{"mixed case bearer scheme", []string{"bEaReR " + longTok}, http.StatusOK, "", "long-client"},
 		{"multiple separator spaces", []string{"Bearer   " + longTok}, http.StatusOK, "", "long-client"},
 		{"lowercase bearer with multiple spaces", []string{"bearer   " + longTok}, http.StatusOK, "", "long-client"},
-		{"trailing space padding", []string{"Bearer " + longTok + " "}, http.StatusUnauthorized, authReasonInvalid, ""},
+		// Direct Handler.ServeHTTP tests: unlike HTTP/1.1 wire parsing (where
+		// net/http trims surrounding OWS per RFC 9110 §5.5), direct calls pass
+		// header values verbatim, and trailing whitespace must not match.
+		{"direct handler trailing space", []string{"Bearer " + longTok + " "}, http.StatusUnauthorized, authReasonInvalid, ""},
 		{"leading tab padding", []string{"Bearer \t" + longTok}, http.StatusUnauthorized, authReasonInvalid, ""},
-		{"trailing tab padding", []string{"Bearer " + longTok + "\t"}, http.StatusUnauthorized, authReasonInvalid, ""},
+		{"direct handler trailing tab", []string{"Bearer " + longTok + "\t"}, http.StatusUnauthorized, authReasonInvalid, ""},
 		{"wrong token", []string{"Bearer " + wrongTok}, http.StatusUnauthorized, authReasonInvalid, ""},
 		{"duplicate headers even with valid first", []string{"Bearer " + longTok, "Bearer " + shortTok}, http.StatusUnauthorized, authReasonInvalid, ""},
 		{"duplicate headers with bad first", []string{"Bearer " + wrongTok, "Bearer " + longTok}, http.StatusUnauthorized, authReasonInvalid, ""},
@@ -996,4 +1009,31 @@ func TestAuthHeaderEdgeCasesAndZeroSecretLeakage(t *testing.T) {
 			}
 		})
 	}
+
+	// Over HTTP/1.1, net/http trims surrounding OWS on header field values per
+	// RFC 9110 §5.5, while non-OWS whitespace between Bearer and the token stays rejected.
+	t.Run("http wire trims surrounding OWS", func(t *testing.T) {
+		srv := httptest.NewServer(h)
+		defer srv.Close()
+		for _, tc := range []struct {
+			name     string
+			auth     string
+			wantCode int
+		}{
+			{"trailing OWS space", "Bearer " + longTok + " ", http.StatusOK},
+			{"trailing OWS tab", "Bearer " + longTok + "\t", http.StatusOK},
+			{"internal tab still rejected", "Bearer \t" + longTok, http.StatusUnauthorized},
+		} {
+			req, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/v1/status", nil)
+			req.Header.Set("Authorization", tc.auth)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != tc.wantCode {
+				t.Errorf("%s: wire status = %d, want %d", tc.name, resp.StatusCode, tc.wantCode)
+			}
+		}
+	})
 }

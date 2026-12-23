@@ -155,7 +155,7 @@ Delivered and dead outbox rows, unreferenced events, retired API watches (comple
 
 ### HTTP API authentication (`api_tokens` and `api_token_env`)
 
-Over TCP (`listen`), `/api/v1/*` requires `Authorization: Bearer <token>` (case-insensitive `Bearer` scheme followed by one or more ASCII spaces and the token). `api_token_env` (default `ROUSE_TOKEN`) is optional when `api_tokens` is configured; if neither `api_tokens` nor the env var named by `api_token_env` is set, HTTP API requests fail with `403 Forbidden`. Over the Unix socket, filesystem permissions control access.
+Over TCP (`listen`), `/api/v1/*` requires `Authorization: Bearer <token>` (case-insensitive `Bearer` scheme followed by one or more ASCII spaces per RFC 9110 / RFC 6750). Because `1*SP` separator parsing consumes all ASCII spaces between `Bearer` and the credential, Bearer tokens cannot begin with an ASCII space; a legacy `api_token_env` value with a leading space is rejected at startup (trim or rotate it before upgrading). `api_token_env` (default `ROUSE_TOKEN`) is optional when `api_tokens` is configured; if neither `api_tokens` nor the env var named by `api_token_env` is set, HTTP API requests fail with `403 Forbidden`. Over the Unix socket, filesystem permissions control access.
 
 `api_tokens` defines named, individually revocable client principals:
 

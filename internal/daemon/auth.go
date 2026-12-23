@@ -71,8 +71,13 @@ func newTokenRegistry(legacyEnv string, configured []APITokenConfig) (*tokenRegi
 	}
 
 	// Preserve backward-compatible lookup for the legacy api_token_env path
-	// (including non-POSIX env names and legacy token values containing spaces).
+	// (including non-POSIX env names and legacy token values containing internal
+	// spaces). Reject tokens starting with an ASCII space because RFC 9110 /
+	// RFC 6750 1*SP separator parsing makes them unreachable over Bearer auth.
 	if raw := os.Getenv(legacyEnv); raw != "" {
+		if raw[0] == ' ' {
+			return nil, fmt.Errorf("api_token_env $%s: legacy token must not start with a space", legacyEnv)
+		}
 		rawBytes := []byte(raw)
 		reg.legacyHash = sha256.Sum256(rawBytes)
 		reg.hasLegacy = true

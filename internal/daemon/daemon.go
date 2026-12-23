@@ -69,7 +69,7 @@ type Daemon struct {
 	fetcher               *source.Fetcher
 	github                *source.GitHub
 	kinds                 map[string]Kind
-	token                 string
+	tokens                *tokenRegistry
 	dedupeTTL             time.Duration
 	retention             time.Duration
 	started               time.Time
@@ -154,12 +154,16 @@ func New(cfg Config, opts Options) (*Daemon, error) {
 	if cfg.GitHubAPIURL == "" {
 		cfg.GitHubAPIURL = "https://api.github.com"
 	}
+	tokens, err := newTokenRegistry(cfg.APITokenEnv, cfg.APITokens)
+	if err != nil {
+		return nil, err
+	}
 	d := &Daemon{
 		cfg: cfg, opts: opts, log: opts.Log, now: opts.Now,
 		targets:       map[string]*target.Target{},
 		routes:        map[string]*route{},
 		configHeaders: map[string]map[string]string{},
-		token:         os.Getenv(cfg.APITokenEnv),
+		tokens:        tokens,
 		dedupeTTL:     defaultDedupeTTL,
 		retention:     defaultRetention,
 		pollWake:      make(chan struct{}, 1),
@@ -764,7 +768,7 @@ func (d *Daemon) Serve(ctx context.Context) error {
 		}()
 	}
 	d.log.Info("rouse serving", "version", d.opts.Version, "db", d.cfg.DB, "socket", d.cfg.UnixSocket, "listen", d.HTTPAddr(),
-		"targets", len(d.targets), "routes", len(d.routes))
+		"targets", len(d.targets), "routes", len(d.routes), "api_tokens", len(d.tokens.entries))
 
 	var err error
 	select {

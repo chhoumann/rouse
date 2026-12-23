@@ -1,13 +1,11 @@
 package daemon
 
 import (
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/chhoumann/rouse/internal/api"
@@ -48,17 +46,54 @@ func (d *Daemon) handler(tcp bool) http.Handler {
 
 func (d *Daemon) requireToken(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if d.token == "" {
-			writeError(w, http.StatusForbidden, fmt.Errorf("the API over HTTP is off: set $%s on the daemon", d.cfg.APITokenEnv))
+		if !d.tokens.configured() {
+			d.log.Warn("api auth rejected", "reason", authReasonAPIDisabled, "method", r.Method, "path", r.URL.Path)
+			writeError(w, http.StatusForbidden, fmt.Errorf("the API over HTTP is off: configure api_tokens or set $%s on the daemon", d.cfg.APITokenEnv))
 			return
 		}
-		got, found := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if !found || subtle.ConstantTimeCompare([]byte(got), []byte(d.token)) != 1 {
+		res := d.tokens.authenticate(r.Header.Values("Authorization"))
+		if !res.ok {
+			if res.principal != "" {
+				d.log.Warn("api auth rejected", "reason", res.reason, "principal", res.principal, "method", r.Method, "path", r.URL.Path)
+			} else {
+				d.log.Warn("api auth rejected", "reason", res.reason, "method", r.Method, "path", r.URL.Path)
+			}
 			writeError(w, http.StatusUnauthorized, errors.New("bad or missing bearer token"))
 			return
 		}
-		next.ServeHTTP(w, r)
+		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
+		req := r.WithContext(withPrincipal(r.Context(), res.principal))
+		defer func() {
+			d.log.Info("api request", "principal", res.principal, "method", r.Method, "path", r.URL.Path, "status", sw.status)
+		}()
+		next.ServeHTTP(sw, req)
 	})
+}
+
+type statusWriter struct {
+	http.ResponseWriter
+	status      int
+	wroteHeader bool
+}
+
+func (w *statusWriter) WriteHeader(code int) {
+	if !w.wroteHeader {
+		w.status = code
+		w.wroteHeader = true
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.status = http.StatusOK
+		w.wroteHeader = true
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *statusWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
 
 func (d *Daemon) hook(w http.ResponseWriter, r *http.Request) {

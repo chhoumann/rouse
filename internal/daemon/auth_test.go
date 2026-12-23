@@ -37,10 +37,20 @@ func (b *lockedBuffer) String() string {
 	return b.buf.String()
 }
 
-func (b *lockedBuffer) Reset() {
+func (b *lockedBuffer) Len() int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.buf.Reset()
+	return b.buf.Len()
+}
+
+func (b *lockedBuffer) SliceFrom(offset int) string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	s := b.buf.String()
+	if offset >= len(s) {
+		return ""
+	}
+	return s[offset:]
 }
 
 func parseLogRecords(t *testing.T, raw string) []map[string]any {
@@ -157,7 +167,7 @@ api_tokens:
 	}
 
 	for _, tc := range clients {
-		logs.Reset()
+		off := logs.Len()
 		c := api.NewClient(h.base, tc.token, "")
 		w, err := c.AddWatch(ctx, api.WatchSpec{
 			Kind: "http.json", Ref: "http://127.0.0.1:1/x", Fields: map[string]string{"s": "s"}, Target: "a",
@@ -165,17 +175,17 @@ api_tokens:
 		if err != nil {
 			t.Fatalf("principal %s AddWatch: %v", tc.principal, err)
 		}
-		records := parseLogRecords(t, logs.String())
+		records := parseLogRecords(t, logs.SliceFrom(off))
 		rec := findLogRecord(records, "api request")
 		if rec == nil || rec["principal"] != tc.principal || rec["method"] != http.MethodPost || rec["path"] != "/api/v1/watches" || rec["status"] != float64(http.StatusCreated) {
 			t.Fatalf("principal %s log record = %+v", tc.principal, rec)
 		}
 
-		logs.Reset()
+		off = logs.Len()
 		if err := c.DeleteWatch(ctx, w.ID); err != nil {
 			t.Fatalf("principal %s DeleteWatch: %v", tc.principal, err)
 		}
-		records = parseLogRecords(t, logs.String())
+		records = parseLogRecords(t, logs.SliceFrom(off))
 		rec = findLogRecord(records, "api request")
 		if rec == nil || rec["principal"] != tc.principal || rec["method"] != http.MethodDelete || rec["status"] != float64(http.StatusNoContent) {
 			t.Fatalf("principal %s delete log record = %+v", tc.principal, rec)
@@ -200,8 +210,13 @@ api_tokens:
 		}
 	}
 
-	// No raw tokens in any daemon logs.
+	// Inspect the full cumulative log buffer across startup and every API call.
 	allLogs := logs.String()
+	for _, principal := range []string{"ci-runner", "worker-a", "ops.client_1"} {
+		if !strings.Contains(allLogs, `"principal":"`+principal+`"`) {
+			t.Fatalf("cumulative daemon logs missing principal %q", principal)
+		}
+	}
 	for _, secret := range []string{ciToken, workerToken, opsToken} {
 		if strings.Contains(allLogs, secret) {
 			t.Fatalf("daemon logs leaked token %q", secret)
@@ -270,7 +285,7 @@ api_tokens:
 		t.Fatalf("active worker-a failed: %v", err)
 	}
 
-	logs.Reset()
+	off := logs.Len()
 	req, _ := http.NewRequest(http.MethodGet, h.base+"/api/v1/status", nil)
 	req.Header.Set("Authorization", "Bearer "+tokB)
 	resp, err := http.DefaultClient.Do(req)
@@ -288,17 +303,13 @@ api_tokens:
 			t.Fatalf("401 response leaked %q: %s", forbidden, body)
 		}
 	}
-	rec := findLogRecord(parseLogRecords(t, logs.String()), "api auth rejected")
+	rec := findLogRecord(parseLogRecords(t, logs.SliceFrom(off)), "api auth rejected")
 	if rec == nil || rec["reason"] != authReasonRevoked || rec["principal"] != "worker-b" {
 		t.Fatalf("revoked log record = %+v, want reason=revoked_token principal=worker-b", rec)
-	}
-	if strings.Contains(logs.String(), tokB) {
-		t.Fatalf("logs leaked revoked token")
 	}
 	h.stop()
 
 	// Step 2: remove worker-b from config entirely; worker-b stays rejected and worker-a works.
-	logs.Reset()
 	h = startIn(t, dir, fmt.Sprintf(`
 targets:
   a: {type: exec, command: ["true"]}
@@ -311,22 +322,27 @@ api_tokens:
 		t.Fatalf("worker-a after worker-b removal failed: %v", err)
 	}
 
-	logs.Reset()
+	off = logs.Len()
 	_, err = api.NewClient(h.base, tokB, "").Status(ctx)
 	var apiErr *api.APIError
 	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusUnauthorized {
 		t.Fatalf("removed worker-b err = %v, want 401", err)
 	}
-	rec = findLogRecord(parseLogRecords(t, logs.String()), "api auth rejected")
+	rec = findLogRecord(parseLogRecords(t, logs.SliceFrom(off)), "api auth rejected")
 	if rec == nil || rec["reason"] != authReasonInvalid {
 		t.Fatalf("removed token log record = %+v, want reason=invalid_token", rec)
 	}
 	if _, hasPrincipal := rec["principal"]; hasPrincipal {
 		t.Fatalf("unknown/removed token log should not include principal: %+v", rec)
 	}
+	for _, secret := range []string{tokA, tokB} {
+		if strings.Contains(logs.String(), secret) {
+			t.Fatalf("cumulative logs leaked token %q", secret)
+		}
+	}
 }
 
-func TestDualModeZeroDowntimeMigrationAndRevocationPrecedence(t *testing.T) {
+func TestDualModePhasedMigrationAndRevocationPrecedence(t *testing.T) {
 	dir := t.TempDir()
 
 	legacyTok := "tok_legacy_shared_aaaa1111"
@@ -350,20 +366,20 @@ api_tokens:
 `, namedFile), opts)
 
 	// Named client authenticates as ci-runner.
-	logs.Reset()
+	off := logs.Len()
 	if _, err := api.NewClient(h.base, namedTok, "").Status(ctx); err != nil {
 		t.Fatalf("named client in dual-mode failed: %v", err)
 	}
-	if rec := findLogRecord(parseLogRecords(t, logs.String()), "api request"); rec == nil || rec["principal"] != "ci-runner" {
+	if rec := findLogRecord(parseLogRecords(t, logs.SliceFrom(off)), "api request"); rec == nil || rec["principal"] != "ci-runner" {
 		t.Fatalf("named client log = %+v, want principal=ci-runner", rec)
 	}
 
 	// Legacy client still works and attributes distinctly as legacy.
-	logs.Reset()
+	off = logs.Len()
 	if _, err := api.NewClient(h.base, legacyTok, "").Status(ctx); err != nil {
 		t.Fatalf("legacy client in dual-mode failed: %v", err)
 	}
-	if rec := findLogRecord(parseLogRecords(t, logs.String()), "api request"); rec == nil || rec["principal"] != LegacyPrincipal {
+	if rec := findLogRecord(parseLogRecords(t, logs.SliceFrom(off)), "api request"); rec == nil || rec["principal"] != LegacyPrincipal {
 		t.Fatalf("legacy client log = %+v, want principal=%s", rec, LegacyPrincipal)
 	}
 	h.stop()
@@ -376,11 +392,11 @@ api_tokens:
   - name: migrated-client
     token_file: %q
 `, legacyCopyFile), opts)
-	logs.Reset()
+	off = logs.Len()
 	if _, err := api.NewClient(h.base, legacyTok, "").Status(ctx); err != nil {
 		t.Fatalf("active named token matching legacy failed: %v", err)
 	}
-	if rec := findLogRecord(parseLogRecords(t, logs.String()), "api request"); rec == nil || rec["principal"] != "migrated-client" {
+	if rec := findLogRecord(parseLogRecords(t, logs.SliceFrom(off)), "api request"); rec == nil || rec["principal"] != "migrated-client" {
 		t.Fatalf("named-matching-legacy log = %+v, want principal=migrated-client", rec)
 	}
 	h.stop()
@@ -397,13 +413,13 @@ api_tokens:
     revoked: true
 `, namedFile, legacyCopyFile), opts)
 
-	logs.Reset()
+	off = logs.Len()
 	_, err := api.NewClient(h.base, legacyTok, "").Status(ctx)
 	var apiErr *api.APIError
 	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusUnauthorized {
 		t.Fatalf("revoked token matching legacy err = %v, want 401", err)
 	}
-	if rec := findLogRecord(parseLogRecords(t, logs.String()), "api auth rejected"); rec == nil || rec["reason"] != authReasonRevoked || rec["principal"] != "compromised-client" {
+	if rec := findLogRecord(parseLogRecords(t, logs.SliceFrom(off)), "api auth rejected"); rec == nil || rec["reason"] != authReasonRevoked || rec["principal"] != "compromised-client" {
 		t.Fatalf("revoked-matching-legacy log = %+v, want reason=revoked_token principal=compromised-client", rec)
 	}
 	// Active named client still works.
@@ -425,39 +441,104 @@ api_tokens:
 	if _, err := api.NewClient(h.base, namedTok, "").Status(ctx); err != nil {
 		t.Fatalf("ci-runner after removing legacy failed: %v", err)
 	}
-	logs.Reset()
+	off = logs.Len()
 	_, err = api.NewClient(h.base, legacyTok, "").Status(ctx)
 	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusUnauthorized {
 		t.Fatalf("removed legacy token err = %v, want 401", err)
 	}
-	if rec := findLogRecord(parseLogRecords(t, logs.String()), "api auth rejected"); rec == nil || rec["reason"] != authReasonInvalid {
+	if rec := findLogRecord(parseLogRecords(t, logs.SliceFrom(off)), "api auth rejected"); rec == nil || rec["reason"] != authReasonInvalid {
 		t.Fatalf("removed legacy token log = %+v, want reason=invalid_token", rec)
+	}
+	for _, secret := range []string{legacyTok, namedTok} {
+		if strings.Contains(logs.String(), secret) {
+			t.Fatalf("cumulative logs leaked token %q", secret)
+		}
 	}
 }
 
-func TestLegacySingleTokenModeUnchangedAndCustomAPITokenEnv(t *testing.T) {
-	t.Setenv("ROUSE_TOKEN", "")
-	t.Setenv("CUSTOM_ROUSE_TOKEN", "custom-legacy-token-9876")
-	var logs lockedBuffer
-	opts := quiet()
-	opts.Log = slog.New(slog.NewJSONHandler(&logs, nil))
+func TestLegacySingleTokenModeBackwardCompatibility(t *testing.T) {
+	t.Run("custom api_token_env", func(t *testing.T) {
+		t.Setenv("ROUSE_TOKEN", "")
+		t.Setenv("CUSTOM_ROUSE_TOKEN", "custom-legacy-token-9876")
+		var logs lockedBuffer
+		opts := quiet()
+		opts.Log = slog.New(slog.NewJSONHandler(&logs, nil))
 
-	h := startIn(t, t.TempDir(), `
+		h := startIn(t, t.TempDir(), `
 api_token_env: CUSTOM_ROUSE_TOKEN
 targets:
   a: {type: exec, command: ["true"]}
 `, opts)
 
-	if _, err := api.NewClient(h.base, "custom-legacy-token-9876", "").Status(context.Background()); err != nil {
-		t.Fatalf("custom api_token_env failed: %v", err)
-	}
-	rec := findLogRecord(parseLogRecords(t, logs.String()), "api request")
-	if rec == nil || rec["principal"] != LegacyPrincipal {
-		t.Fatalf("custom legacy log = %+v, want principal=%s", rec, LegacyPrincipal)
-	}
-	if strings.Contains(logs.String(), "custom-legacy-token-9876") {
-		t.Fatalf("logs leaked legacy token")
-	}
+		if _, err := api.NewClient(h.base, "custom-legacy-token-9876", "").Status(context.Background()); err != nil {
+			t.Fatalf("custom api_token_env failed: %v", err)
+		}
+		rec := findLogRecord(parseLogRecords(t, logs.String()), "api request")
+		if rec == nil || rec["principal"] != LegacyPrincipal {
+			t.Fatalf("custom legacy log = %+v, want principal=%s", rec, LegacyPrincipal)
+		}
+		if strings.Contains(logs.String(), "custom-legacy-token-9876") {
+			t.Fatalf("logs leaked legacy token")
+		}
+	})
+
+	t.Run("hyphenated api_token_env", func(t *testing.T) {
+		t.Setenv("ROUSE_TOKEN", "")
+		t.Setenv("API-TOKEN", "hyphenated-env-legacy-token")
+		var logs lockedBuffer
+		opts := quiet()
+		opts.Log = slog.New(slog.NewJSONHandler(&logs, nil))
+
+		h := startIn(t, t.TempDir(), `
+api_token_env: API-TOKEN
+targets:
+  a: {type: exec, command: ["true"]}
+`, opts)
+
+		if _, err := api.NewClient(h.base, "hyphenated-env-legacy-token", "").Status(context.Background()); err != nil {
+			t.Fatalf("hyphenated api_token_env failed: %v", err)
+		}
+		rec := findLogRecord(parseLogRecords(t, logs.String()), "api request")
+		if rec == nil || rec["principal"] != LegacyPrincipal {
+			t.Fatalf("hyphenated legacy log = %+v, want principal=%s", rec, LegacyPrincipal)
+		}
+		if strings.Contains(logs.String(), "hyphenated-env-legacy-token") {
+			t.Fatalf("logs leaked legacy token")
+		}
+	})
+
+	t.Run("legacy token with internal space", func(t *testing.T) {
+		t.Setenv("ROUSE_TOKEN", "test legacy")
+		var logs lockedBuffer
+		opts := quiet()
+		opts.Log = slog.New(slog.NewJSONHandler(&logs, nil))
+
+		h := startIn(t, t.TempDir(), `
+targets:
+  a: {type: exec, command: ["true"]}
+`, opts)
+
+		for _, auth := range []string{"Bearer test legacy", "bearer   test legacy"} {
+			off := logs.Len()
+			req, _ := http.NewRequest(http.MethodGet, h.base+"/api/v1/status", nil)
+			req.Header.Set("Authorization", auth)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("Authorization %q: got %d, want 200", auth, resp.StatusCode)
+			}
+			rec := findLogRecord(parseLogRecords(t, logs.SliceFrom(off)), "api request")
+			if rec == nil || rec["principal"] != LegacyPrincipal {
+				t.Fatalf("legacy space token log = %+v, want principal=%s", rec, LegacyPrincipal)
+			}
+		}
+		if strings.Contains(logs.String(), "test legacy") {
+			t.Fatalf("logs leaked legacy token")
+		}
+	})
 }
 
 func TestAllRevokedRegistryStillEnforces401Not403(t *testing.T) {
@@ -486,7 +567,7 @@ api_tokens:
 		{"other token", "Bearer tok_some_other_6666", authReasonInvalid, ""},
 		{"missing header", "", authReasonMissing, ""},
 	} {
-		logs.Reset()
+		off := logs.Len()
 		req, _ := http.NewRequest(http.MethodGet, h.base+"/api/v1/status", nil)
 		if tc.auth != "" {
 			req.Header.Set("Authorization", tc.auth)
@@ -499,7 +580,7 @@ api_tokens:
 		if resp.StatusCode != http.StatusUnauthorized {
 			t.Errorf("%s: got %d, want 401", tc.name, resp.StatusCode)
 		}
-		rec := findLogRecord(parseLogRecords(t, logs.String()), "api auth rejected")
+		rec := findLogRecord(parseLogRecords(t, logs.SliceFrom(off)), "api auth rejected")
 		if rec == nil || rec["reason"] != tc.wantReason {
 			t.Errorf("%s: log = %+v, want reason=%s", tc.name, rec, tc.wantReason)
 		}
@@ -548,11 +629,9 @@ func TestAPITokenValidationFailClosedAndNoSecretLeakage(t *testing.T) {
 	pastedSecret := "sk-live-do-not-leak-9876543210"
 
 	cases := []struct {
-		name      string
-		legacyEnv string
-		legacyVal string
-		tokens    []APITokenConfig
-		noLeak    []string
+		name   string
+		tokens []APITokenConfig
+		noLeak []string
 	}{
 		{
 			name:   "empty principal name",
@@ -736,33 +815,11 @@ func TestAPITokenValidationFailClosedAndNoSecretLeakage(t *testing.T) {
 			tokens: []APITokenConfig{{Name: "worker-a", TokenFile: fileTooLarge}},
 			noLeak: []string{strings.Repeat("a", 32)},
 		},
-		{
-			name:      "invalid api_token_env with raw secret",
-			legacyEnv: pastedSecret,
-			noLeak:    []string{pastedSecret},
-		},
-		{
-			name:      "whitespace-only legacy token",
-			legacyEnv: "LEGACY_BAD_ENV",
-			legacyVal: "   \t  ",
-		},
-		{
-			name:      "control char in legacy token",
-			legacyEnv: "LEGACY_BAD_ENV",
-			legacyVal: "legacy_secret_bad\nline2",
-			noLeak:    []string{"legacy_secret_bad"},
-		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.legacyVal != "" {
-				t.Setenv(tc.legacyEnv, tc.legacyVal)
-			}
 			cfg := testConfig(t)
-			if tc.legacyEnv != "" {
-				cfg.APITokenEnv = tc.legacyEnv
-			}
 			cfg.APITokens = tc.tokens
 			d, err := New(cfg, quiet())
 			if err == nil {
@@ -865,11 +922,16 @@ func TestAuthHeaderEdgeCasesAndZeroSecretLeakage(t *testing.T) {
 		{"empty header", []string{""}, http.StatusUnauthorized, authReasonMissing, ""},
 		{"whitespace-only header", []string{"   "}, http.StatusUnauthorized, authReasonMissing, ""},
 		{"empty bearer value", []string{"Bearer "}, http.StatusUnauthorized, authReasonMissing, ""},
+		{"bearer followed by spaces only", []string{"Bearer   "}, http.StatusUnauthorized, authReasonMissing, ""},
 		{"bearer without space", []string{"Bearer"}, http.StatusUnauthorized, authReasonInvalid, ""},
+		{"bearer with tab separator", []string{"Bearer\t" + longTok}, http.StatusUnauthorized, authReasonInvalid, ""},
 		{"raw token without prefix", []string{longTok}, http.StatusUnauthorized, authReasonInvalid, ""},
 		{"wrong scheme", []string{"Basic dXNlcjpwYXNz"}, http.StatusUnauthorized, authReasonInvalid, ""},
-		{"lowercase bearer scheme", []string{"bearer " + longTok}, http.StatusUnauthorized, authReasonInvalid, ""},
-		{"leading space padding", []string{"Bearer  " + longTok}, http.StatusUnauthorized, authReasonInvalid, ""},
+		{"lowercase bearer scheme", []string{"bearer " + longTok}, http.StatusOK, "", "long-client"},
+		{"uppercase bearer scheme", []string{"BEARER " + longTok}, http.StatusOK, "", "long-client"},
+		{"mixed case bearer scheme", []string{"bEaReR " + longTok}, http.StatusOK, "", "long-client"},
+		{"multiple separator spaces", []string{"Bearer   " + longTok}, http.StatusOK, "", "long-client"},
+		{"lowercase bearer with multiple spaces", []string{"bearer   " + longTok}, http.StatusOK, "", "long-client"},
 		{"trailing space padding", []string{"Bearer " + longTok + " "}, http.StatusUnauthorized, authReasonInvalid, ""},
 		{"leading tab padding", []string{"Bearer \t" + longTok}, http.StatusUnauthorized, authReasonInvalid, ""},
 		{"trailing tab padding", []string{"Bearer " + longTok + "\t"}, http.StatusUnauthorized, authReasonInvalid, ""},
@@ -883,7 +945,7 @@ func TestAuthHeaderEdgeCasesAndZeroSecretLeakage(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			logs.Reset()
+			off := logs.Len()
 			req, _ := http.NewRequest(http.MethodGet, "/api/v1/status?secret_query=do_not_log_query_param", nil)
 			for _, hv := range tc.headers {
 				req.Header.Add("Authorization", hv)
@@ -894,7 +956,7 @@ func TestAuthHeaderEdgeCasesAndZeroSecretLeakage(t *testing.T) {
 				t.Fatalf("status = %d, want %d (body: %s)", rec.Code, tc.wantCode, rec.Body.String())
 			}
 
-			logOut := logs.String()
+			logOut := logs.SliceFrom(off)
 			bodyOut := rec.Body.String()
 
 			// Neither logs nor HTTP bodies may ever leak tokens, Authorization headers, or query params.

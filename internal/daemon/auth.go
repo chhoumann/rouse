@@ -52,7 +52,7 @@ type tokenEntry struct {
 }
 
 // tokenRegistry authenticates HTTP API bearer tokens against fixed-length
-// SHA-256 digests so raw tokens are not retained in memory.
+// SHA-256 digests so the daemon's in-memory registry does not retain raw tokens.
 type tokenRegistry struct {
 	entries    []tokenEntry
 	hasLegacy  bool
@@ -66,25 +66,17 @@ type authResult struct {
 }
 
 func newTokenRegistry(legacyEnv string, configured []APITokenConfig) (*tokenRegistry, error) {
-	if !isValidEnvName(legacyEnv) {
-		return nil, errors.New("invalid api_token_env: want a valid environment variable name")
-	}
-
 	reg := &tokenRegistry{
 		entries: make([]tokenEntry, 0, len(configured)),
 	}
 
-	if raw, ok := os.LookupEnv(legacyEnv); ok && raw != "" {
+	// Preserve backward-compatible lookup for the legacy api_token_env path
+	// (including non-POSIX env names and legacy token values containing spaces).
+	if raw := os.Getenv(legacyEnv); raw != "" {
 		rawBytes := []byte(raw)
-		err := validateTokenBytes(rawBytes)
-		if err == nil {
-			reg.legacyHash = sha256.Sum256(rawBytes)
-			reg.hasLegacy = true
-		}
+		reg.legacyHash = sha256.Sum256(rawBytes)
+		reg.hasLegacy = true
 		clear(rawBytes)
-		if err != nil {
-			return nil, fmt.Errorf("api_token_env $%s: %w", legacyEnv, err)
-		}
 	}
 
 	seenNames := make(map[string]struct{}, len(configured))
@@ -153,16 +145,9 @@ func (r *tokenRegistry) authenticate(authVals []string) authResult {
 	if len(authVals) > 1 {
 		return authResult{reason: authReasonInvalid}
 	}
-	header := authVals[0]
-	if strings.TrimSpace(header) == "" {
-		return authResult{reason: authReasonMissing}
-	}
-	got, found := strings.CutPrefix(header, "Bearer ")
-	if !found {
-		return authResult{reason: authReasonInvalid}
-	}
-	if got == "" {
-		return authResult{reason: authReasonMissing}
+	got, reason := parseBearerToken(authVals[0])
+	if reason != "" {
+		return authResult{reason: reason}
 	}
 
 	gotHash := sha256.Sum256([]byte(got))
@@ -187,6 +172,28 @@ func (r *tokenRegistry) authenticate(authVals []string) authResult {
 		return authResult{ok: true, principal: LegacyPrincipal}
 	}
 	return authResult{reason: authReasonInvalid}
+}
+
+// parseBearerToken parses an HTTP Authorization header per RFC 9110 §11.1 and
+// RFC 6750 §2.1: case-insensitive "Bearer" scheme followed by one or more
+// ASCII spaces (1*SP) and the credential value.
+func parseBearerToken(header string) (token string, reason string) {
+	if strings.TrimSpace(header) == "" {
+		return "", authReasonMissing
+	}
+	const scheme = "Bearer"
+	if len(header) < len(scheme) || !strings.EqualFold(header[:len(scheme)], scheme) {
+		return "", authReasonInvalid
+	}
+	rest := header[len(scheme):]
+	if rest == "" || rest[0] != ' ' {
+		return "", authReasonInvalid
+	}
+	token = strings.TrimLeft(rest, " ")
+	if token == "" {
+		return "", authReasonMissing
+	}
+	return token, ""
 }
 
 func hashTokenFromEnv(envName string) ([sha256.Size]byte, error) {

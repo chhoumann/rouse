@@ -155,7 +155,7 @@ Delivered and dead outbox rows, unreferenced events, retired API watches (comple
 
 ### HTTP API authentication (`api_tokens` and `api_token_env`)
 
-Over TCP (`listen`), `/api/v1/*` requires `Authorization: Bearer <token>`. If neither `api_tokens` nor the env var named by `api_token_env` (default `ROUSE_TOKEN`) is configured, HTTP API requests fail with `403 Forbidden`. Over the Unix socket, filesystem permissions control access.
+Over TCP (`listen`), `/api/v1/*` requires `Authorization: Bearer <token>` (case-insensitive `Bearer` scheme followed by one or more ASCII spaces and the token). `api_token_env` (default `ROUSE_TOKEN`) is optional when `api_tokens` is configured; if neither `api_tokens` nor the env var named by `api_token_env` is set, HTTP API requests fail with `403 Forbidden`. Over the Unix socket, filesystem permissions control access.
 
 `api_tokens` defines named, individually revocable client principals:
 
@@ -165,7 +165,7 @@ Over TCP (`listen`), `/api/v1/*` requires `Authorization: Bearer <token>`. If ne
   - `token_env`: environment variable name holding the token.
 - `revoked` (optional boolean, default `false`): keeps the principal's token digest registered as explicitly revoked so requests using it are rejected with `reason=revoked_token`.
 
-All configured tokens are validated fail-closed at startup before the database is opened: invalid or duplicate principal names, duplicate token values across named principals, unset/empty env vars, missing/non-regular/empty token files, and tokens containing whitespace or control characters prevent startup. Only SHA-256 digests are kept in memory, and incoming bearer tokens are compared in constant time across all configured digests without early exit. Raw tokens and `Authorization` header values are never included in errors, HTTP responses, or logs.
+All `api_tokens` entries are validated fail-closed at startup before the database is opened: invalid or duplicate principal names, duplicate token values across named principals, unset/empty env vars, missing/non-regular/empty token files, and tokens containing whitespace or control characters prevent startup. The daemon's in-memory token registry retains only SHA-256 digests (source environment variables and secret files remain managed by the OS/operator), and incoming bearer tokens are compared in constant time across all configured digests without early exit. Raw tokens and `Authorization` header values are never included in errors, HTTP responses, or logs.
 
 **Precedence and attribution:**
 
@@ -176,7 +176,9 @@ All configured tokens are validated fail-closed at startup before the database i
 
 Authenticated HTTP API requests log `api request` with `principal`, `method`, `path`, and `status`, and attach the principal to the request context.
 
-**Zero-downtime migration from a single shared token:**
+**Phased migration from a single shared token:**
+
+Clients can migrate one by one without rotating every client at once. Config updates take effect on a normal daemon restart (the exclusive SQLite lock prevents overlapping daemon instances):
 
 1. Keep `api_token_env` (e.g. `ROUSE_TOKEN`) set on the daemon while adding per-client entries under `api_tokens` in `rouse.yaml`, then restart `rouse`.
 2. Update each client's `ROUSE_TOKEN` to its dedicated token and verify `api request` logs attribute traffic to that client's `principal` rather than `legacy`.

@@ -163,22 +163,18 @@ var migratedDB = sync.OnceValues(func() ([]byte, error) {
 	return os.ReadFile(path)
 })
 
-func exists(path string) bool {
-	_, err := os.Stat(path)
-	return err == nil
-}
-
 // startIn serves cfgYAML with its database in dir, so a second call on the
 // same dir restarts rouse on the same database.
 func startIn(t *testing.T, dir, cfgYAML string, opts Options) *harness {
 	t.Helper()
 	cfgYAML += fmt.Sprintf("\ndb: %s\nunix_socket: %s\nlisten: 127.0.0.1:0\n", filepath.Join(dir, "rouse.db"), filepath.Join(shortSocketDir(t), "s"))
-	if db := filepath.Join(dir, "rouse.db"); !exists(db) {
+	// A database or a link to one, also a dangling link, is the test's own.
+	if dbs, _ := filepath.Glob(filepath.Join(dir, "*.db")); len(dbs) == 0 {
 		empty, err := migratedDB()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(db, empty, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "rouse.db"), empty, 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"maps"
 	"os"
@@ -23,6 +24,13 @@ var (
 	ctx = context.Background()
 	t0  = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 )
+
+// Tests mostly wait for commits to reach the disk, so more of them run at once
+// than there are CPUs. A -parallel flag still wins.
+func TestMain(m *testing.M) {
+	flag.Set("test.parallel", "16")
+	os.Exit(m.Run())
+}
 
 func open(t *testing.T, path string) *Store {
 	t.Helper()
@@ -56,6 +64,7 @@ func observe(stream string, obs transition.Observation, targets ...string) Updat
 }
 
 func TestOpenIsIdempotent(t *testing.T) {
+	t.Parallel()
 	path := tempDB(t)
 	s := open(t, path)
 	if _, err := s.Apply(ctx, t0, Batch{Updates: []Update{observe("a", transition.Observation{"v": 1}, "bot")}}); err != nil {
@@ -70,6 +79,7 @@ func TestOpenIsIdempotent(t *testing.T) {
 }
 
 func TestApplyDedupesDeliveries(t *testing.T) {
+	t.Parallel()
 	s := open(t, tempDB(t))
 	if err := s.Reconcile(ctx, []Route{{Name: "alerts"}}, nil, t0); err != nil {
 		t.Fatal(err)
@@ -101,6 +111,7 @@ func TestApplyDedupesDeliveries(t *testing.T) {
 }
 
 func TestApplyIsAllOrNothing(t *testing.T) {
+	t.Parallel()
 	s := open(t, tempDB(t))
 	cctx, cancel := context.WithCancel(ctx)
 	failing := observe("b", transition.Observation{"v": 1}, "bot")
@@ -123,6 +134,7 @@ func TestApplyIsAllOrNothing(t *testing.T) {
 }
 
 func TestWatchLifecycle(t *testing.T) {
+	t.Parallel()
 	s := open(t, tempDB(t))
 	w := Watch{ID: "w1", Subject: "acme/app#1", Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Minute, NextPollAt: t0, CreatedAt: t0}
 	insert(t, s, w)
@@ -168,6 +180,7 @@ func TestWatchLifecycle(t *testing.T) {
 }
 
 func TestFoldNudgesWatchesOnTheSubject(t *testing.T) {
+	t.Parallel()
 	s := open(t, tempDB(t))
 	insert(t, s, Watch{ID: "w1", Subject: "acme/app#1", Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Hour, NextPollAt: t0.Add(time.Hour), CreatedAt: t0})
 	u := observe("route:gh:acme/app#1", transition.Observation{"action": "synchronize"}, "bot")
@@ -194,6 +207,7 @@ func unfoldBot(route, subject string, obs transition.Observation, at time.Time) 
 // A poll holds on to the last fold it covers while another drops that fold. The
 // next fold must not take over its id.
 func TestFoldIDsAreNotReused(t *testing.T) {
+	t.Parallel()
 	s := open(t, tempDB(t))
 	insert(t, s, Watch{ID: "w1", Subject: "x", Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Hour, NextPollAt: t0, CreatedAt: t0})
 	fold := unfoldBot("r", "x", transition.Observation{"v": 1}, t0)
@@ -213,6 +227,7 @@ func TestFoldIDsAreNotReused(t *testing.T) {
 
 // A waiting delivery still has to be compared with the route's last state.
 func TestPruneKeepsTheSnapshotOfAWaitingFold(t *testing.T) {
+	t.Parallel()
 	s := open(t, tempDB(t))
 	for _, subject := range []string{"x", "idle"} {
 		if _, err := s.Apply(ctx, t0, Batch{Updates: []Update{unfoldBot("r", subject, transition.Observation{"v": 1}, t0)}}); err != nil {
@@ -247,6 +262,7 @@ func TestPruneKeepsTheSnapshotOfAWaitingFold(t *testing.T) {
 // millisecond has passed. The watch must not go in active with its verified
 // observation dropped.
 func TestInsertWatchWithADeadlineInTheSameMillisecond(t *testing.T) {
+	t.Parallel()
 	s := open(t, tempDB(t))
 	at := t0.Add(200 * time.Microsecond)
 	s.SetNow(func() time.Time { return at })
@@ -264,6 +280,7 @@ func TestInsertWatchWithADeadlineInTheSameMillisecond(t *testing.T) {
 
 // A folded delivery waits only for a poll that can still report its change.
 func TestFolds(t *testing.T) {
+	t.Parallel()
 	at := func(n int) time.Time { return t0.Add(time.Duration(n) * time.Second) }
 	backoff := func(time.Duration, int) time.Duration { return time.Hour }
 	for name, tc := range map[string]struct {
@@ -342,6 +359,7 @@ func TestFolds(t *testing.T) {
 // A watch that starts over takes the changed state as its baseline, so the
 // deliveries folded on it before are the route's again.
 func TestFoldLeavesAWatchThatStartsOver(t *testing.T) {
+	t.Parallel()
 	s := open(t, tempDB(t))
 	s.Unfold = unfoldBot
 	s.SetNow(func() time.Time { return t0 })
@@ -367,6 +385,7 @@ func TestFoldLeavesAWatchThatStartsOver(t *testing.T) {
 // A watch back from a hold must not keep an older delivery waiting while a
 // newer one, folded during the hold, goes out.
 func TestFoldsStayInOrderAcrossAHold(t *testing.T) {
+	t.Parallel()
 	s := open(t, tempDB(t))
 	s.Unfold = unfoldBot
 	now := t0
@@ -413,6 +432,7 @@ func insert(t *testing.T, s *Store, w Watch) {
 }
 
 func TestInsertWatchNeverRepurposesAnID(t *testing.T) {
+	t.Parallel()
 	s := open(t, tempDB(t))
 	insert(t, s, Watch{ID: "w1", Subject: "github.pr:a/b#1", Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Minute, NextPollAt: t0, CreatedAt: t0})
 	ok, _, err := s.InsertWatchWithBaseline(ctx, Watch{ID: "w1", Subject: "github.pr:evil/x#9", Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Minute, NextPollAt: t0, CreatedAt: t0}, t0, nil)
@@ -429,6 +449,7 @@ func configWatch(id, subject string) Watch {
 }
 
 func TestReconcileRetargetStartsOver(t *testing.T) {
+	t.Parallel()
 	s := open(t, tempDB(t))
 	if err := s.Reconcile(ctx, nil, []Watch{configWatch("rel", "github.pr:a/b#1")}, t0); err != nil {
 		t.Fatal(err)
@@ -465,6 +486,7 @@ func TestReconcileRetargetStartsOver(t *testing.T) {
 }
 
 func TestReconcileIsAllOrNothing(t *testing.T) {
+	t.Parallel()
 	s := open(t, tempDB(t))
 	if err := s.Reconcile(ctx, []Route{{Name: "old"}}, []Watch{configWatch("keep", "x:1")}, t0); err != nil {
 		t.Fatal(err)
@@ -500,6 +522,7 @@ func TestReconcileIsAllOrNothing(t *testing.T) {
 }
 
 func TestStreamKeysDoNotAlias(t *testing.T) {
+	t.Parallel()
 	s := open(t, tempDB(t))
 	a, b := observe(RouteStream("a", "b:c"), transition.Observation{"v": 1}, "bot"), observe(RouteStream("a:b", "c"), transition.Observation{"v": 1}, "bot")
 	got, err := s.Apply(ctx, t0, Batch{Updates: []Update{a, b}})
@@ -511,6 +534,7 @@ func TestStreamKeysDoNotAlias(t *testing.T) {
 // A fold that nudges a watch while it is being polled must survive the
 // poll's bookkeeping, or the nudge waits a full interval.
 func TestPollKeepsANudgeButHonorsRateLimits(t *testing.T) {
+	t.Parallel()
 	s := open(t, tempDB(t))
 	insert(t, s, Watch{ID: "w1", Subject: "x", Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Hour, NextPollAt: t0, CreatedAt: t0})
 	if due, _ := s.ClaimDuePolls(ctx, t0); len(due) != 1 {
@@ -539,6 +563,7 @@ func TestPollKeepsANudgeButHonorsRateLimits(t *testing.T) {
 }
 
 func TestOpenRejectsNewerSchemaVersionWithoutDowngrading(t *testing.T) {
+	t.Parallel()
 	path := tempDB(t)
 	s := open(t, path)
 	if _, err := s.db.Exec(`PRAGMA user_version = 99`); err != nil {
@@ -566,6 +591,7 @@ func TestOpenRejectsNewerSchemaVersionWithoutDowngrading(t *testing.T) {
 }
 
 func TestOpenMigratesV1ToCurrentPreservingRows(t *testing.T) {
+	t.Parallel()
 	path := tempDB(t)
 	raw, err := sql.Open("sqlite", path)
 	if err != nil {
@@ -695,6 +721,7 @@ func TestOpenMigratesV1ToCurrentPreservingRows(t *testing.T) {
 }
 
 func TestCursorPersistsAtomicallyWithSnapshot(t *testing.T) {
+	t.Parallel()
 	s := open(t, tempDB(t))
 	stream := WatchStream("w1")
 	insert(t, s, Watch{ID: "w1", Subject: "github.repo:acme/app", ResetKey: "acme/app", Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Minute, NextPollAt: t0, CreatedAt: t0})
@@ -768,6 +795,7 @@ func TestCursorPersistsAtomicallyWithSnapshot(t *testing.T) {
 }
 
 func TestUpgradeToV4PreservesWatchAndDefaultsCursorAndFailureState(t *testing.T) {
+	t.Parallel()
 	for _, fromVersion := range []int{1, 2, 3} {
 		t.Run("v"+string(rune('0'+fromVersion))+"-to-v4", func(t *testing.T) {
 			path := tempDB(t)
@@ -868,6 +896,7 @@ func TestUpgradeToV4PreservesWatchAndDefaultsCursorAndFailureState(t *testing.T)
 }
 
 func TestInsertWatchWithBaseline(t *testing.T) {
+	t.Parallel()
 	s := open(t, tempDB(t))
 	emptyPolicy := mustCompilePolicy(transition.PolicyConfig{})
 	w := Watch{
@@ -919,6 +948,7 @@ func TestInsertWatchWithBaseline(t *testing.T) {
 }
 
 func TestRecordPollFailurePermanentTransientAndRecovery(t *testing.T) {
+	t.Parallel()
 	s := open(t, tempDB(t))
 	clock := t0
 	s.SetNow(func() time.Time { return clock })
@@ -1061,6 +1091,7 @@ func openV7(t *testing.T, path string) (raw *sql.DB, exec func(query string, arg
 // A config watch that expired while held is still held when a later deadline
 // revives it after the upgrade.
 func TestMigrationKeepsV7HoldsOfExpiredWatches(t *testing.T) {
+	t.Parallel()
 	path := tempDB(t)
 	raw, exec := openV7(t, path)
 	one, two := t0.Add(time.Hour), t0.Add(2*time.Hour)
@@ -1109,6 +1140,7 @@ func TestMigrationKeepsV7HoldsOfExpiredWatches(t *testing.T) {
 // Version 7 kept a rate limit or backoff only in next_poll_at. A fold must not
 // cut one short after the upgrade.
 func TestMigrationKeepsV7Holds(t *testing.T) {
+	t.Parallel()
 	path := tempDB(t)
 	raw, exec := openV7(t, path)
 	// What version 7 leaves after each poll, with the next one an hour away.
@@ -1141,6 +1173,7 @@ func TestMigrationKeepsV7Holds(t *testing.T) {
 }
 
 func TestOpenMigratesV4ToV5PreservingRows(t *testing.T) {
+	t.Parallel()
 	path := tempDB(t)
 	raw, err := sql.Open("sqlite", path)
 	if err != nil {
@@ -1233,6 +1266,7 @@ func TestOpenMigratesV4ToV5PreservingRows(t *testing.T) {
 }
 
 func TestOpenHandlesSpecialPathCharacters(t *testing.T) {
+	t.Parallel()
 	dir := filepath.Join(t.TempDir(), "dir with spaces")
 	path := filepath.Join(dir, "rouse?v=1#test%20db.db")
 
@@ -1265,6 +1299,7 @@ func TestOpenHandlesSpecialPathCharacters(t *testing.T) {
 }
 
 func TestOpenMemoryDatabase(t *testing.T) {
+	t.Parallel()
 	s := open(t, ":memory:")
 	const workers = 8
 	const perWorker = 10
@@ -1299,6 +1334,7 @@ func TestOpenMemoryDatabase(t *testing.T) {
 }
 
 func TestPruneHistory(t *testing.T) {
+	t.Parallel()
 	s := open(t, tempDB(t))
 	cutoff := t0.Add(30 * 24 * time.Hour)
 	oldTime := cutoff.Add(-time.Hour)
@@ -1453,6 +1489,7 @@ func TestPruneHistory(t *testing.T) {
 }
 
 func TestPruneHistoryBatchesLargeBacklog(t *testing.T) {
+	t.Parallel()
 	s := open(t, tempDB(t))
 	const total = 2300
 	const active = 3
@@ -1492,6 +1529,7 @@ func TestPruneHistoryBatchesLargeBacklog(t *testing.T) {
 }
 
 func TestPruneHistoryDoesNotStarveConcurrentWriters(t *testing.T) {
+	t.Parallel()
 	s := open(t, tempDB(t))
 	const aged = 25000
 	oldMS := ms(t0)
@@ -1577,6 +1615,7 @@ func TestPruneHistoryDoesNotStarveConcurrentWriters(t *testing.T) {
 }
 
 func TestReconcileStaggersFreshWatches(t *testing.T) {
+	t.Parallel()
 	s := open(t, tempDB(t))
 	const interval = 5 * time.Minute
 	watches := make([]Watch, 4)
@@ -1618,6 +1657,7 @@ func TestReconcileStaggersFreshWatches(t *testing.T) {
 }
 
 func TestClaimDuePollsBreaksLockstep(t *testing.T) {
+	t.Parallel()
 	s := open(t, tempDB(t))
 	const interval = 5 * time.Minute
 	for _, id := range []string{"w-d", "w-b", "w-a", "w-c"} {
@@ -1672,6 +1712,7 @@ func TestClaimDuePollsBreaksLockstep(t *testing.T) {
 }
 
 func TestMixedIntervalReconcileAndClaimDoNotStretch(t *testing.T) {
+	t.Parallel()
 	const (
 		fastInt = 30 * time.Second
 		slowInt = 6 * time.Hour
@@ -1714,7 +1755,8 @@ func TestMixedIntervalReconcileAndClaimDoNotStretch(t *testing.T) {
 	t.Run("claimMixedInterval", func(t *testing.T) {
 		// Simulate ticks where fast (30s) and slow (6h) repeatedly collide at 0h,
 		// 6h, and 12h: slow must stay on exact 0/6/12h cadence (never 0/9/18h).
-		s := open(t, tempDB(t))
+		// In memory: nothing here needs 2161 commits to reach the disk.
+		s := open(t, ":memory:")
 		for _, w := range []Watch{
 			{ID: "fast", Subject: "http.json:http://fast", Spec: json.RawMessage(`{}`), Origin: OriginConfig, Interval: fastInt, NextPollAt: t0, CreatedAt: t0},
 			{ID: "slow", Subject: "http.json:http://slow", Spec: json.RawMessage(`{}`), Origin: OriginConfig, Interval: slowInt, NextPollAt: t0, CreatedAt: t0},
@@ -1764,6 +1806,7 @@ func TestMixedIntervalReconcileAndClaimDoNotStretch(t *testing.T) {
 }
 
 func TestClaimDuePollsLargeIntervalNoOverflow(t *testing.T) {
+	t.Parallel()
 	s := open(t, tempDB(t))
 	// > half of math.MaxInt64 nanoseconds (~200 years): interval + interval/2
 	// overflows int64 if added as a single time.Duration.
@@ -1785,6 +1828,7 @@ func TestClaimDuePollsLargeIntervalNoOverflow(t *testing.T) {
 }
 
 func TestUpgradeFromV5ToV6PreservesRowsAndAddsRefExpiryWebhook(t *testing.T) {
+	t.Parallel()
 	path := tempDB(t)
 	raw, err := sql.Open("sqlite", path)
 	if err != nil {
@@ -1861,6 +1905,7 @@ func TestUpgradeFromV5ToV6PreservesRowsAndAddsRefExpiryWebhook(t *testing.T) {
 // watch. One whose watch is already gone stays unknown, which no allowlist
 // check may take for a config watch.
 func TestUpgradeFromV6RecordsTheOriginOfQueuedWakes(t *testing.T) {
+	t.Parallel()
 	path := tempDB(t)
 	raw, err := sql.Open("sqlite", path)
 	if err != nil {
@@ -1893,6 +1938,7 @@ func TestUpgradeFromV6RecordsTheOriginOfQueuedWakes(t *testing.T) {
 }
 
 func TestWatchExpiryRetiresAtomicallyAndStopsPolling(t *testing.T) {
+	t.Parallel()
 	s := open(t, tempDB(t))
 	clock := t0
 	s.SetNow(func() time.Time { return clock })
@@ -2001,6 +2047,7 @@ func TestWatchExpiryRetiresAtomicallyAndStopsPolling(t *testing.T) {
 }
 
 func TestWatchesByRefAndIdempotentDeleteByRef(t *testing.T) {
+	t.Parallel()
 	s := open(t, tempDB(t))
 	for _, w := range []Watch{
 		{ID: "w1", Subject: "x:1", Ref: "corr-a", Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Minute, NextPollAt: t0, CreatedAt: t0},
@@ -2050,6 +2097,7 @@ func TestWatchesByRefAndIdempotentDeleteByRef(t *testing.T) {
 }
 
 func TestPartialIndexQueryPlans(t *testing.T) {
+	t.Parallel()
 	s := open(t, tempDB(t))
 	s.SetNow(func() time.Time { return t0 })
 	for i := range 50 {
@@ -2125,6 +2173,7 @@ func TestPartialIndexQueryPlans(t *testing.T) {
 }
 
 func TestLateWritesAfterExpiryAreDropped(t *testing.T) {
+	t.Parallel()
 	s := open(t, tempDB(t))
 	expAt := t0.Add(350 * time.Millisecond)
 	lateAt := t0.Add(650 * time.Millisecond)
@@ -2202,8 +2251,21 @@ func TestLateWritesAfterExpiryAreDropped(t *testing.T) {
 }
 
 func TestSQLiteWriteLockContentionAcrossDeadline(t *testing.T) {
+	t.Parallel()
 	path := tempDB(t)
 	s := open(t, path)
+
+	var ahead atomic.Int64
+	s.SetNow(func() time.Time { return time.Now().Add(time.Duration(ahead.Load())) })
+	// passDeadline moves the clock two hours ahead once a write waits for SQLite's
+	// lock, or has returned without waiting.
+	passDeadline := func(returned func() bool) {
+		for len(s.writeSem) == 0 && !returned() {
+			time.Sleep(time.Millisecond)
+		}
+		time.Sleep(60 * time.Millisecond) // From the store's own lock into BEGIN IMMEDIATE.
+		ahead.Add(int64(2 * time.Hour))
+	}
 
 	blockerDB, err := sql.Open("sqlite", sqliteDSN(path))
 	if err != nil {
@@ -2232,11 +2294,11 @@ func TestSQLiteWriteLockContentionAcrossDeadline(t *testing.T) {
 	// 1. Scheduled poll started BEFORE expires_at blocks on BEGIN IMMEDIATE across
 	// expires_at; once released, s.now() sampled AFTER BeginTx is past expires_at,
 	// so the late completion is dropped and ExpireWatches emits one expired event.
-	pollExp := time.Now().UTC().Add(120 * time.Millisecond)
+	pollExp := s.now().Add(time.Hour)
 	insert(t, s, Watch{
 		ID: "w_lock_poll", Subject: "http.json:https://example.com/lock-poll", Ref: "lock-poll",
 		Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Minute,
-		ExpiresAt: pollExp, NextPollAt: time.Now().UTC(), CreatedAt: time.Now().UTC(),
+		ExpiresAt: pollExp, NextPollAt: s.now(), CreatedAt: s.now(),
 	})
 
 	release := holdImmediate(t)
@@ -2245,7 +2307,7 @@ func TestSQLiteWriteLockContentionAcrossDeadline(t *testing.T) {
 		err error
 	}
 	applyCh := make(chan applyRes, 1)
-	startedBefore := time.Now().UTC()
+	startedBefore := s.now()
 	go func() {
 		got, err := s.Apply(ctx, startedBefore, Batch{
 			Poll: "w_lock_poll",
@@ -2258,9 +2320,7 @@ func TestSQLiteWriteLockContentionAcrossDeadline(t *testing.T) {
 		})
 		applyCh <- applyRes{got, err}
 	}()
-	// Give the goroutine time to enter BeginTx and block on SQLite's write lock,
-	// then wait past pollExp before releasing the blocker transaction.
-	time.Sleep(time.Until(pollExp) + 60*time.Millisecond)
+	passDeadline(func() bool { return len(applyCh) > 0 })
 	release()
 
 	ar := <-applyCh
@@ -2284,7 +2344,7 @@ func TestSQLiteWriteLockContentionAcrossDeadline(t *testing.T) {
 	// 2. Initial registration with absolute expires_at started BEFORE expires_at
 	// blocks on BEGIN IMMEDIATE across expires_at; once released, it inserts
 	// directly as expired with one expired event and zero late completion.
-	initExp := time.Now().UTC().Add(120 * time.Millisecond)
+	initExp := s.now().Add(time.Hour)
 	release2 := holdImmediate(t)
 	type initRes struct {
 		ok  bool
@@ -2292,7 +2352,7 @@ func TestSQLiteWriteLockContentionAcrossDeadline(t *testing.T) {
 		err error
 	}
 	initCh := make(chan initRes, 1)
-	initStarted := time.Now().UTC()
+	initStarted := s.now()
 	go func() {
 		w := Watch{
 			ID: "w_lock_init", Subject: "http.json:https://example.com/lock-init", Ref: "lock-init",
@@ -2307,7 +2367,7 @@ func TestSQLiteWriteLockContentionAcrossDeadline(t *testing.T) {
 		})
 		initCh <- initRes{ok, got, err}
 	}()
-	time.Sleep(time.Until(initExp) + 60*time.Millisecond)
+	passDeadline(func() bool { return len(initCh) > 0 })
 	release2()
 
 	ir := <-initCh
@@ -2324,6 +2384,7 @@ func TestSQLiteWriteLockContentionAcrossDeadline(t *testing.T) {
 }
 
 func TestReconcileConfigTTLUpdates(t *testing.T) {
+	t.Parallel()
 	s := open(t, tempDB(t))
 	mk := func(ttl time.Duration, abs time.Time) Watch {
 		return Watch{
@@ -2399,6 +2460,7 @@ func TestReconcileConfigTTLUpdates(t *testing.T) {
 }
 
 func TestPruneHistoryCleansRetiredWatchesAndStaleSnapshots(t *testing.T) {
+	t.Parallel()
 	s := open(t, tempDB(t))
 	clock := t0
 	s.SetNow(func() time.Time { return clock })
@@ -2567,6 +2629,7 @@ func TestPruneHistoryCleansRetiredWatchesAndStaleSnapshots(t *testing.T) {
 }
 
 func TestReconcileRemovesDroppedRouteSnapshots(t *testing.T) {
+	t.Parallel()
 	s := open(t, tempDB(t))
 	routePolicy := mustCompilePolicy(transition.PolicyConfig{EmitInitial: true})
 	if err := s.Reconcile(ctx, []Route{{Name: "keep"}, {Name: "drop"}}, nil, t0); err != nil {

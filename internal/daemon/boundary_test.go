@@ -28,6 +28,7 @@ import (
 // Taking a prefix off the allowlist must stop the API watches that already use
 // it, the way narrowing a target's url_prefix does.
 func TestRevokedInlinePrefixStopsExistingAPIWatches(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	var status atomic.Value
 	status.Store("a")
@@ -75,6 +76,7 @@ func TestRevokedInlinePrefixStopsExistingAPIWatches(t *testing.T) {
 // was gone before events recorded origins is refused too, as nothing says it
 // came from the config.
 func TestInlineWakeKeepsItsPolicyAfterItsWatchIsGone(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	var status atomic.Value
 	status.Store("a")
@@ -164,6 +166,7 @@ watches:
 }
 
 func TestExternalRefRejectsControlCharacters(t *testing.T) {
+	t.Parallel()
 	h := start(t, "targets:\n  a: {type: exec, command: [\"true\"]}\n")
 	for _, ref := range []string{"job\x1b", "job\x7f", "job\u009b2J"} {
 		_, err := h.client.AddWatch(context.Background(), api.WatchSpec{
@@ -178,6 +181,7 @@ func TestExternalRefRejectsControlCharacters(t *testing.T) {
 
 // One endpoint with a nonsense reset time must not take down the watch list.
 func TestFarFutureTimesNeverBreakTheWatchList(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-RateLimit-Remaining", "0")
@@ -208,6 +212,7 @@ func TestFarFutureTimesNeverBreakTheWatchList(t *testing.T) {
 // The store keeps intervals in milliseconds, so a shorter one is stored as 0
 // and the watch is due again the moment it is claimed.
 func TestIntervalBelowTheStoredResolutionIsRejected(t *testing.T) {
+	t.Parallel()
 	var polls atomic.Int32
 	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		polls.Add(1)
@@ -228,6 +233,7 @@ func TestIntervalBelowTheStoredResolutionIsRejected(t *testing.T) {
 // would make every attempt to run the target fail, so a sender who controls a
 // field's text could suppress the wake.
 func TestHugeFieldStillWakesAnExecTarget(t *testing.T) {
+	t.Parallel()
 	h := start(t, `
 targets:
   a: {type: exec, command: ["true", "{{.Summary}}"]}
@@ -293,6 +299,7 @@ func servePipe(t *testing.T, d *Daemon) net.Conn {
 // A client that never reads its response must not hold a connection and its
 // goroutine for as long as it likes. No credentials are needed to try.
 func TestStalledReaderIsDisconnected(t *testing.T) {
+	t.Parallel()
 	cfg := testConfig(t)
 	cfg.UnixSocket = ""
 	synctest.Test(t, func(t *testing.T) {

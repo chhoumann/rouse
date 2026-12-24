@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand/v2"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,6 +40,7 @@ func stateV(t *testing.T, r OutboxRow) string {
 }
 
 func TestClaimIsFIFOPerStreamAndIsolatedPerTarget(t *testing.T) {
+	t.Parallel()
 	s := open(t, tempDB(t))
 	enqueueFor(t, s, "a", []string{"bot", "other"}, 1, t0)
 	enqueueFor(t, s, "a", []string{"bot", "other"}, 2, t0)
@@ -69,6 +69,7 @@ func TestClaimIsFIFOPerStreamAndIsolatedPerTarget(t *testing.T) {
 }
 
 func TestClaimCoalescesBacklogAndPreservesNewArrivals(t *testing.T) {
+	t.Parallel()
 	s := open(t, tempDB(t))
 	for v := 1; v <= 3; v++ {
 		enqueue(t, s, "a", v, t0)
@@ -92,6 +93,7 @@ func TestClaimCoalescesBacklogAndPreservesNewArrivals(t *testing.T) {
 }
 
 func TestClaimUpdatesDoNotTouchNewlyArrivedPendingRows(t *testing.T) {
+	t.Parallel()
 	later := t0.Add(time.Minute)
 	retryAt := t0.Add(5 * time.Minute)
 	for _, op := range []string{"delivered", "failed", "release"} {
@@ -138,6 +140,7 @@ func TestClaimUpdatesDoNotTouchNewlyArrivedPendingRows(t *testing.T) {
 }
 
 func TestCrashRecoveryAndDeadLetter(t *testing.T) {
+	t.Parallel()
 	path := tempDB(t)
 	s := open(t, path)
 	enqueue(t, s, "a", 1, t0)
@@ -182,9 +185,11 @@ const (
 )
 
 func TestOutboxSurvivesCrashes(t *testing.T) {
+	t.Parallel()
 	targets := []string{"bot", "other"}
 	for seed := range uint64(30) {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			t.Parallel()
 			rng := rand.New(rand.NewPCG(seed, 7))
 			path := tempDB(t)
 			s := open(t, path)
@@ -269,8 +274,11 @@ func TestOutboxSurvivesCrashes(t *testing.T) {
 				}
 			}
 			undelivered := func() bool {
-				rows, _ := s.Outbox(ctx, "", 10000)
-				return slices.ContainsFunc(rows, func(r OutboxRow) bool { return r.Status != Delivered })
+				var left bool
+				if err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM outbox WHERE status != ?)`, Delivered).Scan(&left); err != nil {
+					t.Fatal(err)
+				}
+				return left
 			}
 			for i := 0; undelivered(); i++ {
 				if i == len(expected)+1 {
@@ -291,6 +299,7 @@ func TestOutboxSurvivesCrashes(t *testing.T) {
 }
 
 func TestOutboxRowCarriesEventData(t *testing.T) {
+	t.Parallel()
 	s := open(t, tempDB(t))
 	u := observe("watch:w1", transition.Observation{"v": 1}, "bot")
 	u.Subject, u.Args = "acme/app#1", map[string]string{"session": "s1"}
@@ -311,6 +320,7 @@ func TestOutboxRowCarriesEventData(t *testing.T) {
 // A retrying head blocks the rows behind it, so the next attempt is the head's
 // retry time, not a blocked row's: otherwise the worker spins until then.
 func TestNextAttemptAtWaitsForTheBlockedHead(t *testing.T) {
+	t.Parallel()
 	s := open(t, tempDB(t))
 	enqueue(t, s, "a", 1, t0)
 	c, _ := s.Claim(ctx, "bot", t0, false)
@@ -335,6 +345,7 @@ func TestNextAttemptAtWaitsForTheBlockedHead(t *testing.T) {
 // Coalescing and completing a large backlog uses O(1) SQL parameters rather
 // than binding one variable per row.
 func TestCoalescedClaimHasNoRowLimit(t *testing.T) {
+	t.Parallel()
 	s := open(t, tempDB(t))
 	const n = 1500
 	if _, err := s.db.Exec(`
@@ -362,6 +373,7 @@ func TestCoalescedClaimHasNoRowLimit(t *testing.T) {
 }
 
 func TestDeliveredFailedReleaseRejectEmptyClaim(t *testing.T) {
+	t.Parallel()
 	s := open(t, tempDB(t))
 	enqueue(t, s, "a", 1, t0)
 	enqueue(t, s, "b", 1, t0)
@@ -401,6 +413,7 @@ func TestDeliveredFailedReleaseRejectEmptyClaim(t *testing.T) {
 }
 
 func TestRetryWhileNewerRowDeliveringDoesNotSpinOrSteal(t *testing.T) {
+	t.Parallel()
 	for _, coalesce := range []bool{false, true} {
 		t.Run(fmt.Sprintf("coalesce=%v", coalesce), func(t *testing.T) {
 			s := open(t, tempDB(t))
@@ -451,6 +464,7 @@ func TestRetryWhileNewerRowDeliveringDoesNotSpinOrSteal(t *testing.T) {
 }
 
 func TestFailUnknownTargets(t *testing.T) {
+	t.Parallel()
 	s := open(t, tempDB(t))
 	enqueueFor(t, s, "a", []string{"known", "gone1", "gone2"}, 1, t0)
 	// Deliver one row for gone1 before removing it, to verify delivered rows are untouched.
@@ -499,6 +513,7 @@ func TestFailUnknownTargets(t *testing.T) {
 }
 
 func TestConcurrentClaimsPreserveFIFOAndMutualExclusion(t *testing.T) {
+	t.Parallel()
 	for _, coalesce := range []bool{false, true} {
 		t.Run(fmt.Sprintf("coalesce=%v", coalesce), func(t *testing.T) {
 			s := open(t, tempDB(t))
@@ -640,6 +655,7 @@ func explainPlan(t *testing.T, s *Store, query string, args ...any) []string {
 }
 
 func TestClaimAndNextAttemptAtUsePartialIndexes(t *testing.T) {
+	t.Parallel()
 	s := open(t, tempDB(t))
 	const deliveredN = 5000
 	const deadN = 500
@@ -739,6 +755,7 @@ func TestClaimAndNextAttemptAtUsePartialIndexes(t *testing.T) {
 // re-analyzing. Pinned INDEXED BY plans must keep Claim and NextAttemptAt on
 // outbox_active_due and outbox_active_group with zero full table scans.
 func TestClaimAndNextAttemptAtResistStaleAnalyzeStats(t *testing.T) {
+	t.Parallel()
 	s := open(t, tempDB(t))
 
 	// Seed a single active pending row of one (stream, target) and poison sqlite_stat1.

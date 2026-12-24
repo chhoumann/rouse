@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"html"
 	"io"
@@ -19,6 +20,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -32,6 +34,16 @@ import (
 	"github.com/chhoumann/rouse/internal/target"
 	"github.com/chhoumann/rouse/internal/transition"
 )
+
+// TestMain sets the GitHub token for the whole package: a test that sets it
+// itself cannot run in parallel. At most 4 tests run at once, also with more
+// CPUs in the machine, because these tests wait for results with a time limit.
+// A -parallel flag still wins.
+func TestMain(m *testing.M) {
+	os.Setenv("GITHUB_TOKEN", "test-token")
+	flag.Set("test.parallel", fmt.Sprint(min(4, runtime.GOMAXPROCS(0))))
+	os.Exit(m.Run())
+}
 
 type wakeRecorder struct {
 	mu    sync.Mutex
@@ -83,9 +95,28 @@ func eventually(t *testing.T, what string, cond func() bool) {
 	}
 }
 
+// reaches waits until count is at least n. The time limit is eventually's for each
+// step up, so a slow host may take a while, but a count that is stuck fails.
+func reaches(t *testing.T, n int, what string, count func() int) {
+	t.Helper()
+	for got := 0; got < n; {
+		before := got
+		eventually(t, fmt.Sprintf("more than %d of %d %s", before, n, what), func() bool {
+			got = count()
+			return got > before
+		})
+	}
+}
+
+// testClock is the real clock until harness.pass moves it ahead.
+type testClock struct{ ahead atomic.Int64 }
+
+func (c *testClock) now() time.Time { return time.Now().UTC().Add(time.Duration(c.ahead.Load())) }
+
 type harness struct {
 	t      *testing.T
 	d      *Daemon
+	clock  *testClock
 	client *api.Client
 	base   string
 	// stop shuts the daemon down and waits for it. Cleanup calls it too.
@@ -112,11 +143,41 @@ func start(t *testing.T, cfgYAML string) *harness {
 	return startIn(t, t.TempDir(), cfgYAML, quiet())
 }
 
+// migratedDB is an empty database with the current schema. Harnesses copy it,
+// because running every migration costs more than most tests do. The store tests
+// and the smoke test of the binary create theirs from nothing.
+var migratedDB = sync.OnceValues(func() ([]byte, error) {
+	dir, err := os.MkdirTemp("", "rouse")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "rouse.db")
+	s, err := store.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.Close(); err != nil {
+		return nil, err
+	}
+	return os.ReadFile(path)
+})
+
 // startIn serves cfgYAML with its database in dir, so a second call on the
 // same dir restarts rouse on the same database.
 func startIn(t *testing.T, dir, cfgYAML string, opts Options) *harness {
 	t.Helper()
 	cfgYAML += fmt.Sprintf("\ndb: %s\nunix_socket: %s\nlisten: 127.0.0.1:0\n", filepath.Join(dir, "rouse.db"), filepath.Join(shortSocketDir(t), "s"))
+	// A database or a link to one, also a dangling link, is the test's own.
+	if dbs, _ := filepath.Glob(filepath.Join(dir, "*.db")); len(dbs) == 0 {
+		empty, err := migratedDB()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "rouse.db"), empty, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	path := filepath.Join(dir, "rouse.yaml")
 	if err := os.WriteFile(path, []byte(cfgYAML), 0o600); err != nil {
 		t.Fatal(err)
@@ -124,6 +185,10 @@ func startIn(t *testing.T, dir, cfgYAML string, opts Options) *harness {
 	cfg, err := LoadConfig(path)
 	if err != nil {
 		t.Fatal(err)
+	}
+	clock := &testClock{}
+	if opts.Now == nil {
+		opts.Now = clock.now
 	}
 	d, err := New(cfg, opts)
 	if err != nil {
@@ -136,13 +201,15 @@ func startIn(t *testing.T, dir, cfgYAML string, opts Options) *harness {
 	done := make(chan error, 1)
 	go func() { done <- d.Serve(ctx) }()
 	stop := sync.OnceFunc(func() {
+		// Shutdown waits 5 seconds for a connection that was dialed but never used.
+		http.DefaultClient.CloseIdleConnections()
 		cancel()
 		if err := <-done; err != nil {
 			t.Errorf("serve: %v", err)
 		}
 	})
 	t.Cleanup(stop)
-	return &harness{t: t, d: d, client: api.NewClient("", "", cfg.UnixSocket), base: "http://" + d.HTTPAddr(), stop: stop}
+	return &harness{t: t, d: d, clock: clock, client: api.NewClient("", "", cfg.UnixSocket), base: "http://" + d.HTTPAddr(), stop: stop}
 }
 
 // syncBuffer is a log sink a test can read while the daemon writes to it.
@@ -161,6 +228,13 @@ func (b *syncBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.String()
+}
+
+// pass moves the daemon's clock ahead, and wakes its poll loop as the loop's own
+// timer would.
+func (h *harness) pass(d time.Duration) {
+	h.clock.ahead.Add(int64(d))
+	signal(h.d.pollWake)
 }
 
 // events lists a subject's events oldest first.
@@ -245,11 +319,11 @@ func wantEvents(t *testing.T, got []api.Event, want ...string) {
 }
 
 func TestForkPRWatch(t *testing.T) {
+	t.Parallel()
 	gh := fakegithub.New()
 	defer gh.Close()
 	gh.SetPR("acme/app#7", func(p *fakegithub.PR) { p.HeadSHA = "a1" })
 	agent := newWakeRecorder(t)
-	t.Setenv("GITHUB_TOKEN", "test-token")
 	h := start(t, fmt.Sprintf(`
 github_api_url: %s
 targets:
@@ -335,11 +409,11 @@ defaults:
 }
 
 func TestOnceDoneOnAnAlreadyMergedPRWakes(t *testing.T) {
+	t.Parallel()
 	gh := fakegithub.New()
 	defer gh.Close()
 	gh.SetPR("acme/app#8", func(p *fakegithub.PR) { p.HeadSHA, p.State, p.Merged = "a1", "closed", true })
 	agent := newWakeRecorder(t)
-	t.Setenv("GITHUB_TOKEN", "test-token")
 	h := start(t, fmt.Sprintf("github_api_url: %s\ntargets:\n  agent: {type: webhook, url: %s}\n", gh.URL, agent.srv.URL))
 
 	w := h.watch(api.WatchSpec{Kind: "github.pr", Ref: "acme/app#8", Target: "agent", Interval: "20ms", OnceDone: true})
@@ -353,6 +427,7 @@ func TestOnceDoneOnAnAlreadyMergedPRWakes(t *testing.T) {
 // Individual checks finishing while the rollup stays pending must not wake,
 // nor spend the noisy budget that comments get.
 func TestPRCheckDetailsDoNotSpendTheCommentBudget(t *testing.T) {
+	t.Parallel()
 	gh := fakegithub.New()
 	defer gh.Close()
 	pending := func(n int) []fakegithub.Check {
@@ -363,7 +438,6 @@ func TestPRCheckDetailsDoNotSpendTheCommentBudget(t *testing.T) {
 		return out
 	}
 	gh.SetPR("acme/app#9", func(p *fakegithub.PR) { p.HeadSHA, p.CheckRuns = "a1", pending(4) })
-	t.Setenv("GITHUB_TOKEN", "test-token")
 	h := start(t, fmt.Sprintf("github_api_url: %s\ntargets:\n  a: {type: exec, command: [\"true\"]}\n", gh.URL))
 	w := h.watch(api.WatchSpec{Kind: "github.pr", Ref: "acme/app#9", Target: "a", Interval: "20ms"})
 	h.polled(w.ID)
@@ -390,10 +464,10 @@ func TestPRCheckDetailsDoNotSpendTheCommentBudget(t *testing.T) {
 // A poll that fails part way must not cache what it read, or the next poll
 // sees 304s and never reports the change.
 func TestFailedPollStillReportsTheChangeLater(t *testing.T) {
+	t.Parallel()
 	gh := fakegithub.New()
 	defer gh.Close()
 	gh.SetPR("acme/app#10", func(p *fakegithub.PR) { p.HeadSHA = "a1" })
-	t.Setenv("GITHUB_TOKEN", "test-token")
 	h := start(t, fmt.Sprintf("github_api_url: %s\ntargets:\n  a: {type: exec, command: [\"true\"]}\n", gh.URL))
 	w := h.watch(api.WatchSpec{Kind: "github.pr", Ref: "acme/app#10", Target: "a", Interval: "20ms"})
 	h.polled(w.ID)
@@ -411,10 +485,10 @@ func TestFailedPollStillReportsTheChangeLater(t *testing.T) {
 // While GitHub recomputes mergeability it says "unknown". The last known
 // value holds, and the pull request keeps answering 304.
 func TestUnknownMergeableStateHoldsAndStaysCached(t *testing.T) {
+	t.Parallel()
 	gh := fakegithub.New()
 	defer gh.Close()
 	gh.SetPR("acme/app#11", func(p *fakegithub.PR) { p.HeadSHA = "a1" })
-	t.Setenv("GITHUB_TOKEN", "test-token")
 	h := start(t, fmt.Sprintf("github_api_url: %s\ntargets:\n  a: {type: exec, command: [\"true\"]}\n", gh.URL))
 	w := h.watch(api.WatchSpec{Kind: "github.pr", Ref: "acme/app#11", Target: "a", Interval: "20ms"})
 	h.polled(w.ID)
@@ -749,6 +823,7 @@ watches:
 }
 
 func TestWatchMissingATargetArgIsRejected(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`{"s":"ok"}`)) }))
 	defer srv.Close()
 	h := start(t, "targets:\n  orca: {type: exec, command: [\"true\", --to, \"{{.Args.to}}\"]}\n")
@@ -767,9 +842,11 @@ func TestWatchMissingATargetArgIsRejected(t *testing.T) {
 // A webhook that nudges a watch mid-poll gets a fresh poll right after, not
 // a full interval later.
 func TestFoldDuringAPollPollsAgain(t *testing.T) {
+	t.Parallel()
 	var state atomic.Value
 	state.Store("A")
 	arrived, release := make(chan struct{}, 10), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
 	var first atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s := state.Load().(string)
@@ -780,6 +857,7 @@ func TestFoldDuringAPollPollsAgain(t *testing.T) {
 		fmt.Fprintf(w, `{"s":%q}`, s)
 	}))
 	defer srv.Close()
+	defer unblock()
 	h := start(t, `
 targets:
   a: {type: exec, command: ["true"]}
@@ -792,12 +870,13 @@ routes:
 	if code, out := h.post("/hooks/nudge", http.Header{}, fmt.Sprintf(`{"subject":%q}`, w.Subject)); code != http.StatusAccepted || out["nudged"] != 1.0 {
 		t.Fatalf("nudge: %d %v", code, out)
 	}
-	close(release)
+	unblock()
 	eventually(t, "the change seen by a second poll", func() bool { return len(h.events(w.Subject)) == 1 })
 	wantEvents(t, h.events(w.Subject), "substantive: "+w.Subject+": s A -> B")
 }
 
 func TestDeletedWatchDropsItsPoller(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`{"s":1}`)) }))
 	defer srv.Close()
 	h := start(t, "targets:\n  a: {type: exec, command: [\"true\"]}\n")
@@ -806,16 +885,14 @@ func TestDeletedWatchDropsItsPoller(t *testing.T) {
 	if err := h.client.DeleteWatch(context.Background(), w.ID); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(100 * time.Millisecond)
-	if h.hasPoller(w.ID) {
-		t.Fatal("a deleted watch kept its poll cache")
-	}
+	eventually(t, "the deleted watch to drop its poll cache", func() bool { return !h.hasPoller(w.ID) })
 }
 
 // An unwatch can land between a watch's registration and the moment the daemon
 // files its poller. Holding d.mu pins that window; the test then takes the two
 // steps of apiDeleteWatch.
 func TestUnwatchRacingRegistrationLeavesNoPoller(t *testing.T) {
+	t.Parallel()
 	h := start(t, "targets:\n  a: {type: exec, command: [\"true\"]}\n")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h.d.mu.Lock() // The baseline probe pins the window.
@@ -1014,6 +1091,10 @@ routes:
 
 	laptop.setDown(false)
 	eventually(t, "the coalesced wake", func() bool { return len(laptop.got()) == 1 })
+	eventually(t, "the backlog to be marked delivered", func() bool {
+		rows, err := h.client.Outbox(context.Background(), "delivered", 0)
+		return err == nil && len(rows) == 3
+	})
 	time.Sleep(300 * time.Millisecond)
 	wakes := laptop.got()
 	if len(wakes) != 1 {
@@ -1079,6 +1160,7 @@ func testConfig(t *testing.T) Config {
 // prunes or rewrites anything the live one serves, also when it reaches the
 // database through a symlink.
 func TestSecondServeLeavesTheLiveDaemonAlone(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`{"s":1}`)) }))
 	defer srv.Close()
 	h := start(t, fmt.Sprintf(`
@@ -1116,6 +1198,7 @@ watches:
 // same file as the path it points at, so a daemon on either one keeps a
 // second daemon on the other away.
 func TestSecondServeThroughADanglingSymlinkLeavesTheLiveDaemonAlone(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`{"s":1}`)) }))
 	defer srv.Close()
 	cfg := fmt.Sprintf(`
@@ -1155,6 +1238,7 @@ watches:
 // A config watch retargeted in its URL query alone keeps its redacted
 // subject, but watches something else, so it starts over.
 func TestConfigWatchRetargetedInItsQueryStartsOver(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	builds := map[string]string{"17": "passed", "18": "building"}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1205,6 +1289,7 @@ watches:
 // signature into the stored error or the log, whether it quotes the URL
 // whole, its bare query, or a relative link with "&" escaped for HTML.
 func TestPollErrorEchoingTheURLHidesItsQuery(t *testing.T) {
+	t.Parallel()
 	for name, echo := range map[string]func(*http.Request) string{
 		"absolute url and query": func(r *http.Request) string {
 			return fmt.Sprintf("forbidden for http://%s%s (query %s)", r.Host, r.URL, r.URL.RawQuery)
@@ -1243,6 +1328,7 @@ func TestPollErrorEchoingTheURLHidesItsQuery(t *testing.T) {
 // A completion condition on a quiet field completes the watch with a wake,
 // though a quiet change alone never wakes.
 func TestCompleteWhenOnAQuietFieldWakes(t *testing.T) {
+	t.Parallel()
 	gh := fakegithub.New()
 	defer gh.Close()
 	gh.SetPR("acme/app#12", func(p *fakegithub.PR) {
@@ -1250,7 +1336,6 @@ func TestCompleteWhenOnAQuietFieldWakes(t *testing.T) {
 		p.CheckRuns = []fakegithub.Check{{Name: "lint", Status: "in_progress"}, {Name: "test", Status: "in_progress"}}
 	})
 	agent := newWakeRecorder(t)
-	t.Setenv("GITHUB_TOKEN", "test-token")
 	h := start(t, fmt.Sprintf("github_api_url: %s\ntargets:\n  agent: {type: webhook, url: %s}\n", gh.URL, agent.srv.URL))
 	w := h.watch(api.WatchSpec{Kind: "github.pr", Ref: "acme/app#12", Target: "agent", Interval: "20ms",
 		Policy: api.PolicySpec{AutoComplete: transition.Match{"checks.lint": {In: []string{"success"}}}}})
@@ -1271,13 +1356,13 @@ func TestCompleteWhenOnAQuietFieldWakes(t *testing.T) {
 // default instead of clashing with it. One policy naming a field both noisy
 // and quiet is still an error.
 func TestNoisyChecksOverrideTheQuietDefault(t *testing.T) {
+	t.Parallel()
 	gh := fakegithub.New()
 	defer gh.Close()
 	gh.SetPR("acme/app#13", func(p *fakegithub.PR) {
 		p.HeadSHA = "a1"
 		p.CheckRuns = []fakegithub.Check{{Name: "lint", Status: "in_progress"}, {Name: "test", Status: "in_progress"}}
 	})
-	t.Setenv("GITHUB_TOKEN", "test-token")
 	h := start(t, fmt.Sprintf("github_api_url: %s\ntargets:\n  a: {type: exec, command: [\"true\"]}\n", gh.URL))
 	spec := api.WatchSpec{Kind: "github.pr", Ref: "acme/app#13", Target: "a", Interval: "20ms", Policy: api.PolicySpec{Noisy: []string{"checks"}}}
 	w, err := h.client.AddWatch(context.Background(), spec, api.AddWatchOptions{})
@@ -1305,6 +1390,7 @@ func TestNoisyChecksOverrideTheQuietDefault(t *testing.T) {
 // checks. A second watch with no quiet fields shows the ignored workflow
 // changes nothing.
 func TestIgnoredCheckDropsOutOfChecksState(t *testing.T) {
+	t.Parallel()
 	gh := fakegithub.New()
 	defer gh.Close()
 	ref, subject := "acme/app#14", "github.pr:acme/app#14"
@@ -1318,7 +1404,6 @@ func TestIgnoredCheckDropsOutOfChecksState(t *testing.T) {
 	gh.SetPR(ref, func(p *fakegithub.PR) {
 		p.HeadSHA, p.WorkflowRuns = "a1", append(ci("completed", "action_required"), obsolete)
 	})
-	t.Setenv("GITHUB_TOKEN", "test-token")
 	h := start(t, fmt.Sprintf("github_api_url: %s\ntargets:\n  a: {type: exec, command: [\"true\"]}\n", gh.URL))
 	ignore := []transition.Filter{{Field: "checks", Match: transition.Match{"key": {Regex: "^workflow:Clean obsolete"}}}}
 	def := h.watch(api.WatchSpec{Kind: "github.pr", Ref: ref, Target: "a", Interval: "20ms", Policy: api.PolicySpec{Ignore: ignore}})
@@ -1367,6 +1452,7 @@ func TestIgnoredCheckDropsOutOfChecksState(t *testing.T) {
 // A config watch's new ignore filters apply on the next start: checks_state
 // follows the checks they leave, down to "none" when they leave none.
 func TestConfigIgnoreChangeRollsChecksStateUpAgain(t *testing.T) {
+	t.Parallel()
 	gh := fakegithub.New()
 	defer gh.Close()
 	gh.SetPR("acme/app#15", func(p *fakegithub.PR) {
@@ -1376,7 +1462,6 @@ func TestConfigIgnoreChangeRollsChecksStateUpAgain(t *testing.T) {
 			{Name: "PR Checks", Status: "completed", Conclusion: "action_required"},
 		}
 	})
-	t.Setenv("GITHUB_TOKEN", "test-token")
 	dir := t.TempDir()
 	var h *harness
 	for _, policy := range []string{
@@ -1403,6 +1488,7 @@ watches:
 }
 
 func TestListenNeverRemovesAFileThatIsNotASocket(t *testing.T) {
+	t.Parallel()
 	cfg := testConfig(t)
 	if err := os.WriteFile(cfg.UnixSocket, []byte("precious"), 0o600); err != nil {
 		t.Fatal(err)
@@ -1530,13 +1616,13 @@ func repoEvent(t *testing.T, e api.Event) repoState {
 
 func startGitHub(t *testing.T, gh *fakegithub.Server) *harness {
 	t.Helper()
-	t.Setenv("GITHUB_TOKEN", "test-token")
 	return start(t, fmt.Sprintf("github_api_url: %s\ntargets:\n  a: {type: exec, command: [\"true\"]}\n", gh.URL))
 }
 
 // A repository watch wakes substantively on what changes the work: a new
 // issue or pull request, a push, a draft flip, a label, a close or a merge.
 func TestRepoWatchWakesOnIssuesAndPullRequests(t *testing.T) {
+	t.Parallel()
 	gh := fakegithub.New()
 	defer gh.Close()
 	gh.SetRepo("acme/app", func(*fakegithub.Repo) {})
@@ -1584,6 +1670,7 @@ func TestRepoWatchWakesOnIssuesAndPullRequests(t *testing.T) {
 // newest page, and its reviews, even when they change which pull requests
 // rouse reads reviews on. The window still holds the others' newest 20.
 func TestRepoWatchNeverWakesOnAnIgnoredActor(t *testing.T) {
+	t.Parallel()
 	gh := fakegithub.New()
 	defer gh.Close()
 	gh.SetRepo("acme/app", func(*fakegithub.Repo) {})
@@ -1660,6 +1747,7 @@ func TestRepoWatchNeverWakesOnAnIgnoredActor(t *testing.T) {
 // Comments and reviews from others wake within the noisy budget, and a
 // substantive change renews it.
 func TestRepoCommentsAndReviewsSpendTheNoisyBudget(t *testing.T) {
+	t.Parallel()
 	gh := fakegithub.New()
 	defer gh.Close()
 	gh.SetRepo("acme/app", func(*fakegithub.Repo) {})
@@ -1701,6 +1789,7 @@ func TestRepoCommentsAndReviewsSpendTheNoisyBudget(t *testing.T) {
 // cancelled by a newer push, skipped, waiting on a deployment approval, or
 // re-run never move it.
 func TestRepoWorkflowsState(t *testing.T) {
+	t.Parallel()
 	gh := fakegithub.New()
 	defer gh.Close()
 	gh.SetRepo("acme/app", func(r *fakegithub.Repo) {
@@ -1761,6 +1850,7 @@ func TestRepoWorkflowsState(t *testing.T) {
 // A workflow whose runs a busy one pushed off GitHub's newest page keeps its
 // state, until the repository no longer has it.
 func TestRepoWorkflowOffTheNewestPageKeepsItsState(t *testing.T) {
+	t.Parallel()
 	gh := fakegithub.New()
 	defer gh.Close()
 	gh.SetRepo("acme/app", func(r *fakegithub.Repo) {
@@ -1791,6 +1881,7 @@ func TestRepoWorkflowOffTheNewestPageKeepsItsState(t *testing.T) {
 // default branch runs, is no news about the newer default branch run that
 // page pushed off.
 func TestRepoOlderReleaseRunNeverReplacesAPushedOffFailure(t *testing.T) {
+	t.Parallel()
 	gh := fakegithub.New()
 	defer gh.Close()
 	gh.SetRepo("acme/app", func(r *fakegithub.Repo) {
@@ -1823,6 +1914,7 @@ func TestRepoOlderReleaseRunNeverReplacesAPushedOffFailure(t *testing.T) {
 // Two workflows may share a name. One whose run was skipped never hides the
 // other's failure, whichever of the two comes first.
 func TestRepoSkippedWorkflowNeverHidesAFailureOfTheSameName(t *testing.T) {
+	t.Parallel()
 	gh := fakegithub.New()
 	defer gh.Close()
 	gh.SetRepo("acme/app", func(r *fakegithub.Repo) {
@@ -1857,6 +1949,7 @@ func TestRepoSkippedWorkflowNeverHidesAFailureOfTheSameName(t *testing.T) {
 // are read shows as dismissed when the pull request comes back, never as the
 // approval it was.
 func TestRepoReviewDismissedOutsideTheWindowShowsDismissed(t *testing.T) {
+	t.Parallel()
 	gh := fakegithub.New()
 	defer gh.Close()
 	gh.SetRepo("acme/app", func(*fakegithub.Repo) {})
@@ -1894,6 +1987,7 @@ func TestRepoReviewDismissedOutsideTheWindowShowsDismissed(t *testing.T) {
 // second of the newest comment the last poll read never hides a comment from
 // that second beyond GitHub's newest page.
 func TestRepoCommentInTheSecondOfTheLastReadOneWakes(t *testing.T) {
+	t.Parallel()
 	gh := fakegithub.New()
 	defer gh.Close()
 	gh.SetRepo("acme/app", func(*fakegithub.Repo) {})
@@ -1924,6 +2018,7 @@ func TestRepoCommentInTheSecondOfTheLastReadOneWakes(t *testing.T) {
 // A comment edited into one that ignore drops leaves the watch, and its old
 // text never comes back from the stored state.
 func TestRepoCommentEditedIntoAnIgnoredOneDropsOut(t *testing.T) {
+	t.Parallel()
 	gh := fakegithub.New()
 	defer gh.Close()
 	gh.SetRepo("acme/app", func(*fakegithub.Repo) {})
@@ -1958,6 +2053,7 @@ func TestRepoCommentEditedIntoAnIgnoredOneDropsOut(t *testing.T) {
 // A burst of ignored comments longer than GitHub's newest page never hides
 // the comment before it.
 func TestRepoCommentBeforeABurstOfIgnoredOnesWakes(t *testing.T) {
+	t.Parallel()
 	gh := fakegithub.New()
 	defer gh.Close()
 	gh.SetRepo("acme/app", func(*fakegithub.Repo) {})
@@ -1986,6 +2082,7 @@ func TestRepoCommentBeforeABurstOfIgnoredOnesWakes(t *testing.T) {
 // Any comment, even an ignored one, brings an older pull request into the 25
 // whose reviews are read. The reviews it had are no news, but a new one is.
 func TestRepoReviewWindowReportsOnlyNewReviews(t *testing.T) {
+	t.Parallel()
 	gh := fakegithub.New()
 	defer gh.Close()
 	gh.SetRepo("acme/app", func(*fakegithub.Repo) {})
@@ -2027,6 +2124,7 @@ func TestRepoReviewWindowReportsOnlyNewReviews(t *testing.T) {
 // A repository with Actions disabled answers 404 for its runs. The watch
 // reads workflows_state none and records no error.
 func TestRepoWithActionsDisabled(t *testing.T) {
+	t.Parallel()
 	gh := fakegithub.New()
 	defer gh.Close()
 	gh.SetRepo("acme/app", func(r *fakegithub.Repo) { r.ActionsDisabled = true })
@@ -2046,6 +2144,7 @@ func TestRepoWithActionsDisabled(t *testing.T) {
 // A repository poll that fails part way still reports its change later, and
 // once it has, an unchanged repository answers every request with 304.
 func TestFailedRepoPollStillReportsTheChangeLater(t *testing.T) {
+	t.Parallel()
 	gh := fakegithub.New()
 	defer gh.Close()
 	gh.SetRepo("acme/app", func(*fakegithub.Repo) {})
@@ -2073,6 +2172,7 @@ func TestFailedRepoPollStillReportsTheChangeLater(t *testing.T) {
 // names the commented issue and author so downstream automation cannot confuse
 // it with traffic on the PR.
 func TestRepoCommentSummaryNamesTargetAndAuthorWithPRUpdateAndBursts(t *testing.T) {
+	t.Parallel()
 	gh := fakegithub.New()
 	defer gh.Close()
 	gh.SetRepo("acme/app", func(*fakegithub.Repo) {})
@@ -2158,6 +2258,7 @@ func TestRepoCommentSummaryNamesTargetAndAuthorWithPRUpdateAndBursts(t *testing.
 // Upgrading from a persisted v0.4.0 SQLite snapshot emits zero spurious wakes
 // when the repository is unchanged, and formats the first new comment cleanly.
 func TestRepoLiveUpgradeFromV040Snapshot(t *testing.T) {
+	t.Parallel()
 	gh := fakegithub.New()
 	defer gh.Close()
 	gh.SetRepo("acme/app", func(*fakegithub.Repo) {})
@@ -2237,7 +2338,6 @@ func TestRepoLiveUpgradeFromV040Snapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Setenv("GITHUB_TOKEN", "test-token")
 	cfg := fmt.Sprintf(`
 github_api_url: %s
 targets:
@@ -2266,6 +2366,7 @@ watches:
 // A daemon starting after a crash recovers any outbox rows left delivering
 // immediately on startup.
 func TestRestartRecoversOrphanedDeliveringRowsImmediately(t *testing.T) {
+	t.Parallel()
 	bot := newWakeRecorder(t)
 	bot.setDown(true)
 	cfg := fmt.Sprintf(`
@@ -2312,12 +2413,12 @@ routes:
 // A value-based ignore filter on workflows must apply after unknown runs
 // resolve to their stored state, so workflows and workflows_state always agree.
 func TestRepoWorkflowsValueIgnoreStaysInSyncWithState(t *testing.T) {
+	t.Parallel()
 	gh := fakegithub.New()
 	defer gh.Close()
 	gh.SetRepo("acme/app", func(r *fakegithub.Repo) {
 		r.Runs = []fakegithub.Check{{Name: "CI", Status: "completed", Conclusion: "failure", WorkflowID: 1, RunNumber: 1}}
 	})
-	t.Setenv("GITHUB_TOKEN", "test-token")
 	dir := t.TempDir()
 	h := startIn(t, dir, fmt.Sprintf(`
 github_api_url: %s
@@ -2414,6 +2515,7 @@ func TestControlPlaneValidationAndBounds(t *testing.T) {
 // Active API watches persisted in SQLite keep their compiled policy semantics
 // across daemon restarts.
 func TestRestartKeepsPersistedAPIWatchPolicy(t *testing.T) {
+	t.Parallel()
 	var state atomic.Value
 	state.Store("a")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2443,6 +2545,7 @@ func TestRestartKeepsPersistedAPIWatchPolicy(t *testing.T) {
 // old reviews absent from snapshot.reviews) and for PRs that enter the window
 // after restart. A genuinely new review after restart still wakes.
 func TestRepoWatchRestartQuietProducesZeroFalseReviewWakes(t *testing.T) {
+	t.Parallel()
 	gh := fakegithub.New()
 	defer gh.Close()
 	gh.SetRepo("acme/app", func(*fakegithub.Repo) {})
@@ -2459,7 +2562,6 @@ func TestRepoWatchRestartQuietProducesZeroFalseReviewWakes(t *testing.T) {
 			}
 		})
 	}
-	t.Setenv("GITHUB_TOKEN", "test-token")
 	cfg := fmt.Sprintf(`
 github_api_url: %s
 targets:
@@ -2530,6 +2632,7 @@ watches:
 // A >100-comment burst that arrives while rouse serve is down must not drop
 // comments pushed past page 1 when the daemon restarts.
 func TestRepoWatchRestartDoesNotDropCommentBurstsDuringDowntime(t *testing.T) {
+	t.Parallel()
 	gh := fakegithub.New()
 	defer gh.Close()
 	gh.SetRepo("acme/app", func(*fakegithub.Repo) {})
@@ -2537,7 +2640,6 @@ func TestRepoWatchRestartDoesNotDropCommentBurstsDuringDowntime(t *testing.T) {
 		i.Title = "flaky test"
 		i.Comments = []fakegithub.Comment{{ID: 1, User: "alice", Body: "initial report"}}
 	})
-	t.Setenv("GITHUB_TOKEN", "test-token")
 	cfg := fmt.Sprintf(`
 github_api_url: %s
 targets:
@@ -2656,6 +2758,7 @@ func TestRegistrationVerificationFailsFastAndRedactsSecrets(t *testing.T) {
 // A verified github.repo watch commits its initial durable RepoCursor
 // atomically alongside its baseline snapshot at registration time.
 func TestRegistrationVerificationCommitsInitialRepoCursorAtomically(t *testing.T) {
+	t.Parallel()
 	gh := fakegithub.New()
 	defer gh.Close()
 	gh.SetRepo("acme/app", func(*fakegithub.Repo) {})
@@ -2676,6 +2779,7 @@ func TestRegistrationVerificationCommitsInitialRepoCursorAtomically(t *testing.T
 }
 
 func TestRegistrationVerificationBaselinesWithoutDoublePollAndEmitInitial(t *testing.T) {
+	t.Parallel()
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
@@ -2718,6 +2822,7 @@ func TestRegistrationVerificationBaselinesWithoutDoublePollAndEmitInitial(t *tes
 }
 
 func TestNoVerifyRegistersUnreachableWatchImmediately(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 	}))
@@ -2734,6 +2839,7 @@ func TestNoVerifyRegistersUnreachableWatchImmediately(t *testing.T) {
 }
 
 func TestPermanentFailureEmitsSingleErrorWakeBacksOffAndResetsOnRecovery(t *testing.T) {
+	t.Parallel()
 	var code atomic.Int32
 	code.Store(http.StatusOK)
 	var polls atomic.Int32
@@ -2811,6 +2917,7 @@ func TestPermanentFailureEmitsSingleErrorWakeBacksOffAndResetsOnRecovery(t *test
 }
 
 func TestPermanentAuthAndForbiddenCodesTriggerErrorWake(t *testing.T) {
+	t.Parallel()
 	for _, statusCode := range []int{http.StatusUnauthorized, http.StatusForbidden} {
 		t.Run(fmt.Sprintf("status_%d", statusCode), func(t *testing.T) {
 			var code atomic.Int32
@@ -2885,16 +2992,10 @@ func TestGitHub401RefreshesTokenBeforeErrorWake(t *testing.T) {
 }
 
 func TestTransientFailuresEmitSingleErrorWakeAtThresholdAndReset(t *testing.T) {
+	t.Parallel()
 	var failing atomic.Bool
-	var failPolls atomic.Int32
-	allowFifth := make(chan struct{})
-	releaseFifth := sync.OnceFunc(func() { close(allowFifth) })
-	t.Cleanup(releaseFifth)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if failing.Load() {
-			if failPolls.Add(1) == int32(DefaultTransientFailureThreshold) {
-				<-allowFifth
-			}
 			w.WriteHeader(http.StatusInternalServerError)
 			w.Write([]byte("internal error"))
 			return
@@ -2905,36 +3006,44 @@ func TestTransientFailuresEmitSingleErrorWakeAtThresholdAndReset(t *testing.T) {
 
 	agent := newWakeRecorder(t)
 	opts := quiet()
-	opts.PollBackoffMax = 500 * time.Millisecond
+	opts.PollBackoffMax = 2 * time.Hour
 	h := startIn(t, t.TempDir(), fmt.Sprintf("targets:\n  agent: {type: webhook, url: %s}\n", agent.srv.URL), opts)
 
-	w := h.watch(api.WatchSpec{Kind: "http.json", Ref: srv.URL, Fields: map[string]string{"s": "s"}, Target: "agent", Interval: "250ms"})
+	w := h.watch(api.WatchSpec{Kind: "http.json", Ref: srv.URL, Fields: map[string]string{"s": "s"}, Target: "agent", Interval: "1h"})
+	// poll lets the next poll come due and waits until failures says it is recorded.
+	poll := func(failures int) store.Watch {
+		t.Helper()
+		h.pass(3 * time.Hour)
+		var st store.Watch
+		eventually(t, fmt.Sprintf("a poll that leaves %d failures", failures), func() bool {
+			var err error
+			st, err = h.d.store.Watch(context.Background(), w.ID)
+			return err == nil && st.ConsecutiveFailures == failures
+		})
+		return st
+	}
 
 	// First N-1 (4) transient 500s must NOT emit an error wake and must stay at
 	// normal interval cadence (no exponential doubling yet).
 	failing.Store(true)
-	eventually(t, "4 transient failures recorded", func() bool {
-		st, err := h.d.store.Watch(context.Background(), w.ID)
-		return err == nil && st.ConsecutiveFailures == DefaultTransientFailureThreshold-1
-	})
-	st, _ := h.d.store.Watch(context.Background(), w.ID)
+	var st store.Watch
+	for n := range DefaultTransientFailureThreshold - 1 {
+		st = poll(n + 1)
+	}
 	if st.ErrorWoken || len(agent.got()) != 0 {
 		t.Fatalf("emitted error wake before threshold: error_woken=%v wakes=%+v", st.ErrorWoken, agent.got())
 	}
-	if gap := st.NextPollAt.Sub(st.LastPollAt); gap >= 450*time.Millisecond {
-		t.Fatalf("transient failure %d backed off before error wake: gap=%s (want normal ~250ms interval)", st.ConsecutiveFailures, gap)
+	if gap := st.NextPollAt.Sub(st.LastPollAt); gap >= 90*time.Minute {
+		t.Fatalf("transient failure %d backed off before error wake: gap=%s (want the normal 1h interval)", st.ConsecutiveFailures, gap)
 	}
 
 	// Failure N (5) emits exactly one error wake and starts exponential backoff;
 	// subsequent failures do not emit a second wake.
-	releaseFifth()
+	poll(DefaultTransientFailureThreshold)
 	eventually(t, "error wake at threshold", func() bool { return len(agent.got()) == 1 })
-	eventually(t, "failure past threshold", func() bool {
-		st, err := h.d.store.Watch(context.Background(), w.ID)
-		return err == nil && st.ConsecutiveFailures >= DefaultTransientFailureThreshold+2
-	})
-	if st, _ := h.d.store.Watch(context.Background(), w.ID); st.NextPollAt.Sub(st.LastPollAt) < 500*time.Millisecond {
-		t.Fatalf("expected backoff >= 500ms after error wake, got %s", st.NextPollAt.Sub(st.LastPollAt))
+	poll(DefaultTransientFailureThreshold + 1)
+	if st = poll(DefaultTransientFailureThreshold + 2); st.NextPollAt.Sub(st.LastPollAt) < 2*time.Hour {
+		t.Fatalf("expected backoff >= 2h after error wake, got %s", st.NextPollAt.Sub(st.LastPollAt))
 	}
 	if len(agent.got()) != 1 {
 		t.Fatalf("got %d wakes during transient outage, want 1", len(agent.got()))
@@ -2945,15 +3054,18 @@ func TestTransientFailuresEmitSingleErrorWakeAtThresholdAndReset(t *testing.T) {
 
 	// Recovery resets consecutive_failures and error_woken so a later outage wakes once again.
 	failing.Store(false)
-	eventually(t, "recovery from transient outage", func() bool {
-		st, err := h.d.store.Watch(context.Background(), w.ID)
-		return err == nil && st.ConsecutiveFailures == 0 && !st.ErrorWoken
-	})
+	if st = poll(0); st.ErrorWoken {
+		t.Fatal("recovery from the transient outage kept error_woken")
+	}
 	failing.Store(true)
+	for n := range DefaultTransientFailureThreshold {
+		poll(n + 1)
+	}
 	eventually(t, "second transient outage wake", func() bool { return len(agent.got()) == 2 })
 }
 
 func TestRateLimitDoesNotTriggerErrorWake(t *testing.T) {
+	t.Parallel()
 	for name, respond := range map[string]func(http.ResponseWriter){
 		"429 Too Many Requests": func(w http.ResponseWriter) {
 			w.Header().Set("Retry-After", "1")
@@ -3004,6 +3116,7 @@ func TestRateLimitDoesNotTriggerErrorWake(t *testing.T) {
 // (both with last-known snapshot state and on a --no-verify watch with no
 // snapshot yet) without wedging or head-of-line blocking later transitions.
 func TestErrorWakePreservesStateAndNeverHeadOfLineBlocksExecTarget(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "deliveries.log")
 	hookPath := filepath.Join(dir, "hook.sh")
@@ -3092,11 +3205,11 @@ targets:
 	}
 }
 
+// Not parallel: it measures how long the shutdown takes.
 func TestRegistrationVerificationCancelsOnDaemonShutdown(t *testing.T) {
 	arrived := make(chan struct{}, 1)
 	release := make(chan struct{})
 	releaseOnce := sync.OnceFunc(func() { close(release) })
-	t.Cleanup(releaseOnce)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
 		case arrived <- struct{}{}:
@@ -3108,6 +3221,7 @@ func TestRegistrationVerificationCancelsOnDaemonShutdown(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
+	defer releaseOnce()
 
 	h := start(t, "targets:\n  a: {type: exec, command: [\"true\"]}\n")
 	regErr := make(chan error, 1)
@@ -3129,6 +3243,7 @@ func TestRegistrationVerificationCancelsOnDaemonShutdown(t *testing.T) {
 }
 
 func TestConfigWatchesStaggerOnStartup(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte(`{"s":"ok"}`))
 	}))
@@ -3181,6 +3296,7 @@ watches:
 // not backdated to poll start before network I/O ran. watches.last_poll_at
 // must still reflect poll start.
 func TestPollOutboxCreatedAtExcludesPollFetchDuration(t *testing.T) {
+	t.Parallel()
 	const simulatedFetch = 10 * time.Second
 	var mu sync.Mutex
 	clock := time.Date(2026, 12, 21, 3, 0, 0, 0, time.UTC)
@@ -3269,6 +3385,7 @@ targets:
 }
 
 func TestAPIWatchesStatusFilter(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/done" {
 			w.Write([]byte(`{"s":"done"}`))

@@ -160,6 +160,7 @@ func (s *stepped) wantRoute(want ...string) {
 
 // A poll reports only what came before it, however close behind a delivery is.
 func TestFoldDuringTheCompletingPollIsKept(t *testing.T) {
+	t.Parallel()
 	for _, after := range []time.Duration{500 * time.Microsecond, time.Millisecond} {
 		t.Run(after.String(), func(t *testing.T) {
 			s := newStepped(t, api.PolicySpec{})
@@ -179,6 +180,7 @@ func TestFoldDuringTheCompletingPollIsKept(t *testing.T) {
 // Past the deadline but before the watch is swept, a new delivery goes to the
 // route. The one folded before it goes first.
 func TestFoldsFallBackInOrder(t *testing.T) {
+	t.Parallel()
 	s := newStepped(t, api.PolicySpec{})
 	w := s.watch(`,"ttl":"1h"`)
 	s.hook(w, "one")
@@ -191,6 +193,7 @@ func TestFoldsFallBackInOrder(t *testing.T) {
 
 // Deliveries the watch reported cost the route none of its noisy wakes.
 func TestReportedFoldsSpendNoNoisyWakes(t *testing.T) {
+	t.Parallel()
 	for name, max := range map[string]int{"budget": 1, "cooldown": 5} {
 		t.Run(name, func(t *testing.T) {
 			policy := api.PolicySpec{Noisy: []string{"s"}, MaxNoisyWakes: &max}
@@ -215,6 +218,7 @@ func TestReportedFoldsSpendNoNoisyWakes(t *testing.T) {
 
 // The one that falls back pays, as if it had never waited.
 func TestFoldThatFallsBackSpendsANoisyWake(t *testing.T) {
+	t.Parallel()
 	one := 1
 	s := newStepped(t, api.PolicySpec{Noisy: []string{"s"}, MaxNoisyWakes: &one})
 	w := s.watch("")
@@ -231,6 +235,7 @@ func TestFoldThatFallsBackSpendsANoisyWake(t *testing.T) {
 // A watch added after a delivery starts from the changed state, so it has
 // nothing to report. The delivery is still the first watch's.
 func TestFoldIsNotLeftToAReplacementWatch(t *testing.T) {
+	t.Parallel()
 	s := newStepped(t, api.PolicySpec{})
 	first := s.watch("")
 	s.hook(first, "merged")
@@ -244,6 +249,7 @@ func TestFoldIsNotLeftToAReplacementWatch(t *testing.T) {
 
 // Deliveries that waited when the route stopped folding go before new ones.
 func TestTurningFoldOffKeepsDeliveriesInOrder(t *testing.T) {
+	t.Parallel()
 	s := newStepped(t, api.PolicySpec{})
 	w := s.watch("")
 	s.hook(w, "one")
@@ -258,6 +264,7 @@ func TestTurningFoldOffKeepsDeliveriesInOrder(t *testing.T) {
 // The loop can claim a watch again during its poll, and get to that claim only
 // after the poll has ended and the watch may no longer poll.
 func TestStaleClaimSendsNoRequest(t *testing.T) {
+	t.Parallel()
 	for name, tc := range map[string]struct {
 		answer string
 		after  func(s *stepped, w api.Watch)

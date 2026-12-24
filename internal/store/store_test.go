@@ -1366,7 +1366,8 @@ func TestPruneHistory(t *testing.T) {
 	if err != nil || c == nil {
 		t.Fatalf("claim old-dead: %+v %v", c, err)
 	}
-	if err := s.Failed(ctx, c, oldTime.Add(time.Minute), 1, "boom"); err != nil {
+	s.SetNow(func() time.Time { return oldTime.Add(time.Minute) })
+	if err := s.Failed(ctx, c, newTime.Add(time.Hour), 1, "boom"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1376,7 +1377,8 @@ func TestPruneHistory(t *testing.T) {
 	if err != nil || c == nil {
 		t.Fatalf("claim recently-dead: %+v %v", c, err)
 	}
-	if err := s.Failed(ctx, c, newTime, 1, "boom"); err != nil {
+	s.SetNow(func() time.Time { return newTime })
+	if err := s.Failed(ctx, c, newTime.Add(time.Hour), 1, "boom"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1386,9 +1388,11 @@ func TestPruneHistory(t *testing.T) {
 	if err != nil || c == nil {
 		t.Fatalf("claim at-cutoff-dead: %+v %v", c, err)
 	}
-	if err := s.Failed(ctx, c, cutoff, 1, "boom"); err != nil {
+	s.SetNow(func() time.Time { return cutoff })
+	if err := s.Failed(ctx, c, newTime.Add(time.Hour), 1, "boom"); err != nil {
 		t.Fatal(err)
 	}
+	s.SetNow(nil)
 
 	// 6. Aged pending row -> NEVER pruned, event kept.
 	enqueue(t, s, "old-pending", 1, oldTime)

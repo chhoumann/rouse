@@ -135,6 +135,7 @@ curl -fsSL https://raw.githubusercontent.com/chhoumann/rouse/main/skills/rouse/S
 - Snapshot, event, delivery ID and outbox rows commit in one SQLite transaction. A crash leaves all of them or none.
 - Delivery is at least once. A crash at the wrong moment can repeat a wake, so dedupe on `event_id`.
 - Each subject reaches each target in order. A slow target never holds up another.
+- A failed delivery is retried for about 18 hours. One that cannot succeed, such as a 404 or an exit code you list, is marked dead at once.
 - A watch that keeps failing sends one `error` wake, then backs off until the source recovers.
 
 [TLA+ models](spec/README.md) of the engine, outbox, dedupe and watch lifecycle are checked with TLC and Spock, and the [test suite](docs/reference.md#verification) runs the daemon against a fake GitHub API.

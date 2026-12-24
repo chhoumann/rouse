@@ -27,7 +27,10 @@ type Worker struct {
 	// CheckInline, when set, vets an inline webhook's URL before each delivery,
 	// given the origin of the watch that queued it.
 	CheckInline func(watchOrigin, url string) error
-	Now         func() time.Time
+	// Unwatch, when set, is called with the watch of a wake whose recipient is
+	// gone, once that wake is recorded as dead.
+	Unwatch func(ctx context.Context, watchID string)
+	Now     func() time.Time
 	// Backoff after the nth failure is BackoffBase * 2^(n-1), capped at
 	// BackoffMax, with jitter down to half.
 	BackoffBase, BackoffMax time.Duration
@@ -244,6 +247,10 @@ func (w *Worker) DeliverOne(ctx context.Context, targetName string) (bool, error
 			err = t.Deliver(hopCtx, env)
 		}
 	}
+	permanent, isPermanent := errors.AsType[*target.PermanentError](err)
+	if isPermanent {
+		maxAttempts = 0 // Every row has used up its attempts.
+	}
 	span.Duration, span.Failed, span.HTTPStatus = time.Since(started), err != nil, hop.HTTPStatus
 	switch {
 	case err == nil:
@@ -275,10 +282,26 @@ func (w *Worker) DeliverOne(ctx context.Context, targetName string) (bool, error
 		for _, r := range claim.Rows {
 			attempts = max(attempts, r.Attempts)
 		}
-		w.log().Warn("delivery failed", "target", targetName, "subject", last.Subject, "event", last.EventID, "attempt", attempts, "err", err)
-		return true, w.record(ctx, func(ctx context.Context) error {
+		level := slog.LevelWarn
+		if isPermanent {
+			level = slog.LevelError
+		}
+		attrs := []any{"target", targetName, "subject", last.Subject, "event", last.EventID, "watch_id", last.WatchID, "attempt", attempts, "permanent", isPermanent}
+		if hop.ExitCode != 0 {
+			attrs = append(attrs, "exit_code", hop.ExitCode)
+		}
+		if hop.HTTPStatus != 0 {
+			attrs = append(attrs, "http_status", hop.HTTPStatus)
+		}
+		w.log().Log(ctx, level, "delivery failed", append(attrs, "err", err)...)
+		recordErr := w.record(ctx, func(ctx context.Context) error {
 			return w.Store.Failed(ctx, claim, w.now().Add(w.backoff(attempts)), maxAttempts, err.Error())
 		})
+		// A stop before this leaves the watch to its next wake, which fails the same way.
+		if recordErr == nil && isPermanent && permanent.Unwatch && last.WatchID != "" && w.Unwatch != nil {
+			w.Unwatch(ctx, last.WatchID)
+		}
+		return true, recordErr
 	}
 	w.log().Info("delivered", "target", targetName, "subject", last.Subject, "event", last.EventID, "count", len(claim.Rows))
 	return true, w.record(ctx, func(ctx context.Context) error {

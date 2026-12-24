@@ -52,10 +52,13 @@ func TestSpockRandomWatchLives(t *testing.T) {
 		for _, r := range walks[i] {
 			for _, l := range r.lines {
 				taken[l.Action]++
+				if l.Action == "answer" {
+					taken[l.Args[0].(string)]++
+				}
 			}
 		}
 		t.Logf("%s walks took %v", model, taken)
-		for _, want := range []string{"fetch", "commit", "deadline", "expire", "unwatch", "cancel_ref", "claim", "answer", "record", "shutdown", "crash", "retry"} {
+		for _, want := range []string{"fetch", "commit", "deadline", "expire", "unwatch", "cancel_ref", "claim", "accepted", "refused", "rejected", "lost", "record", "shutdown", "crash", "retry"} {
 			if taken[want] == 0 {
 				t.Errorf("no %s walk took %s", model, want)
 			}
@@ -224,7 +227,7 @@ func (r *watchTrace) walk(rng *rand.Rand, ops int) {
 				r.claimByHand()
 			}
 		case op < 75:
-			r.answer([]string{"accepted", "accepted", "refused", "refused", "lost"}[rng.IntN(5)])
+			r.answer([]string{"accepted", "accepted", "refused", "refused", "rejected", "lost"}[rng.IntN(6)])
 		case op < 83:
 			r.recordByHand()
 		case op < 87:
@@ -355,7 +358,7 @@ func (r *watchTrace) claimByHand() {
 
 func (r *watchTrace) answer(outcome string) {
 	take := func(events []int64) {
-		if outcome != "refused" {
+		if outcome == "accepted" || outcome == "lost" {
 			for _, id := range events {
 				r.accepted[id]++
 			}
@@ -373,7 +376,7 @@ func (r *watchTrace) answer(outcome string) {
 	case r.inFlight != nil:
 		take(r.inFlight.events)
 		// A lost answer is a gateway that fails after the target took the wake.
-		code := map[string]int{"accepted": http.StatusOK, "refused": http.StatusServiceUnavailable, "lost": http.StatusBadGateway}[outcome]
+		code := map[string]int{"accepted": http.StatusOK, "refused": http.StatusServiceUnavailable, "rejected": http.StatusGone, "lost": http.StatusBadGateway}[outcome]
 		r.verdict <- code
 		must(r.t, <-r.inFlight.done)
 		r.inFlight.cancel()
@@ -386,9 +389,12 @@ func (r *watchTrace) recordByHand() {
 	if r.byHand == nil || r.answered == "" {
 		return
 	}
-	if r.answered == "accepted" {
+	switch r.answered {
+	case "accepted":
 		must(r.t, r.store.Delivered(r.t.Context(), r.byHand, r.now()))
-	} else {
+	case "rejected":
+		must(r.t, r.store.Failed(r.t.Context(), r.byHand, r.now(), 0, "rejected"))
+	default:
 		must(r.t, r.store.Failed(r.t.Context(), r.byHand, r.now(), watchMaxAttempts, "refused"))
 	}
 	r.byHand = nil

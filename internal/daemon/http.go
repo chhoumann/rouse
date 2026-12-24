@@ -333,7 +333,7 @@ func (d *Daemon) apiDeleteWatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	if err := d.store.DeleteWatch(r.Context(), id); err != nil {
+	if err := d.unwatch(r.Context(), id); err != nil {
 		if ifExists && errors.Is(err, store.ErrNotFound) {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -341,10 +341,6 @@ func (d *Daemon) apiDeleteWatch(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
-	d.mu.Lock()
-	d.dropPollerLocked(id)
-	d.mu.Unlock()
-	d.outbox.Notify()
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -458,6 +454,7 @@ func (d *Daemon) apiStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, api.Status{
 		Version: d.opts.Version, StartedAt: d.started, DB: d.cfg.DB, Listen: d.HTTPAddr(), Socket: d.cfg.UnixSocket,
 		Targets: d.targetNames(), Routes: len(d.routes), Watches: counts.Watches, Outbox: counts.Outbox, Events: counts.Events, Folded: counts.Folds,
+		Delivery: api.DeliveryHealth(counts.Delivery),
 	})
 }
 

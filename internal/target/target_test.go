@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -153,6 +154,67 @@ func TestExecFailuresAndTimeouts(t *testing.T) {
 	}
 }
 
+func TestExecPermanentExitCodes(t *testing.T) {
+	for _, tc := range []struct {
+		name, script       string
+		code               int
+		permanent, unwatch bool
+	}{
+		{"unlisted", "exit 1", 1, false, false},
+		{"ssh transport", "exit 255", 255, false, false},
+		{"signal", "kill -9 $$", -1, false, false},
+		{"permanent", "echo no such user; exit 65", 65, true, false},
+		{"gone", "echo no such user; exit 67", 67, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tg, err := New("agent", Config{Type: "exec", Command: []string{"sh", "-c", tc.script}, PermanentExitCodes: []int{65}, UnwatchExitCodes: []int{67}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			hop := &Hop{}
+			err = tg.Deliver(WithHop(context.Background(), hop), env)
+			perm, ok := errors.AsType[*PermanentError](err)
+			if err == nil || ok != tc.permanent || ok && perm.Unwatch != tc.unwatch || hop.ExitCode != tc.code {
+				t.Fatalf("err = %#v, exit code %d", err, hop.ExitCode)
+			}
+			if tc.permanent && !strings.Contains(err.Error(), "no such user") {
+				t.Fatalf("err = %v, want the command's output", err)
+			}
+		})
+	}
+}
+
+func TestWebhookPermanentStatuses(t *testing.T) {
+	var status int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(status) }))
+	addr := srv.URL
+	tg, err := New("bot", Config{Type: "webhook", URL: addr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deliver := func() (failed, permanent bool) {
+		err := tg.Deliver(context.Background(), env)
+		perm, ok := errors.AsType[*PermanentError](err)
+		if ok && perm.Unwatch {
+			t.Errorf("status %d unwatches", status)
+		}
+		return err != nil, ok
+	}
+	for code, permanent := range map[int]bool{
+		400: true, 401: true, 403: true, 404: true, 410: true, 413: true, 422: true,
+		302: false, 408: false, 409: false, 425: false, 429: false, 500: false, 502: false, 503: false, 504: false,
+	} {
+		status = code
+		if failed, got := deliver(); !failed || got != permanent {
+			t.Errorf("status %d: failed %v, permanent %v, want permanent %v", code, failed, got, permanent)
+		}
+	}
+	srv.Close()
+	if failed, permanent := deliver(); !failed || permanent {
+		t.Errorf("refused connection: failed %v, permanent %v", failed, permanent)
+	}
+}
+
 func TestWebhookSignsAndChecksStatus(t *testing.T) {
 	t.Setenv("WAKE_SECRET", "k")
 	t.Setenv("WAKE_TOKEN", "tok")
@@ -195,6 +257,11 @@ func TestNewRejectsBadConfig(t *testing.T) {
 		"unset hdr env":  {Type: "webhook", URL: "http://x", Headers: map[string]string{"Authorization": "Bearer ${UNSET_TARGET_HDR}"}},
 		"templated exe":  {Type: "exec", Command: []string{"{{.Args.bin}}", "x"}},
 		"field typo":     {Type: "exec", Command: []string{"true", "{{.Summry}}"}},
+		"exit code 0":    {Type: "exec", Command: []string{"true"}, PermanentExitCodes: []int{67, 0}},
+		"exit code 256":  {Type: "exec", Command: []string{"true"}, PermanentExitCodes: []int{256}},
+		"exit code -1":   {Type: "exec", Command: []string{"true"}, UnwatchExitCodes: []int{-1}},
+		"webhook exit":   {Type: "webhook", URL: "http://x", PermanentExitCodes: []int{67}},
+		"webhook gone":   {Type: "webhook", URL: "http://x", UnwatchExitCodes: []int{67}},
 	} {
 		if _, err := New("x", cfg); err == nil {
 			t.Errorf("%s: accepted", name)

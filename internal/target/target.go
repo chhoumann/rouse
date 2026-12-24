@@ -64,6 +64,12 @@ type Config struct {
 	Coalesce bool `json:"coalesce"`
 	// MaxAttempts before a wake is marked dead. Default 300.
 	MaxAttempts int `json:"max_attempts"`
+	// PermanentExitCodes are the exit codes with which an exec command says that
+	// no later attempt can succeed. The wake is marked dead at once.
+	PermanentExitCodes []int `json:"permanent_exit_codes"`
+	// UnwatchExitCodes are permanent too, and say that the recipient is gone for
+	// good. A watch added through the API that wakes nothing else is unwatched.
+	UnwatchExitCodes []int `json:"unwatch_exit_codes"`
 }
 
 // InlineWebhookName is the reserved built-in outbox target name for standalone
@@ -90,9 +96,11 @@ type WebhookSpec struct {
 	ExpireBody      json.RawMessage   `json:"expire_body,omitempty"`
 }
 
-// 300 attempts at the outbox's 5 minute backoff cap span about a day.
 const (
-	DefaultTimeout     = 30 * time.Second
+	DefaultTimeout = 30 * time.Second
+	// DefaultMaxAttempts has to outlast a receiver that is off overnight, such as
+	// a sleeping laptop. At the outbox's 5 minute backoff cap, which jitter cuts
+	// to 3m45s on average, 300 attempts span about 18 hours.
 	DefaultMaxAttempts = 300
 	// maxSecretFileBytes matches standard HTTP header limits so a misconfigured
 	// file: secret ref cannot pull an unbounded file into memory.
@@ -127,7 +135,20 @@ type Hop struct {
 	Trace trace.Context
 	// HTTPStatus is set to the status a webhook answers with.
 	HTTPStatus int
+	// ExitCode is set to the code a command fails with, or -1 if a signal ended it.
+	ExitCode int
 }
+
+// PermanentError is a failed delivery that no later attempt can make good.
+type PermanentError struct {
+	Err error
+	// Unwatch is set when the recipient is gone, so that later wakes for it would
+	// fail as well.
+	Unwatch bool
+}
+
+func (e *PermanentError) Error() string { return e.Err.Error() }
+func (e *PermanentError) Unwrap() error { return e.Err }
 
 type hopKey struct{}
 
@@ -184,6 +205,14 @@ func New(name string, cfg Config) (*Target, error) {
 			return nil, fmt.Errorf("timeout: want a positive duration, got %q", cfg.Timeout)
 		}
 		t.Timeout = d
+	}
+	if cfg.Type != "exec" && len(cfg.PermanentExitCodes)+len(cfg.UnwatchExitCodes) > 0 {
+		return nil, errors.New("permanent_exit_codes and unwatch_exit_codes need type exec")
+	}
+	for _, code := range slices.Concat(cfg.PermanentExitCodes, cfg.UnwatchExitCodes) {
+		if code < 1 || code > 255 {
+			return nil, fmt.Errorf("permanent_exit_codes and unwatch_exit_codes: want codes from 1 to 255, got %d", code)
+		}
 	}
 	var err error
 	switch cfg.Type {
@@ -482,10 +511,22 @@ func execTarget(name string, cfg Config) (func(context.Context, []byte, Envelope
 		cmd.Stdout, cmd.Stderr = &out, &out
 		// After a timeout kill, stop waiting on pipes a grandchild still holds.
 		cmd.WaitDelay = time.Second
-		if err := cmd.Run(); err != nil {
-			return fmt.Errorf("%s: %w: %s", args[0], err, out.String())
+		err := cmd.Run()
+		if err == nil {
+			return nil
 		}
-		return nil
+		failed := fmt.Errorf("%s: %w: %s", args[0], err, out.String())
+		exit, ok := errors.AsType[*exec.ExitError](err)
+		if !ok {
+			return failed
+		}
+		code := exit.ExitCode()
+		hopOf(ctx).ExitCode = code
+		unwatch := slices.Contains(cfg.UnwatchExitCodes, code)
+		if unwatch || slices.Contains(cfg.PermanentExitCodes, code) {
+			return &PermanentError{Err: failed, Unwatch: unwatch}
+		}
+		return failed
 	}
 	return deliver, argv, nil
 }
@@ -1377,7 +1418,23 @@ func sendWebhook(ctx context.Context, cfg webhookRequest, payload []byte, env En
 	}
 	// Redact the whole body before cutting it, so no secret shows in part.
 	quoted := redact.Secrets(strings.TrimSpace(string(respBody)), cfg.secrets...)
-	return fmt.Errorf("%s %s: %s: %s", method, shown, redact.Secrets(resp.Status, cfg.secrets...), quoted[:min(len(quoted), tailMax)])
+	err = fmt.Errorf("%s %s: %s: %s", method, shown, redact.Secrets(resp.Status, cfg.secrets...), quoted[:min(len(quoted), tailMax)])
+	if permanentStatus(resp.StatusCode) {
+		return &PermanentError{Err: err}
+	}
+	return err
+}
+
+// permanentStatus reports whether a webhook's answer blames the request itself,
+// so that sending it again cannot help. The 4xx excepted here are about timing.
+// 409 is one because a receiver answers it to an Idempotency-Key whose first
+// request, such as an attempt that timed out, it is still working on.
+func permanentStatus(code int) bool {
+	switch code {
+	case http.StatusRequestTimeout, http.StatusConflict, http.StatusTooEarly, http.StatusTooManyRequests:
+		return false
+	}
+	return code/100 == 4
 }
 
 // DeliverWebhook resolves secret references from a standalone inline

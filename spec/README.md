@@ -30,7 +30,7 @@ Checked properties:
 
 ## RouseWatch
 
-A poll is claimed and answered in one step and committed in a later one. A delivery is claimed, answered by the target, and recorded in three. An answer may be lost: the target took the wake, but the worker saw an error. A graceful shutdown refunds the attempt it cut short, and a crash does not. An operator may retry a dead or pending row. `RouseWatch.cfg` checks a coalescing target and `RouseWatchFifo.cfg` one that is not.
+A poll is claimed and answered in one step and committed in a later one. A delivery is claimed, answered by the target, and recorded in three. An answer may be lost: the target took the wake, but the worker saw an error. A target may also reject a wake for good. When it does so because the recipient is gone, rouse unwatches, which is the `Unwatch` step. A graceful shutdown refunds the attempt it cut short, and a crash does not. An operator may retry a dead or pending row. `RouseWatch.cfg` checks a coalescing target and `RouseWatchFifo.cfg` one that is not.
 
 | Property | Kind | Meaning |
 |---|---|---|
@@ -40,13 +40,13 @@ A poll is claimed and answered in one step and committed in a later one. A deliv
 | `InFlightIsOwned` | invariant | a row is `delivering` only while a worker holds it |
 | `DeliveredWasAccepted` | invariant | a delivered row was taken by the target |
 | `DuplicatesHaveACause` | invariant | each extra copy of a wake costs a lost answer, a stop or an operator's retry |
-| `DeadSpentItsBudget` | invariant | a dead row used `max_attempts` |
 | `OneErrorWakePerOutage` | invariant | an outage wakes once, at the threshold or on a permanent error |
 | `RetiredIsSilent` | action property | a completed, expired or unwatched watch enqueues nothing more, and `unwatch --ref` leaves retired watches alone |
 | `DeadlineOnlyExpires` | action property | past `expires_at` the only new wake is the expiry, with the last stored state |
 | `ChangesWake` | action property | every change of the snapshot wakes |
 | `WakesAreKept` | action property | the event log only grows, one wake at a time |
 | `ClaimsInOrder` | action property | a claim takes the oldest pending row, or all of them |
+| `DeadHasACause` | action property | a row dies exactly when a refusal uses up `max_attempts` or the target rejects it for good |
 | `SettledIsFinal` | action property | only an operator's retry reopens a dead row, and nothing reopens a delivered one |
 | `EventuallySettled` | liveness | every wake is delivered or dead in the end |
 | `DeadlineRetires` | liveness | a watch past its deadline retires |
@@ -60,14 +60,14 @@ for run in RouseCore:RouseCore RouseCore:RouseBudget RouseWatch:RouseWatch Rouse
 done
 ```
 
-Last run (TLC 1.7.4, OpenJDK 21, 3 workers per run, all four at once), with no error found and 0 states left on the queue in each:
+Last run of each module (TLC 1.7.4; `RouseCore` with 3 workers per run, `RouseWatch` with 4 on a faster machine), with no error found and 0 states left on the queue in each:
 
 | Config | Spock model | Distinct states | Depth | Time |
 |---|---|---|---|---|
 | `RouseCore.cfg` | `rouse_core` | 1,466,140 | 22 | 15min 05s |
 | `RouseBudget.cfg` | `budget` | 585,188 | 17 | 5min 08s |
-| `RouseWatch.cfg` | `coalesce` | 298,315 | 34 | 3min 35s |
-| `RouseWatchFifo.cfg` | `fifo` | 225,989 | 37 | 3min 16s |
+| `RouseWatch.cfg` | `coalesce` | 457,575 | 34 | 13s |
+| `RouseWatchFifo.cfg` | `fifo` | 357,697 | 34 | 10s |
 
 Each `RouseCore` property was also checked against a mutant that breaks it. TLC reported the violation, or Spock where marked:
 
@@ -101,7 +101,8 @@ The `RouseWatch` mutants ran on Spock:
 | a claim takes the newest row | `ClaimsInOrder` |
 | a retry reopens a delivered row | `SettledIsFinal` |
 | a refusal counts as a delivery | `DeliveredWasAccepted` |
-| a row dies on its first refusal | `DeadSpentItsBudget` |
+| a row dies on its first refusal | `DeadHasACause` |
+| a rejected row is retried | `DeadHasACause` |
 | drop fairness for `Expire` | `DeadlineRetires` |
 
 Raising any `Max` bound grows the state space fast.

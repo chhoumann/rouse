@@ -161,8 +161,9 @@ func (s *Store) Delivered(ctx context.Context, c *Claim, now time.Time) error {
 	return err
 }
 
-// Failed returns the claim's rows to the queue at retryAt, or marks a row
-// dead once it has used maxAttempts.
+// Failed returns the claim's rows to the queue at retryAt, or marks a row dead
+// once it has used maxAttempts. A dead row keeps the time it died in
+// next_attempt_at.
 func (s *Store) Failed(ctx context.Context, c *Claim, retryAt time.Time, maxAttempts int, errMsg string) error {
 	if c == nil || c.Stream == "" || c.Target == "" {
 		return errors.New("empty claim")
@@ -170,9 +171,9 @@ func (s *Store) Failed(ctx context.Context, c *Claim, retryAt time.Time, maxAtte
 	_, err := s.execWrite(ctx, `
 		UPDATE outbox INDEXED BY outbox_active_group
 		SET status = CASE WHEN attempts >= ? THEN ? ELSE ? END,
-			next_attempt_at = ?, last_error = ?
+			next_attempt_at = CASE WHEN attempts >= ? THEN ? ELSE ? END, last_error = ?
 		WHERE stream = ? AND target = ? AND `+activeOutbox+` AND status = '`+Delivering+`'`,
-		maxAttempts, Dead, Pending, ms(retryAt), truncate(errMsg), c.Stream, c.Target)
+		maxAttempts, Dead, Pending, maxAttempts, ms(s.now()), ms(retryAt), truncate(errMsg), c.Stream, c.Target)
 	return err
 }
 

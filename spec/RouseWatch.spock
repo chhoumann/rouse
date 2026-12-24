@@ -80,13 +80,13 @@ fn deliver_rows(rows: Seq<Row>) -> Seq<Row> {
     }
 }
 
-// Each row of a coalesced claim spends its own budget.
-fn fail_rows(rows: Seq<Row>) -> Seq<Row> {
+// Each row of a coalesced claim spends its own budget. A rejection ends them all.
+fn fail_rows(rows: Seq<Row>, rejected: Bool) -> Seq<Row> {
     if rows.is_empty() {
         []
     } else {
         let r = rows.head();
-        let status = if r.attempts >= MAX_ATTEMPTS { "dead" } else { "pending" };
+        let status = if rejected || r.attempts >= MAX_ATTEMPTS { "dead" } else { "pending" };
         [
             if is_delivering(r) {
                 Row {
@@ -96,7 +96,7 @@ fn fail_rows(rows: Seq<Row>) -> Seq<Row> {
             } else {
                 r
             },
-        ] ++ fail_rows(rows.tail())
+        ] ++ fail_rows(rows.tail(), rejected)
     }
 }
 
@@ -293,25 +293,25 @@ impl State {
         Self {
             ..self,
             accepted:
-                if outcome == "refused" {
-                    self.accepted
-                } else {
+                if outcome in {"accepted", "lost"} {
                     accept_rows(self.outbox, self.accepted)
+                } else {
+                    self.accepted
                 },
-            worker: if outcome == "accepted" { "accepted" } else { "refused" },
+            worker: if outcome == "lost" { "refused" } else { outcome },
             faults: self.faults + (if outcome == "lost" { 1 } else { 0 }),
         }
     }
 
     action record(self) -> State {
-        require self.worker in {"accepted", "refused"};
+        require self.worker in {"accepted", "refused", "rejected"};
         Self {
             ..self,
             outbox:
                 if self.worker == "accepted" {
                     deliver_rows(self.outbox)
                 } else {
-                    fail_rows(self.outbox)
+                    fail_rows(self.outbox, self.worker == "rejected")
                 },
             worker: "idle",
         }
@@ -319,7 +319,7 @@ impl State {
 
     action shutdown(self) -> State {
         require self.faults < MAX_FAULTS;
-        require self.worker in {"claimed", "refused"};
+        require self.worker in {"claimed", "refused", "rejected"};
         Self {
             ..self,
             outbox: reset_rows(self.outbox, 1),
@@ -365,7 +365,7 @@ impl State {
             self.unwatch(),
             self.cancel_ref(),
             self.claim(),
-            any outcome in {"accepted", "refused", "lost"} {
+            any outcome in {"accepted", "refused", "rejected", "lost"} {
                 self.answer(outcome)
             },
             self.record(),
@@ -427,12 +427,6 @@ impl State {
         }
     }
 
-    fn dead_spent_its_budget(self) -> Bool {
-        all i in 0..self.outbox.len() {
-            self.outbox[i].status == "dead" ==> self.outbox[i].attempts >= MAX_ATTEMPTS
-        }
-    }
-
     fn one_error_wake_per_outage(self) -> Bool {
         self.outage_wakes <= 1 && (self.failures >= THRESHOLD ==> self.outage_wakes == 1)
     }
@@ -477,6 +471,20 @@ impl State {
             all i in 0..j {
                 !is_pending(next.outbox[i])
             }
+        }
+    }
+
+    fn dead_has_a_cause(self, next: State) -> Bool {
+        all i in 0..self.outbox.len() {
+            is_delivering(self.outbox[i])
+            && !is_delivering(next.outbox[i])
+            ==> (next.outbox[i].status == "dead") == (
+                next.worker == "idle" && next.faults == self.faults
+                && (
+                    self.worker == "rejected"
+                    || (self.worker == "refused" && self.outbox[i].attempts >= MAX_ATTEMPTS)
+                )
+            )
         }
     }
 
@@ -528,7 +536,6 @@ model coalesce {
         State::in_flight_is_owned,
         State::delivered_was_accepted,
         State::duplicates_have_a_cause,
-        State::dead_spent_its_budget,
         State::one_error_wake_per_outage,
     ];
     step_properties = [
@@ -537,6 +544,7 @@ model coalesce {
         State::changes_wake,
         State::wakes_are_kept,
         State::claims_in_order,
+        State::dead_has_a_cause,
         State::settled_is_final,
     ];
     fairness = [

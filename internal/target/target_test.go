@@ -201,8 +201,8 @@ func TestWebhookPermanentStatuses(t *testing.T) {
 		return err != nil, ok
 	}
 	for code, permanent := range map[int]bool{
-		400: true, 401: true, 403: true, 404: true, 410: true, 413: true, 422: true,
-		302: false, 408: false, 409: false, 425: false, 429: false, 500: false, 502: false, 503: false, 504: false,
+		400: true, 410: true, 413: true, 414: true, 415: true, 422: true,
+		302: false, 401: false, 403: false, 404: false, 405: false, 408: false, 409: false, 425: false, 429: false, 500: false, 502: false, 503: false, 504: false,
 	} {
 		status = code
 		if failed, got := deliver(); !failed || got != permanent {

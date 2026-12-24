@@ -475,11 +475,10 @@ impl State {
     }
 
     fn dead_has_a_cause(self, next: State) -> Bool {
-        all i in 0..self.outbox.len() {
-            is_delivering(self.outbox[i])
-            && !is_delivering(next.outbox[i])
-            ==> (next.outbox[i].status == "dead") == (
-                next.worker == "idle" && next.faults == self.faults
+        all i in 0..next.outbox.len() {
+            let was = if i < self.outbox.len() { self.outbox[i].status } else { "new" };
+            (was != "dead" && next.outbox[i].status == "dead") == (
+                was == "delivering" && next.worker == "idle" && next.faults == self.faults
                 && (
                     self.worker == "rejected"
                     || (self.worker == "refused" && self.outbox[i].attempts >= MAX_ATTEMPTS)

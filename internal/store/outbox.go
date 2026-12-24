@@ -261,9 +261,11 @@ func (s *Store) Outbox(ctx context.Context, status string, limit int) ([]OutboxR
 	return scanOutboxRows(s.db.QueryContext(ctx, query+` ORDER BY o.id DESC LIMIT ?`, append(args, limit)...))
 }
 
-// Retry makes a dead or pending row due now with a fresh attempt budget.
+// Retry makes a dead or pending row due now with a fresh attempt budget. It
+// clears the last error, so that the row counts as retrying only once it fails
+// again.
 func (s *Store) Retry(ctx context.Context, id int64, now time.Time) error {
-	res, err := s.execWrite(ctx, `UPDATE outbox SET status = ?, attempts = 0, next_attempt_at = ? WHERE id = ? AND status IN (?, ?)`,
+	res, err := s.execWrite(ctx, `UPDATE outbox SET status = ?, attempts = 0, next_attempt_at = ?, last_error = '' WHERE id = ? AND status IN (?, ?)`,
 		Pending, ms(now), id, Dead, Pending)
 	if err != nil {
 		return err

@@ -333,7 +333,7 @@ func (d *Daemon) apiDeleteWatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	if err := d.unwatch(r.Context(), id); err != nil {
+	if err := d.store.DeleteWatch(r.Context(), id); err != nil {
 		if ifExists && errors.Is(err, store.ErrNotFound) {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -341,6 +341,7 @@ func (d *Daemon) apiDeleteWatch(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
+	d.unwatched(id)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -356,12 +357,7 @@ func (d *Daemon) apiDeleteWatchesByRef(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(ids) > 0 {
-		d.mu.Lock()
-		for _, id := range ids {
-			d.dropPollerLocked(id)
-		}
-		d.mu.Unlock()
-		d.outbox.Notify()
+		d.unwatched(ids...)
 	}
 	writeJSON(w, http.StatusOK, api.CancelByRefResult{Ref: ref, Cancelled: len(ids), IDs: ids})
 }

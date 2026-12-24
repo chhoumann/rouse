@@ -2665,3 +2665,46 @@ func TestReconcileRemovesDroppedRouteSnapshots(t *testing.T) {
 		t.Fatalf("after removing route 'drop': dropSnaps=%d dropSeen=%d keepSnaps=%d, want 0, 0, 1", dropSnaps, dropSeen, keepSnaps)
 	}
 }
+
+// A poll can complete a watch between the moment its recipient is found gone
+// and the deletion. A retired watch and one of the config stay.
+func TestDeleteActiveAPIWatch(t *testing.T) {
+	t.Parallel()
+	s := open(t, tempDB(t))
+	s.SetNow(func() time.Time { return t0 })
+	insert := func(id, origin string) {
+		t.Helper()
+		w := Watch{ID: id, Subject: id, Spec: json.RawMessage(`{}`), Origin: origin, Interval: time.Minute}
+		if _, _, err := s.InsertWatchWithBaseline(ctx, w, t0, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range []string{"active", "completed", "expired"} {
+		insert(id, OriginAPI)
+	}
+	insert("config", OriginConfig)
+	complete := Update{Stream: WatchStream("completed"), Subject: "completed", WatchID: "completed",
+		Eval: func(transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
+			return transition.Snapshot{Completed: true}, nil, nil
+		}}
+	if _, err := s.Apply(ctx, t0, Batch{Poll: "completed", Updates: []Update{complete}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE watches SET status = ? WHERE id = 'expired'`, Expired); err != nil {
+		t.Fatal(err)
+	}
+	for id, status := range map[string]string{"completed": Completed, "expired": Expired, "config": Active} {
+		if err := s.DeleteActiveAPIWatch(ctx, id); !errors.Is(err, ErrNotFound) {
+			t.Errorf("delete %s: err = %v, want ErrNotFound", id, err)
+		}
+		if w, err := s.Watch(ctx, id); err != nil || w.Status != status {
+			t.Errorf("%s watch afterwards = %+v, %v", id, w, err)
+		}
+	}
+	if err := s.DeleteActiveAPIWatch(ctx, "active"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Watch(ctx, "active"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("the active watch is still there: %v", err)
+	}
+}

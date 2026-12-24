@@ -296,6 +296,24 @@ func (s *Store) DeleteWatch(ctx context.Context, id string) error {
 	})
 }
 
+// DeleteActiveAPIWatch is DeleteWatch for a watch added through the API that is
+// still active. For any other it changes nothing and returns ErrNotFound.
+func (s *Store) DeleteActiveAPIWatch(ctx context.Context, id string) error {
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		var found bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM watches WHERE id = ? AND status = ? AND origin = ?)`, id, Active, OriginAPI).Scan(&found); err != nil {
+			return err
+		}
+		if !found {
+			return ErrNotFound
+		}
+		if err := deleteWatch(ctx, tx, id); err != nil {
+			return err
+		}
+		return s.releaseFolds(ctx, tx, s.now())
+	})
+}
+
 // DeleteWatchesByRef idempotently cancels all active watches matching ref by
 // removing them and their snapshots in one transaction. Already-completed or
 // expired watches are left untouched. Returns the cancelled watch IDs (empty

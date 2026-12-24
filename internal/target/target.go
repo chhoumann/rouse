@@ -1425,16 +1425,17 @@ func sendWebhook(ctx context.Context, cfg webhookRequest, payload []byte, env En
 	return err
 }
 
-// permanentStatus reports whether a webhook's answer blames the request itself,
-// so that sending it again cannot help. The 4xx excepted here are about timing.
-// 409 is one because a receiver answers it to an Idempotency-Key whose first
-// request, such as an attempt that timed out, it is still working on.
+// permanentStatus reports whether a webhook's answer rules out every later
+// attempt: it blames the request itself, or says that the resource is gone for
+// good. Any other status can pass. A token being rotated answers 401 or 403, and
+// a proxy whose backend restarts answers 404.
 func permanentStatus(code int) bool {
 	switch code {
-	case http.StatusRequestTimeout, http.StatusConflict, http.StatusTooEarly, http.StatusTooManyRequests:
-		return false
+	case http.StatusBadRequest, http.StatusGone, http.StatusRequestEntityTooLarge,
+		http.StatusRequestURITooLong, http.StatusUnsupportedMediaType, http.StatusUnprocessableEntity:
+		return true
 	}
-	return code/100 == 4
+	return false
 }
 
 // DeliverWebhook resolves secret references from a standalone inline

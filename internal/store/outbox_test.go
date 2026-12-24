@@ -875,6 +875,26 @@ func TestDeliveryHealth(t *testing.T) {
 	want("second attempt", DeliveryHealth{Retrying: 1, OldestRetryingAt: t0, MaxRetryingAttempts: 2})
 	fail(c, 2)
 	want("dead", DeliveryHealth{LastDeadAt: now})
+
+	dead, err := s.Outbox(ctx, Dead, 1)
+	if err != nil || len(dead) != 1 {
+		t.Fatalf("dead rows = %+v, %v", dead, err)
+	}
+	if err := s.Retry(ctx, dead[0].ID, t0); err != nil { // Due before b.
+		t.Fatal(err)
+	}
+	want("dead one retried by hand", DeliveryHealth{})
+	c = claim()
+	want("its first attempt", DeliveryHealth{})
+	fail(c, 300)
+	want("failed again", DeliveryHealth{Retrying: 1, OldestRetryingAt: t0, MaxRetryingAttempts: 1})
+	if err := s.Retry(ctx, dead[0].ID, t0); err != nil {
+		t.Fatal(err)
+	}
+	want("retrying one retried by hand", DeliveryHealth{})
+	fail(claim(), 1)
+	want("dead again", DeliveryHealth{LastDeadAt: now})
+
 	c = claim()
 	fail(c, 300)
 	want("another failed", DeliveryHealth{Retrying: 1, OldestRetryingAt: now, MaxRetryingAttempts: 1, LastDeadAt: now})

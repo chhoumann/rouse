@@ -46,7 +46,7 @@ A poll is claimed and answered in one step and committed in a later one. A deliv
 | `ChangesWake` | action property | every change of the snapshot wakes |
 | `WakesAreKept` | action property | the event log only grows, one wake at a time |
 | `ClaimsInOrder` | action property | a claim takes the oldest pending row, or all of them |
-| `DeadHasACause` | action property | a row dies exactly when a refusal uses up `max_attempts` or the target rejects it for good |
+| `DeadHasACause` | action property | a row dies exactly when its delivery ends in a rejection for good or in a refusal that uses up `max_attempts`, so never while pending |
 | `SettledIsFinal` | action property | only an operator's retry reopens a dead row, and nothing reopens a delivered one |
 | `EventuallySettled` | liveness | every wake is delivered or dead in the end |
 | `DeadlineRetires` | liveness | a watch past its deadline retires |
@@ -103,6 +103,8 @@ The `RouseWatch` mutants ran on Spock:
 | a refusal counts as a delivery | `DeliveredWasAccepted` |
 | a row dies on its first refusal | `DeadHasACause` |
 | a rejected row is retried | `DeadHasACause` |
+| `unwatch` marks a pending row dead | `DeadHasACause` |
+| a wake is queued as dead | `DeadHasACause` |
 | drop fairness for `Expire` | `DeadlineRetires` |
 
 Raising any `Max` bound grows the state space fast.

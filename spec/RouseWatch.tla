@@ -285,13 +285,16 @@ ClaimsInOrder ==
        IN  /\ Coalesce \/ Cardinality(claimed) <= 1
            /\ \A j \in claimed : \A i \in 1..(j - 1) : outbox'[i].status # "pending"]_vars
 
-(* A row dies when a refusal uses up its attempts, or at once when the     *)
-(* target rejects it.                                                      *)
+(* A row dies exactly when a delivery of it ends in a rejection, or in a   *)
+(* refusal that uses up its attempts. A new row, a pending one and a       *)
+(* delivery that a stop cuts short never do.                               *)
 DeadHasACause ==
-    [][\A i \in DOMAIN outbox : outbox[i].status = "delivering" /\ outbox'[i].status # "delivering" =>
-        (outbox'[i].status = "dead") =
-            (worker' = "idle" /\ faults' = faults /\
-                (worker = "rejected" \/ (worker = "refused" /\ outbox[i].attempts >= MaxAttempts)))]_vars
+    [][\A i \in DOMAIN outbox' :
+        LET was == IF i \in DOMAIN outbox THEN outbox[i].status ELSE "new"
+        IN  (was # "dead" /\ outbox'[i].status = "dead") =
+                (/\ was = "delivering"
+                 /\ worker' = "idle" /\ faults' = faults
+                 /\ worker = "rejected" \/ (worker = "refused" /\ outbox[i].attempts >= MaxAttempts))]_vars
 
 (* Only an operator's retry reopens a dead row. Nothing reopens a          *)
 (* delivered one.                                                          *)

@@ -897,16 +897,15 @@ func (d *Daemon) expireDueWatches(ctx context.Context) {
 	d.outbox.Notify()
 }
 
-// unwatch removes a watch. Wakes already queued for it still deliver.
-func (d *Daemon) unwatch(ctx context.Context, id string) error {
-	if err := d.store.DeleteWatch(ctx, id); err != nil {
-		return err
-	}
+// unwatched drops the pollers of deleted watches and wakes the outbox, since
+// deleting a watch can release its folds.
+func (d *Daemon) unwatched(ids ...string) {
 	d.mu.Lock()
-	d.dropPollerLocked(id)
+	for _, id := range ids {
+		d.dropPollerLocked(id)
+	}
 	d.mu.Unlock()
 	d.outbox.Notify()
-	return nil
 }
 
 // unwatchGone removes an active watch whose recipient is gone. It keeps a watch
@@ -914,9 +913,6 @@ func (d *Daemon) unwatch(ctx context.Context, id string) error {
 // config may remove.
 func (d *Daemon) unwatchGone(ctx context.Context, id string) {
 	w, err := d.store.Watch(ctx, id)
-	if err == nil && (w.Origin != store.OriginAPI || w.Status != store.Active) {
-		return
-	}
 	var spec api.WatchSpec
 	if err == nil {
 		err = json.Unmarshal(w.Spec, &spec)
@@ -925,10 +921,13 @@ func (d *Daemon) unwatchGone(ctx context.Context, id string) {
 		return
 	}
 	if err == nil {
-		err = d.unwatch(ctx, id)
+		// The spec of an API watch never changes, but a poll may complete the
+		// watch at any time, so the store checks the status as it deletes.
+		err = d.store.DeleteActiveAPIWatch(ctx, id)
 	}
 	switch {
 	case err == nil:
+		d.unwatched(id)
 		d.log.Warn("unwatched, as its recipient is gone", "watch", id, "subject", w.Subject, "ref", w.Ref)
 	case !errors.Is(err, store.ErrNotFound) && ctx.Err() == nil:
 		d.log.Error("unwatch a gone recipient", "watch", id, "err", err)

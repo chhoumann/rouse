@@ -474,6 +474,12 @@ func status(ctx context.Context, c *api.Client, args []string, out io.Writer) er
 	fmt.Fprintf(out, "watches  %d active, %d completed, %d expired\n", s.Watches["active"], s.Watches["completed"], s.Watches["expired"])
 	fmt.Fprintf(out, "outbox   %d pending, %d delivering, %d delivered, %d dead\n",
 		s.Outbox["pending"], s.Outbox["delivering"], s.Outbox["delivered"], s.Outbox["dead"])
+	if d := s.Delivery; d.Retrying > 0 {
+		fmt.Fprintf(out, "retrying %d, up to %d attempts, oldest queued %s\n", d.Retrying, d.MaxRetryingAttempts, ago(d.OldestRetryingAt))
+	}
+	if d := s.Delivery; !d.LastDeadAt.IsZero() {
+		fmt.Fprintf(out, "dead     last one %s\n", ago(d.LastDeadAt))
+	}
 	fmt.Fprintf(out, "events   %d\n", s.Events)
 	fmt.Fprintf(out, "folded   %d waiting for a poll\n", s.Folded)
 	return nil

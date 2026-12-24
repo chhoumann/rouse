@@ -71,11 +71,25 @@ func (s *Store) Routes(ctx context.Context) ([]RouteStats, error) {
 }
 
 type Counts struct {
-	Watches map[string]int
-	Outbox  map[string]int
-	Events  int
-	Folds   int
+	Watches  map[string]int
+	Outbox   map[string]int
+	Events   int
+	Folds    int
+	Delivery DeliveryHealth
 }
+
+// DeliveryHealth describes the wakes targets refuse. A wake is retrying from
+// its first failure until it is delivered or dead, also during an attempt.
+type DeliveryHealth struct {
+	Retrying            int
+	OldestRetryingAt    time.Time // when the oldest of them was queued
+	MaxRetryingAttempts int
+	LastDeadAt          time.Time // of the dead rows still kept
+}
+
+const deliveryHealthQuery = `SELECT COUNT(*), COALESCE(MIN(created_at), 0), COALESCE(MAX(attempts), 0),
+	(SELECT COALESCE(MAX(next_attempt_at), 0) FROM outbox WHERE status = '` + Dead + `')
+	FROM outbox INDEXED BY outbox_active_group WHERE ` + activeOutbox + ` AND last_error != ''`
 
 func (s *Store) Counts(ctx context.Context) (Counts, error) {
 	c := Counts{Watches: map[string]int{}, Outbox: map[string]int{}}
@@ -98,7 +112,12 @@ func (s *Store) Counts(ctx context.Context) (Counts, error) {
 			return c, err
 		}
 	}
-	err := s.db.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM events), (SELECT COUNT(*) FROM folds)`).Scan(&c.Events, &c.Folds)
+	if err := s.db.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM events), (SELECT COUNT(*) FROM folds)`).Scan(&c.Events, &c.Folds); err != nil {
+		return c, err
+	}
+	var oldest, lastDead int64
+	err := s.db.QueryRowContext(ctx, deliveryHealthQuery).Scan(&c.Delivery.Retrying, &oldest, &c.Delivery.MaxRetryingAttempts, &lastDead)
+	c.Delivery.OldestRetryingAt, c.Delivery.LastDeadAt = fromMS(oldest), fromMS(lastDead)
 	return c, err
 }
 

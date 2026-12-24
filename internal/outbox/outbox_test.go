@@ -1,14 +1,18 @@
 package outbox
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -543,5 +547,73 @@ func TestInlineWebhookRetriesWithDeterministicIdempotencyAndRuntimeSecretResolut
 	}
 	if rows, _ := s.Outbox(ctx, store.Delivered, 10); len(rows) != 1 {
 		t.Fatalf("delivered rows = %d, want 1", len(rows))
+	}
+}
+
+// A command says with its exit code whether another attempt can help.
+func TestPermanentFailureIsDeadAfterOneAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		code             int
+		status           string
+		level, permanent string
+		unwatched        []string
+	}{
+		{1, store.Pending, "WARN", "false", nil},
+		{255, store.Pending, "WARN", "false", nil},
+		{65, store.Dead, "ERROR", "true", nil},
+		{67, store.Dead, "ERROR", "true", []string{"w"}},
+	} {
+		t.Run(fmt.Sprint(tc.code), func(t *testing.T) {
+			r := newRig(t, time.Second)
+			var log bytes.Buffer
+			r.w.Log = slog.New(slog.NewTextHandler(&log, nil))
+			agent, err := target.New("agent", target.Config{
+				Type: "exec", Command: []string{"sh", "-c", fmt.Sprintf("exit %d", tc.code)}, Coalesce: true,
+				PermanentExitCodes: []int{65}, UnwatchExitCodes: []int{67},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.w.Targets["agent"] = agent
+			var unwatched []string
+			r.w.Unwatch = func(_ context.Context, id string) {
+				if rows, err := r.s.Outbox(ctx, store.Dead, 10); err != nil || len(rows) != 2 {
+					t.Errorf("unwatched before the wakes were recorded dead: %+v, %v", rows, err)
+				}
+				unwatched = append(unwatched, id)
+			}
+			if _, _, err := r.s.InsertWatchWithBaseline(ctx, store.Watch{ID: "w", Subject: "pr", Spec: json.RawMessage(`{}`), Origin: store.OriginAPI, CreatedAt: r.now}, r.now, nil); err != nil {
+				t.Fatal(err)
+			}
+			for _, status := range []string{"open", "merged"} {
+				if _, err := r.s.Apply(ctx, r.now, store.Batch{Updates: []store.Update{{
+					Stream: store.WatchStream("w"), Subject: "pr", WatchID: "w", Targets: []string{"agent"},
+					Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
+						return transition.Evaluate(prev, transition.Observation{"status": status}, emitInitialPolicy, r.now)
+					},
+				}}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if ok, err := r.w.DeliverOne(ctx, "agent"); !ok || err != nil {
+				t.Fatalf("DeliverOne = %v, %v", ok, err)
+			}
+			rows, err := r.s.Outbox(ctx, "", 10)
+			if err != nil || len(rows) != 2 {
+				t.Fatalf("rows = %+v, %v", rows, err)
+			}
+			for _, row := range rows {
+				if row.Status != tc.status || row.Attempts != 1 {
+					t.Errorf("row %d is %s after %d attempts, want %s after 1", row.ID, row.Status, row.Attempts, tc.status)
+				}
+			}
+			if !slices.Equal(unwatched, tc.unwatched) {
+				t.Errorf("unwatched %q, want %q", unwatched, tc.unwatched)
+			}
+			want := fmt.Sprintf(`level=%s msg="delivery failed" target=agent subject=pr event=2 watch_id=w attempt=1 permanent=%s exit_code=%d err=`, tc.level, tc.permanent, tc.code)
+			if !strings.Contains(log.String(), want) {
+				t.Errorf("log = %s, want %s", log.String(), want)
+			}
+		})
 	}
 }

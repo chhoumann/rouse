@@ -38,7 +38,7 @@ VARIABLES
     poll,        \* the answer of the poll in flight, not yet committed
     log,         \* audit events: [kind, st]
     outbox,      \* outbox[i] is the row for log[i]: [status, attempts]
-    worker,      \* the target worker: idle, claimed, accepted, refused
+    worker,      \* the target worker: idle, claimed, accepted, refused, rejected
     accepted,    \* accepted[i] is how often the target took row i (history)
     outageWakes, \* error wakes since the last good poll (history)
     polls,
@@ -136,6 +136,8 @@ Delete ==
     /\ UNCHANGED <<due, poll, log, outbox, worker, accepted, polls, faults, retries>>
 
 (* unwatch <id> deletes a watch in any status. Queued wakes still deliver. *)
+(* A recipient that is gone unwatches too, some time after the rejected    *)
+(* wake is recorded.                                                       *)
 Unwatch == status # "deleted" /\ Delete
 
 (* unwatch --ref deletes active watches only. *)
@@ -155,25 +157,28 @@ Claim ==
     /\ UNCHANGED <<status, due, snap, failures, woken, poll, log, accepted, outageWakes, polls, faults, retries>>
 
 (* A lost answer is a target that took the wake while the worker saw an    *)
-(* error, such as a timeout.                                               *)
+(* error, such as a timeout. A rejected wake is one the target says it     *)
+(* will never take.                                                        *)
 Answer(outcome) ==
     /\ worker = "claimed"
     /\ outcome = "lost" => faults < MaxFaults
     /\ accepted' = [i \in DOMAIN accepted |->
-           IF outcome # "refused" /\ outbox[i].status = "delivering" THEN accepted[i] + 1 ELSE accepted[i]]
-    /\ worker' = IF outcome = "accepted" THEN "accepted" ELSE "refused"
+           IF outcome \in {"accepted", "lost"} /\ outbox[i].status = "delivering"
+           THEN accepted[i] + 1 ELSE accepted[i]]
+    /\ worker' = IF outcome = "lost" THEN "refused" ELSE outcome
     /\ faults' = faults + (IF outcome = "lost" THEN 1 ELSE 0)
     /\ UNCHANGED <<status, due, snap, failures, woken, poll, log, outbox, outageWakes, polls, retries>>
 
 (* The worker keeps the claim until this commits, however often the        *)
-(* database refuses it. Each row of a coalesced claim has its own budget.  *)
+(* database refuses it. Each row of a coalesced claim has its own budget,  *)
+(* but a rejection ends them all.                                          *)
 Record ==
-    /\ worker \in {"accepted", "refused"}
+    /\ worker \in {"accepted", "refused", "rejected"}
     /\ outbox' = [i \in DOMAIN outbox |->
            IF outbox[i].status # "delivering" THEN outbox[i]
            ELSE [outbox[i] EXCEPT !.status =
                     IF worker = "accepted" THEN "delivered"
-                    ELSE IF outbox[i].attempts >= MaxAttempts THEN "dead" ELSE "pending"]]
+                    ELSE IF worker = "rejected" \/ outbox[i].attempts >= MaxAttempts THEN "dead" ELSE "pending"]]
     /\ worker' = "idle"
     /\ UNCHANGED <<status, due, snap, failures, woken, poll, log, accepted, outageWakes, polls, faults, retries>>
 
@@ -188,7 +193,7 @@ Stop(refund) ==
     /\ UNCHANGED <<status, due, snap, failures, woken, log, accepted, outageWakes, polls, retries>>
 
 (* A graceful stop releases the claim and refunds the attempt it cut short.*)
-Shutdown == worker \in {"claimed", "refused"} /\ Stop(1)
+Shutdown == worker \in {"claimed", "refused", "rejected"} /\ Stop(1)
 
 (* After a crash, ResetOrphanedDeliveries returns the claim at startup. *)
 Crash == (worker # "idle" \/ poll # NoPoll) /\ Stop(0)
@@ -206,7 +211,7 @@ Next ==
     \/ \E answer \in {"transient", "permanent"} : Fetch(answer, None)
     \/ Commit \/ Deadline \/ Expire \/ Unwatch \/ CancelRef
     \/ Claim \/ Record \/ Shutdown \/ Crash
-    \/ \E outcome \in {"accepted", "refused", "lost"} : Answer(outcome)
+    \/ \E outcome \in {"accepted", "refused", "rejected", "lost"} : Answer(outcome)
     \/ \E i \in DOMAIN outbox : Retry(i)
 
 Spec ==
@@ -251,9 +256,6 @@ DeliveredWasAccepted ==
 DuplicatesHaveACause ==
     \A i \in DOMAIN accepted : accepted[i] <= 1 + faults + retries
 
-DeadSpentItsBudget ==
-    \A i \in DOMAIN outbox : outbox[i].status = "dead" => outbox[i].attempts >= MaxAttempts
-
 OneErrorWakePerOutage ==
     /\ outageWakes <= 1
     /\ failures >= Threshold => outageWakes = 1
@@ -282,6 +284,17 @@ ClaimsInOrder ==
     [][LET claimed == {i \in DOMAIN outbox : outbox[i].status = "pending" /\ outbox'[i].status = "delivering"}
        IN  /\ Coalesce \/ Cardinality(claimed) <= 1
            /\ \A j \in claimed : \A i \in 1..(j - 1) : outbox'[i].status # "pending"]_vars
+
+(* A row dies exactly when a delivery of it ends in a rejection, or in a   *)
+(* refusal that uses up its attempts. A new row, a pending one and a       *)
+(* delivery that a stop cuts short never do.                               *)
+DeadHasACause ==
+    [][\A i \in DOMAIN outbox' :
+        LET was == IF i \in DOMAIN outbox THEN outbox[i].status ELSE "new"
+        IN  (was # "dead" /\ outbox'[i].status = "dead") =
+                (/\ was = "delivering"
+                 /\ worker' = "idle" /\ faults' = faults
+                 /\ worker = "rejected" \/ (worker = "refused" /\ outbox[i].attempts >= MaxAttempts))]_vars
 
 (* Only an operator's retry reopens a dead row. Nothing reopens a          *)
 (* delivered one.                                                          *)

@@ -341,10 +341,7 @@ func (d *Daemon) apiDeleteWatch(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
-	d.mu.Lock()
-	d.dropPollerLocked(id)
-	d.mu.Unlock()
-	d.outbox.Notify()
+	d.unwatched(id)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -360,12 +357,7 @@ func (d *Daemon) apiDeleteWatchesByRef(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(ids) > 0 {
-		d.mu.Lock()
-		for _, id := range ids {
-			d.dropPollerLocked(id)
-		}
-		d.mu.Unlock()
-		d.outbox.Notify()
+		d.unwatched(ids...)
 	}
 	writeJSON(w, http.StatusOK, api.CancelByRefResult{Ref: ref, Cancelled: len(ids), IDs: ids})
 }
@@ -458,6 +450,7 @@ func (d *Daemon) apiStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, api.Status{
 		Version: d.opts.Version, StartedAt: d.started, DB: d.cfg.DB, Listen: d.HTTPAddr(), Socket: d.cfg.UnixSocket,
 		Targets: d.targetNames(), Routes: len(d.routes), Watches: counts.Watches, Outbox: counts.Outbox, Events: counts.Events, Folded: counts.Folds,
+		Delivery: api.DeliveryHealth(counts.Delivery),
 	})
 }
 

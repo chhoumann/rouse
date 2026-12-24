@@ -60,6 +60,8 @@ rouse watch http https://ci.example.com/api/build/77 --field status=build.status
 
 The wake carries a one-line summary, such as `github.pr:owner/repo#123: checks_state pending -> failure`, and may carry the full state as JSON. If it does not, `rouse events --subject <subject> --json` shows it. Act on it. If you still need to wait for something else, register another watch and stop again.
 
+If your session closes for good, a wake for it can fail in a way that the user's config marks as permanent, and rouse then removes the watch. If a watch you added is missing from `rouse list`, `rouse outbox --status dead` shows the wake that failed.
+
 ## Housekeeping
 
 ```sh
@@ -67,6 +69,8 @@ rouse list [--status S] [--ref <key>]  # your watches (active|completed|expired;
 rouse show <id>               # inspect a single watch (--json for JSON)
 rouse events --subject github.pr:owner/repo#123
 rouse unwatch <id> [--if-exists]
+rouse status                  # targets, and how many wakes are retrying or dead
+rouse outbox --status dead    # wakes that were given up on; `rouse outbox retry <id>` sends one again
 rouse unwatch --ref <key>     # idempotently cancel all active watches with <key>
 ```
 

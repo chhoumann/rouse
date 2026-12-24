@@ -743,6 +743,12 @@ func TestClaimAndNextAttemptAtUsePartialIndexes(t *testing.T) {
 	if !strings.Contains(statusPlan, "outbox_status") {
 		t.Fatalf("Outbox(status) plan does not use outbox_status:\n%s", statusPlan)
 	}
+	healthPlan := explainPlan(t, s, deliveryHealthQuery)
+	for _, line := range healthPlan {
+		if strings.HasPrefix(line, "SCAN outbox") && !strings.Contains(line, "outbox_active_group") {
+			t.Fatalf("delivery health scans settled rows:\n%s", strings.Join(healthPlan, "\n"))
+		}
+	}
 	countsPlan := strings.Join(explainPlan(t, s, `SELECT status, COUNT(*) FROM outbox GROUP BY status`), "\n")
 	if !strings.Contains(countsPlan, "outbox_status") {
 		t.Fatalf("Counts(outbox) plan does not use outbox_status:\n%s", countsPlan)
@@ -823,4 +829,79 @@ func TestClaimAndNextAttemptAtResistStaleAnalyzeStats(t *testing.T) {
 	if err != nil || c == nil || len(c.Rows) != 1 || c.Stream != "s0" {
 		t.Fatalf("Claim = %+v (err %v), want s0", c, err)
 	}
+}
+
+// A wake counts as retrying from its first failure to its last, also while an
+// attempt is under way, so that a probe does not see it come and go.
+func TestDeliveryHealth(t *testing.T) {
+	t.Parallel()
+	s := open(t, tempDB(t))
+	now := t0
+	s.SetNow(func() time.Time { return now })
+	want := func(when string, want DeliveryHealth) {
+		t.Helper()
+		c, err := s.Counts(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.Delivery != want {
+			t.Fatalf("%s: delivery health = %+v, want %+v", when, c.Delivery, want)
+		}
+	}
+	claim := func() *Claim {
+		t.Helper()
+		c, err := s.Claim(ctx, "bot", now, false)
+		if err != nil || c == nil {
+			t.Fatalf("claim = %+v, %v", c, err)
+		}
+		return c
+	}
+	fail := func(c *Claim, maxAttempts int) {
+		t.Helper()
+		if err := s.Failed(ctx, c, now.Add(5*time.Minute), maxAttempts, "down"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want("empty", DeliveryHealth{})
+	enqueue(t, s, "a", 1, t0)
+	want("queued", DeliveryHealth{})
+	c := claim()
+	want("first attempt", DeliveryHealth{})
+	fail(c, 300)
+	want("failed once", DeliveryHealth{Retrying: 1, OldestRetryingAt: t0, MaxRetryingAttempts: 1})
+	now = t0.Add(time.Hour)
+	enqueue(t, s, "b", 1, now)
+	c = claim()
+	want("second attempt", DeliveryHealth{Retrying: 1, OldestRetryingAt: t0, MaxRetryingAttempts: 2})
+	fail(c, 2)
+	want("dead", DeliveryHealth{LastDeadAt: now})
+
+	dead, err := s.Outbox(ctx, Dead, 1)
+	if err != nil || len(dead) != 1 {
+		t.Fatalf("dead rows = %+v, %v", dead, err)
+	}
+	if err := s.Retry(ctx, dead[0].ID, t0); err != nil { // Due before b.
+		t.Fatal(err)
+	}
+	want("dead one retried by hand", DeliveryHealth{})
+	c = claim()
+	want("its first attempt", DeliveryHealth{})
+	fail(c, 300)
+	want("failed again", DeliveryHealth{Retrying: 1, OldestRetryingAt: t0, MaxRetryingAttempts: 1})
+	if err := s.Retry(ctx, dead[0].ID, t0); err != nil {
+		t.Fatal(err)
+	}
+	want("retrying one retried by hand", DeliveryHealth{})
+	fail(claim(), 1)
+	want("dead again", DeliveryHealth{LastDeadAt: now})
+
+	c = claim()
+	fail(c, 300)
+	want("another failed", DeliveryHealth{Retrying: 1, OldestRetryingAt: now, MaxRetryingAttempts: 1, LastDeadAt: now})
+	died := now
+	now = now.Add(time.Hour)
+	if err := s.Delivered(ctx, claim(), now); err != nil {
+		t.Fatal(err)
+	}
+	want("delivered", DeliveryHealth{LastDeadAt: died})
 }

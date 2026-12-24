@@ -229,13 +229,29 @@ type Status struct {
 	Outbox    map[string]int `json:"outbox"`
 	Events    int            `json:"events"`
 	Folded    int            `json:"folded"` // webhook deliveries waiting for a watch to poll
+	Delivery  DeliveryHealth `json:"delivery"`
+}
+
+// DeliveryHealth describes the wakes targets refuse, for a health probe to put
+// its own limits on.
+type DeliveryHealth struct {
+	// Retrying counts the wakes that have failed and are neither delivered nor dead.
+	Retrying int `json:"retrying"`
+	// OldestRetryingAt is when the oldest of them was queued.
+	OldestRetryingAt time.Time `json:"oldest_retrying_at,omitzero"`
+	// MaxRetryingAttempts is the most attempts any of them has had.
+	MaxRetryingAttempts int `json:"max_retrying_attempts"`
+	// LastDeadAt is when a wake last went dead, while the outbox still has it.
+	LastDeadAt time.Time `json:"last_dead_at,omitzero"`
 }
 
 type Error struct {
 	Error string `json:"error"`
 }
 
-// HealthStatus is the response body for GET /healthz.
+// HealthStatus is the response body for GET /healthz. It says that the daemon
+// serves, and nothing of its targets: restarting rouse mends none of them, and
+// anyone who can reach the port may ask. Status has those.
 type HealthStatus struct {
 	OK bool `json:"ok"`
 }

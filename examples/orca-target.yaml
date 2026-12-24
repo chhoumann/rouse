@@ -18,6 +18,7 @@
 #   orca-mac:
 #     type: exec
 #     command: [ssh, -T, orca-mac]
+#     unwatch_exit_codes: [67]
 #
 # On the Mac, pin the key to one command in ~/.ssh/authorized_keys:
 #
@@ -27,9 +28,14 @@
 #
 #   #!/bin/sh
 #   env=$(cat)
-#   exec /Applications/Orca.app/Contents/Resources/bin/orca agent send \
+#   out=$(/Applications/Orca.app/Contents/Resources/bin/orca agent send --json \
 #     "--id=$(printf '%s' "$env" | jq -r .args.session)" \
-#     "--text=rouse: $(printf '%s' "$env" | jq -r .summary)"
+#     "--text=rouse: $(printf '%s' "$env" | jq -r .summary)") && exit
+#   printf '%s\n' "$out" >&2
+#   # The session is gone: exit with EX_NOUSER, so rouse drops its watch. ssh
+#   # passes the code on. Any other failure is retried.
+#   [ "$(printf '%s' "$out" | jq -r .error.code)" != agent_unknown ] || exit 67
+#   exit 1
 
 targets:
   orca:

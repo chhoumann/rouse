@@ -253,7 +253,7 @@ func New(cfg Config, opts Options) (*Daemon, error) {
 		return nil, err
 	}
 	d.outbox = &outbox.Worker{
-		Store: d.store, Targets: d.targets, CheckInline: d.checkInline, Now: d.now, Log: d.log, Spans: d.spans,
+		Store: d.store, Targets: d.targets, CheckInline: d.checkInline, Unwatch: d.unwatchGone, Now: d.now, Log: d.log, Spans: d.spans,
 		BackoffBase: d.opts.BackoffBase, BackoffMax: d.opts.BackoffMax,
 	}
 	return d, nil
@@ -895,6 +895,43 @@ func (d *Daemon) expireDueWatches(ctx context.Context) {
 		d.logQueued(trace.Context{}, roots[w.ID], started)
 	}
 	d.outbox.Notify()
+}
+
+// unwatched drops the pollers of deleted watches and wakes the outbox, since
+// deleting a watch can release its folds.
+func (d *Daemon) unwatched(ids ...string) {
+	d.mu.Lock()
+	for _, id := range ids {
+		d.dropPollerLocked(id)
+	}
+	d.mu.Unlock()
+	d.outbox.Notify()
+}
+
+// unwatchGone removes an active watch whose recipient is gone. It keeps a watch
+// that also wakes another target, and one the config declares, which only the
+// config may remove.
+func (d *Daemon) unwatchGone(ctx context.Context, id string) {
+	w, err := d.store.Watch(ctx, id)
+	var spec api.WatchSpec
+	if err == nil {
+		err = json.Unmarshal(w.Spec, &spec)
+	}
+	if err == nil && spec.Target != "" && spec.Webhook != nil {
+		return
+	}
+	if err == nil {
+		// The spec of an API watch never changes, but a poll may complete the
+		// watch at any time, so the store checks the status as it deletes.
+		err = d.store.DeleteActiveAPIWatch(ctx, id)
+	}
+	switch {
+	case err == nil:
+		d.unwatched(id)
+		d.log.Warn("unwatched, as its recipient is gone", "watch", id, "subject", w.Subject, "ref", w.Ref)
+	case !errors.Is(err, store.ErrNotFound) && ctx.Err() == nil:
+		d.log.Error("unwatch a gone recipient", "watch", id, "err", err)
+	}
 }
 
 // poll polls w, and again right away if it came due while polling (a fold

@@ -1366,7 +1366,8 @@ func TestPruneHistory(t *testing.T) {
 	if err != nil || c == nil {
 		t.Fatalf("claim old-dead: %+v %v", c, err)
 	}
-	if err := s.Failed(ctx, c, oldTime.Add(time.Minute), 1, "boom"); err != nil {
+	s.SetNow(func() time.Time { return oldTime.Add(time.Minute) })
+	if err := s.Failed(ctx, c, newTime.Add(time.Hour), 1, "boom"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1376,7 +1377,8 @@ func TestPruneHistory(t *testing.T) {
 	if err != nil || c == nil {
 		t.Fatalf("claim recently-dead: %+v %v", c, err)
 	}
-	if err := s.Failed(ctx, c, newTime, 1, "boom"); err != nil {
+	s.SetNow(func() time.Time { return newTime })
+	if err := s.Failed(ctx, c, newTime.Add(time.Hour), 1, "boom"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1386,9 +1388,11 @@ func TestPruneHistory(t *testing.T) {
 	if err != nil || c == nil {
 		t.Fatalf("claim at-cutoff-dead: %+v %v", c, err)
 	}
-	if err := s.Failed(ctx, c, cutoff, 1, "boom"); err != nil {
+	s.SetNow(func() time.Time { return cutoff })
+	if err := s.Failed(ctx, c, newTime.Add(time.Hour), 1, "boom"); err != nil {
 		t.Fatal(err)
 	}
+	s.SetNow(nil)
 
 	// 6. Aged pending row -> NEVER pruned, event kept.
 	enqueue(t, s, "old-pending", 1, oldTime)
@@ -2659,5 +2663,48 @@ func TestReconcileRemovesDroppedRouteSnapshots(t *testing.T) {
 	s.db.QueryRow(`SELECT COUNT(*) FROM seen_deliveries WHERE route = 'drop'`).Scan(&dropSeen)
 	if dropSnaps != 0 || dropSeen != 0 || keepSnaps != 1 {
 		t.Fatalf("after removing route 'drop': dropSnaps=%d dropSeen=%d keepSnaps=%d, want 0, 0, 1", dropSnaps, dropSeen, keepSnaps)
+	}
+}
+
+// A poll can complete a watch between the moment its recipient is found gone
+// and the deletion. A retired watch and one of the config stay.
+func TestDeleteActiveAPIWatch(t *testing.T) {
+	t.Parallel()
+	s := open(t, tempDB(t))
+	s.SetNow(func() time.Time { return t0 })
+	insert := func(id, origin string) {
+		t.Helper()
+		w := Watch{ID: id, Subject: id, Spec: json.RawMessage(`{}`), Origin: origin, Interval: time.Minute}
+		if _, _, err := s.InsertWatchWithBaseline(ctx, w, t0, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range []string{"active", "completed", "expired"} {
+		insert(id, OriginAPI)
+	}
+	insert("config", OriginConfig)
+	complete := Update{Stream: WatchStream("completed"), Subject: "completed", WatchID: "completed",
+		Eval: func(transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
+			return transition.Snapshot{Completed: true}, nil, nil
+		}}
+	if _, err := s.Apply(ctx, t0, Batch{Poll: "completed", Updates: []Update{complete}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE watches SET status = ? WHERE id = 'expired'`, Expired); err != nil {
+		t.Fatal(err)
+	}
+	for id, status := range map[string]string{"completed": Completed, "expired": Expired, "config": Active} {
+		if err := s.DeleteActiveAPIWatch(ctx, id); !errors.Is(err, ErrNotFound) {
+			t.Errorf("delete %s: err = %v, want ErrNotFound", id, err)
+		}
+		if w, err := s.Watch(ctx, id); err != nil || w.Status != status {
+			t.Errorf("%s watch afterwards = %+v, %v", id, w, err)
+		}
+	}
+	if err := s.DeleteActiveAPIWatch(ctx, "active"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Watch(ctx, "active"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("the active watch is still there: %v", err)
 	}
 }

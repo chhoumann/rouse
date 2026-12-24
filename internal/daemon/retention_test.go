@@ -15,6 +15,7 @@ import (
 )
 
 func TestParseRetention(t *testing.T) {
+	t.Parallel()
 	valid := []struct {
 		raw  string
 		want time.Duration
@@ -46,6 +47,7 @@ func TestParseRetention(t *testing.T) {
 }
 
 func TestLoadConfigRetentionValues(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		yaml    string
@@ -94,6 +96,7 @@ func TestLoadConfigRetentionValues(t *testing.T) {
 }
 
 func TestDaemonPruneOnceHonorsRetention(t *testing.T) {
+	t.Parallel()
 	t0 := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
 
 	seed := func(t *testing.T, s *store.Store) {

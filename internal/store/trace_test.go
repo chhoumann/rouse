@@ -14,6 +14,7 @@ import (
 // Rows from before rouse kept traces stay as they were, deliver, and read as
 // having no trace.
 func TestUpgradeFromV8KeepsRowsWithoutATrace(t *testing.T) {
+	t.Parallel()
 	path := tempDB(t)
 	raw, err := sql.Open("sqlite", path)
 	if err != nil {
@@ -93,6 +94,7 @@ func TestUpgradeFromV8KeepsRowsWithoutATrace(t *testing.T) {
 // Every kind of event keeps the trace it was queued under, and gets one when it
 // has none.
 func TestEventsKeepTheirTrace(t *testing.T) {
+	t.Parallel()
 	s := open(t, tempDB(t))
 	s.SetNow(func() time.Time { return t0 })
 	newest := func() trace.Context {
@@ -146,6 +148,7 @@ func TestEventsKeepTheirTrace(t *testing.T) {
 // Each watch keeps the trace of the newest delivery that nudged it until it has
 // polled for it, whatever the other watches on the subject do.
 func TestFoldTraceIsPerWatch(t *testing.T) {
+	t.Parallel()
 	setup := func(t *testing.T) (s *Store, fold func() (int64, trace.Context), want func(watch string, id int64, tc trace.Context)) {
 		s = open(t, tempDB(t))
 		s.SetNow(func() time.Time { return t0 })

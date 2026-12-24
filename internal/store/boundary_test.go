@@ -9,6 +9,7 @@ import (
 // The database holds the headers of API watches and whatever private
 // repositories report, and ~/.rouse is often world-readable.
 func TestDatabaseIsPrivateToItsOwner(t *testing.T) {
+	t.Parallel()
 	fresh := filepath.Join(t.TempDir(), "rouse.db")
 	old := filepath.Join(t.TempDir(), "rouse.db")
 	if err := os.WriteFile(old, nil, 0o600); err != nil {
@@ -38,6 +39,7 @@ func TestDatabaseIsPrivateToItsOwner(t *testing.T) {
 // SQLite keeps the -wal and -shm files next to the real database, so a crash
 // under an older rouse can leave them readable behind a symlink.
 func TestSymlinkedDatabaseIsPrivateToItsOwner(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "real.db")
 	link := filepath.Join(t.TempDir(), "rouse.db")
 	// Holding the database open keeps its -wal and -shm files around.

@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/chhoumann/rouse/internal/api"
 	"github.com/chhoumann/rouse/internal/store"
@@ -68,6 +69,7 @@ func routeWakes(bot *wakeRecorder) int {
 // A folded delivery is the watch's to report. If the watch goes before a poll
 // could, the route reports it.
 func TestFoldedDeliverySurvivesItsWatch(t *testing.T) {
+	t.Parallel()
 	for name, tc := range map[string]struct {
 		ttl    string
 		retire func(h *harness, w api.Watch)
@@ -104,6 +106,7 @@ func TestFoldedDeliverySurvivesItsWatch(t *testing.T) {
 
 // The watch and the route share a target, so a fold must still cause one wake.
 func TestFoldedDeliveryReportedByItsWatchWakesOnce(t *testing.T) {
+	t.Parallel()
 	src, bot := newFoldSource(t), newWakeRecorder(t)
 	h := start(t, fmt.Sprintf(foldRoute, bot.srv.URL))
 	w := h.watch(src.spec("1h"))
@@ -122,6 +125,7 @@ func TestFoldedDeliveryReportedByItsWatchWakesOnce(t *testing.T) {
 // An upstream that asked to wait, or that a watch backs off from, is left
 // alone. The delivery then wakes through its route.
 func TestFoldLeavesAHeldWatchAlone(t *testing.T) {
+	t.Parallel()
 	for name, fail := range map[string]http.HandlerFunc{
 		"rate limited": func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Retry-After", "3600")
@@ -149,6 +153,7 @@ func TestFoldLeavesAHeldWatchAlone(t *testing.T) {
 
 // A nudge outlives the transient failure of the poll it landed in.
 func TestFoldDuringAFailingPollPollsAgain(t *testing.T) {
+	t.Parallel()
 	src, bot := newFoldSource(t), newWakeRecorder(t)
 	h := start(t, fmt.Sprintf(foldRoute, bot.srv.URL))
 	w := h.watch(src.spec("1h"))
@@ -192,6 +197,7 @@ func (h *harness) exec(query string, args ...any) {
 // The poll loop may hold a claim on a watch whose earlier poll is still running
 // when the watch is unwatched. The claim must not start a second poll.
 func TestUnwatchDuringAPollKeepsPollsSerial(t *testing.T) {
+	t.Parallel()
 	src, bot := newFoldSource(t), newWakeRecorder(t)
 	h := start(t, fmt.Sprintf(foldRoute, bot.srv.URL))
 	w := h.watch(src.spec("1h"))
@@ -224,23 +230,30 @@ func TestUnwatchDuringAPollKeepsPollsSerial(t *testing.T) {
 // A config watch whose lifetime is extended after it ran out watches again,
 // and still knows the state it last saw.
 func TestExtendingAnExpiredConfigWatchRevivesIt(t *testing.T) {
+	t.Parallel()
 	src, bot := newFoldSource(t), newWakeRecorder(t)
 	dir := t.TempDir()
 	cfg := func(lifetime string) string {
 		return fmt.Sprintf("targets:\n  bot: {type: webhook, url: %s}\nwatches:\n  - {id: job, kind: http.json, ref: %q, target: bot, fields: {s: s}, interval: 20ms%s}\n", bot.srv.URL, src.URL, lifetime)
 	}
-	h := startIn(t, dir, cfg(", ttl: 300ms"), quiet())
+	var ahead atomic.Int64
+	opts := quiet()
+	opts.Now = func() time.Time { return time.Now().Add(time.Duration(ahead.Load())) }
+	h := startIn(t, dir, cfg(", ttl: 1h"), opts)
+	h.polled("job") // It must see a state before it runs out.
+	ahead.Store(int64(2 * time.Hour))
+	signal(h.d.pollWake)
 	eventually(t, "the watch to expire", func() bool { return h.get("job").Status == store.Expired })
 	h.stop()
 
-	h = startIn(t, dir, cfg(", ttl: 300ms"), quiet())
+	h = startIn(t, dir, cfg(", ttl: 1h"), opts)
 	if got := h.get("job").Status; got != store.Expired {
 		t.Fatalf("a restart with the same ttl made the watch %s", got)
 	}
 	h.stop()
 
 	src.set(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, `{"s":"merged"}`) })
-	h = startIn(t, dir, cfg(", ttl: 24h"), quiet())
+	h = startIn(t, dir, cfg(", ttl: 24h"), opts)
 	if got := h.get("job").Status; got != store.Active {
 		t.Fatalf("the watch with 24h to live is %s", got)
 	}

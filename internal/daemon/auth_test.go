@@ -876,6 +876,7 @@ func TestAPIDisabledLogsReasonWithoutLeakingAuthorization(t *testing.T) {
 }
 
 func TestLoadConfigRejectsUnknownPlaintextTokenField(t *testing.T) {
+	t.Parallel()
 	cfgPath := writeSecretFile(t, t.TempDir(), "rouse.yaml", `
 targets:
   a: {type: exec, command: ["true"]}

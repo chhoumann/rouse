@@ -495,6 +495,7 @@ inline_webhooks:
 func boolPtr(b bool) *bool { return &b }
 
 func TestLateSourceResultNeverCompletesExpiredWatch(t *testing.T) {
+	t.Parallel()
 	t.Run("poll finishes after expires_at", func(t *testing.T) {
 		pollEntered := make(chan struct{})
 		releasePoll := make(chan struct{})
@@ -744,6 +745,7 @@ targets:
 }
 
 func TestConfigTTLChangeOnDaemonRestart(t *testing.T) {
+	t.Parallel()
 	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, `{"status":"pending"}`)

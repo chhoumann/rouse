@@ -44,6 +44,7 @@ func flakyTarget(t *testing.T) *wakeRecorder {
 // completion, unwatching, operator retries, pruning and reads all overlap on
 // one daemon. Whatever the interleaving, the history it leaves must add up.
 func TestConcurrentLifecycleKeepsEveryTransitionOnce(t *testing.T) {
+	t.Parallel()
 	const (
 		subjects, perSubject = 3, 12
 		perGroup             = 5

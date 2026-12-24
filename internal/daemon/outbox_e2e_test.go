@@ -17,6 +17,7 @@ import (
 
 // A hanging target must not delay deliveries to an independent target.
 func TestPerTargetOutboxIsolatesHangingTarget(t *testing.T) {
+	t.Parallel()
 	slowStarted, releaseSlow := make(chan struct{}), make(chan struct{})
 	var startOnce, releaseOnce sync.Once
 	unblockSlow := func() { releaseOnce.Do(func() { close(releaseSlow) }) }
@@ -85,6 +86,7 @@ routes:
 // multiple targets immediately (with no lease wait), and dead-letters rows for
 // any target removed from config.
 func TestCrashRestartRecoversMultiTargetOrphansAndReapsRemovedTarget(t *testing.T) {
+	t.Parallel()
 	t1 := newWakeRecorder(t)
 	t2 := newWakeRecorder(t)
 	t1.setDown(true)

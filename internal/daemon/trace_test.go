@@ -187,6 +187,7 @@ func (r *traceRig) sent() []string {
 }
 
 func TestTraceRunsFromTheRequestToTheWebhook(t *testing.T) {
+	t.Parallel()
 	r := newTraceRig(t)
 	if code := r.alert(traceparent(callerTrace, callerSpan, "fe"), "", "cpu", "firing"); code != http.StatusAccepted {
 		t.Fatalf("hook = %d", code)
@@ -203,6 +204,7 @@ func TestTraceRunsFromTheRequestToTheWebhook(t *testing.T) {
 }
 
 func TestTraceStartsAtABadTraceparent(t *testing.T) {
+	t.Parallel()
 	r := newTraceRig(t)
 	bad := []string{"", "garbage", traceparent(strings.ToUpper(callerTrace), callerSpan, "01"),
 		traceparent(strings.Repeat("0", 32), callerSpan, "01"), traceparent(callerTrace, callerSpan, "01")[:40],
@@ -232,6 +234,7 @@ func TestTraceStartsAtABadTraceparent(t *testing.T) {
 
 // A request that wakes no one still shows in its caller's trace.
 func TestTraceOfARequestThatWakesNoOne(t *testing.T) {
+	t.Parallel()
 	r := newTraceRig(t)
 	id := func(i int) string { return fmt.Sprintf("%032x", i) }
 	r.alert(traceparent(id(1), callerSpan, "01"), "d1", "cpu", "firing")
@@ -258,6 +261,7 @@ func TestTraceOfARequestThatWakesNoOne(t *testing.T) {
 }
 
 func TestTracesStayApartUnderLoad(t *testing.T) {
+	t.Parallel()
 	r := newTraceRig(t)
 	const n = 64
 	var wg sync.WaitGroup
@@ -282,6 +286,7 @@ func TestTracesStayApartUnderLoad(t *testing.T) {
 }
 
 func TestTraceReachesACommand(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	out := filepath.Join(dir, "env")
 	opts := quiet()
@@ -330,6 +335,7 @@ func (s *stepped) lastChain(parent string) []spanLine {
 
 // Wakes that no request made start their own trace.
 func TestTraceOfPolledWakesStartsWithThem(t *testing.T) {
+	t.Parallel()
 	s := newStepped(t, api.PolicySpec{})
 	s.watch(`,"ttl":"5h"`)
 	before := len(parseSpans(t, s.spans.String()))
@@ -365,6 +371,7 @@ func TestTraceOfPolledWakesStartsWithThem(t *testing.T) {
 }
 
 func TestTraceOfAnErrorWake(t *testing.T) {
+	t.Parallel()
 	s := newStepped(t, api.PolicySpec{})
 	s.watch("")
 	s.src.Config.Handler = http.NotFoundHandler()
@@ -376,6 +383,7 @@ func TestTraceOfAnErrorWake(t *testing.T) {
 
 // The request that adds a watch is the source of its first wake.
 func TestTraceOfAWatchsFirstWake(t *testing.T) {
+	t.Parallel()
 	s := newStepped(t, api.PolicySpec{})
 	body := fmt.Sprintf(`{"kind":"http.json","ref":%q,"target":"bot","fields":{"s":"s"},"policy":{"emit_initial":true}}`, s.src.URL)
 	s.traced(traceparent(callerTrace, callerSpan, "01"), "POST", "/api/v1/watches", body, http.StatusCreated)
@@ -386,6 +394,7 @@ func TestTraceOfAWatchsFirstWake(t *testing.T) {
 // A folded delivery wakes through the watch it nudged, or through its route
 // when that watch goes. Its trace runs on either way, also across a restart.
 func TestTraceOfAFoldedDelivery(t *testing.T) {
+	t.Parallel()
 	setup := func(t *testing.T) (*stepped, api.Watch) {
 		s := newStepped(t, api.PolicySpec{})
 		w := s.watch("")
@@ -414,6 +423,7 @@ func TestTraceOfAFoldedDelivery(t *testing.T) {
 // One delivery can nudge several watches. Each reports it in the same trace,
 // though the first poll to commit drops the delivery for all of them.
 func TestTraceOfADeliveryThatNudgedTwoWatches(t *testing.T) {
+	t.Parallel()
 	poll := func(s *stepped, w store.Watch) { s.d.pollOnce(context.Background(), w.ID, &poller{}) }
 	for name, run := range map[string]func(s *stepped, due []store.Watch){
 		"one after the other": func(s *stepped, due []store.Watch) {
@@ -495,6 +505,7 @@ func TestTraceOfADeliveryThatNudgedTwoWatches(t *testing.T) {
 // A body over the limit costs the sender its connection, so that the server does
 // not read on. The span's writer must not hide that from the server.
 func TestOversizedBodyClosesTheConnection(t *testing.T) {
+	t.Parallel()
 	r := newTraceRig(t)
 	resp, err := http.Post(r.base+"/hooks/alerts", "application/json", strings.NewReader(`"`+strings.Repeat("x", source.MaxBody)+`"`))
 	if err != nil {

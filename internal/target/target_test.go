@@ -43,7 +43,7 @@ func TestMain(m *testing.M) {
 		stdin, _ := io.ReadAll(os.Stdin)
 		var vars []string
 		for _, kv := range os.Environ() {
-			if strings.HasPrefix(kv, "ROUSE_") {
+			if strings.HasPrefix(kv, "ROUSE_") || strings.HasPrefix(kv, "TRACE") {
 				vars = append(vars, kv)
 			}
 		}

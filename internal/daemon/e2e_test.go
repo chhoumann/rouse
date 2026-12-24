@@ -104,7 +104,7 @@ func shortSocketDir(t *testing.T) string {
 }
 
 func quiet() Options {
-	return Options{Version: "test", Log: slog.New(slog.DiscardHandler), BackoffBase: 50 * time.Millisecond, BackoffMax: 200 * time.Millisecond}
+	return Options{Version: "test", Log: slog.New(slog.DiscardHandler), Spans: io.Discard, BackoffBase: 50 * time.Millisecond, BackoffMax: 200 * time.Millisecond}
 }
 
 func start(t *testing.T, cfgYAML string) *harness {

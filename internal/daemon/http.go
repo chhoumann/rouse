@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"github.com/chhoumann/rouse/internal/redact"
 	"github.com/chhoumann/rouse/internal/source"
 	"github.com/chhoumann/rouse/internal/store"
+	"github.com/chhoumann/rouse/internal/trace"
 	"github.com/chhoumann/rouse/internal/transition"
 )
 
@@ -22,7 +24,7 @@ func (d *Daemon) handler(tcp bool) http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, api.HealthStatus{OK: true})
 	})
-	mux.HandleFunc("POST /hooks/{route}", d.hook)
+	mux.Handle("POST /hooks/{route}", d.traced(http.HandlerFunc(d.hook)))
 
 	apiMux := http.NewServeMux()
 	apiMux.HandleFunc("POST /api/v1/watches", d.apiAddWatch)
@@ -40,8 +42,54 @@ func (d *Daemon) handler(tcp bool) http.Handler {
 	if tcp {
 		apiHandler = d.requireToken(apiMux)
 	}
-	mux.Handle("/api/", apiHandler)
+	mux.Handle("/api/", d.traced(apiHandler))
 	return mux
+}
+
+// ingress is the span of a request that may queue wakes.
+type ingress struct {
+	trace.Context
+	// outcome is set when the request succeeds: what became of the change it
+	// carried, or "" when it carried none.
+	outcome string
+}
+
+const (
+	outcomeEnqueued   = "enqueued"
+	outcomeFolded     = "folded"     // left for a watch to report
+	outcomeDuplicate  = "duplicate"  // a delivery ID seen before
+	outcomeSuppressed = "suppressed" // no change, or one the policy keeps silent
+)
+
+type ingressKey struct{}
+
+// ingressOf is the span of the request with this context. Outside one, it is
+// no trace.
+func ingressOf(ctx context.Context) *ingress {
+	if in, ok := ctx.Value(ingressKey{}).(*ingress); ok {
+		return in
+	}
+	return &ingress{}
+}
+
+// traced logs a span for every request but reads, whether or not next accepts
+// it, continuing the trace the request came with.
+func (d *Daemon) traced(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			next.ServeHTTP(w, r)
+			return
+		}
+		started := time.Now()
+		parent := trace.FromHeader(r.Header)
+		in := &ingress{Context: parent.Child()}
+		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(sw, r.WithContext(context.WithValue(r.Context(), ingressKey{}, in)))
+		d.spans.Log(trace.Span{
+			Context: in.Context, Parent: parent.SpanID, Op: trace.OpIngress, Failed: sw.status >= 400,
+			Duration: time.Since(started), HTTPStatus: sw.status, Outcome: in.outcome,
+		})
+	})
 }
 
 func (d *Daemon) requireToken(next http.Handler) http.Handler {
@@ -117,21 +165,31 @@ func (d *Daemon) hook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	in := ingressOf(r.Context())
 	now := d.now()
 	batch := store.Batch{Route: rt.cfg.Name, DeliveryID: del.ID}
 	for _, item := range del.Items {
 		u := d.routeUpdate(rt.cfg.Name, item.Subject, item.Observation, now)
-		u.Fold = rt.cfg.Fold
+		u.Fold, u.Trace = rt.cfg.Fold, in.Context
 		batch.Updates = append(batch.Updates, u)
 	}
 	res, err := d.store.Apply(r.Context(), now, batch)
 	if errors.Is(err, store.ErrDuplicate) {
+		in.outcome = outcomeDuplicate
 		writeJSON(w, http.StatusOK, api.HookDuplicate{Duplicate: true})
 		return
 	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
+	}
+	switch {
+	case res.Transitions > 0:
+		in.outcome = outcomeEnqueued
+	case res.Nudged > 0:
+		in.outcome = outcomeFolded
+	default:
+		in.outcome = outcomeSuppressed
 	}
 	if res.Transitions > 0 || rt.cfg.Fold { // A delivery that falls back also releases those folded before it.
 		d.outbox.Notify()

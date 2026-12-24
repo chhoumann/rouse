@@ -177,8 +177,8 @@ func (s *Store) prepare(ctx context.Context) error {
 			ON CONFLICT(stream) DO UPDATE SET state = excluded.state, cursor = excluded.cursor, updated_at = excluded.updated_at`},
 		{&s.stmts.touchSnapshot, `UPDATE snapshots SET updated_at = MAX(updated_at, ?) WHERE stream = ?`},
 		{&s.stmts.insertEvent, `
-			INSERT INTO events (stream, subject, watch_id, watch_ref, route, kind, summary, transition, created_at, watch_origin)
-			VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, COALESCE((SELECT origin FROM watches WHERE id = ?3), ''))`},
+			INSERT INTO events (stream, subject, watch_id, watch_ref, route, kind, summary, transition, created_at, trace_id, parent_span_id, trace_flags, watch_origin)
+			VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, COALESCE((SELECT origin FROM watches WHERE id = ?3), ''))`},
 		{&s.stmts.insertOutbox, `
 			INSERT INTO outbox (event_id, stream, target, args, webhook, status, next_attempt_at, created_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`},
@@ -347,6 +347,15 @@ CREATE TABLE fold_watches (
 	watch_id TEXT NOT NULL,
 	PRIMARY KEY (fold_id, watch_id)
 ) WITHOUT ROWID;
+`, `
+-- The W3C trace that made each event, which its outbox rows share, and the span
+-- they are children of. Rows from before this have none.
+ALTER TABLE events ADD COLUMN trace_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE events ADD COLUMN parent_span_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE events ADD COLUMN trace_flags TEXT NOT NULL DEFAULT '';
+ALTER TABLE folds ADD COLUMN trace_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE folds ADD COLUMN parent_span_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE folds ADD COLUMN trace_flags TEXT NOT NULL DEFAULT '';
 `}
 
 func (s *Store) migrate(ctx context.Context) error {

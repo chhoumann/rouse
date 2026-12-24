@@ -41,7 +41,7 @@ func TestExamplesLoad(t *testing.T) {
 				t.Fatal(err)
 			}
 			cfg.DB = filepath.Join(t.TempDir(), "rouse.db")
-			d, err := New(cfg, Options{Log: slog.New(slog.DiscardHandler)})
+			d, err := New(cfg, Options{Log: slog.New(slog.DiscardHandler), Spans: io.Discard})
 			if err != nil {
 				t.Fatal(err)
 			}

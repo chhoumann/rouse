@@ -463,9 +463,14 @@ func TestFailUnknownTargets(t *testing.T) {
 	}
 	enqueueFor(t, s, "a", []string{"gone1"}, 2, t0)
 
-	n, err := s.FailUnknownTargets(ctx, []string{"known"}, t0)
-	if err != nil || n != 2 {
-		t.Fatalf("FailUnknownTargets = %d, %v; want 2, nil", n, err)
+	failed, err := s.FailUnknownTargets(ctx, []string{"known"}, t0)
+	if err != nil || len(failed) != 2 {
+		t.Fatalf("FailUnknownTargets = %+v, %v; want 2 rows, nil", failed, err)
+	}
+	for _, r := range failed {
+		if !r.Trace.Valid() || !r.CreatedAt.Equal(t0) {
+			t.Fatalf("failed row = %+v, want its trace and creation time", r)
+		}
 	}
 	pending, _ := s.Outbox(ctx, Pending, 10)
 	if len(pending) != 1 || pending[0].Target != "known" {
@@ -487,9 +492,9 @@ func TestFailUnknownTargets(t *testing.T) {
 	}
 
 	// Empty knownTargets dead-letters remaining pending rows.
-	n, err = s.FailUnknownTargets(ctx, nil, t0)
-	if err != nil || n != 1 {
-		t.Fatalf("FailUnknownTargets(nil) = %d, %v; want 1, nil", n, err)
+	failed, err = s.FailUnknownTargets(ctx, nil, t0)
+	if err != nil || len(failed) != 1 {
+		t.Fatalf("FailUnknownTargets(nil) = %+v, %v; want 1 row, nil", failed, err)
 	}
 }
 

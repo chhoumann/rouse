@@ -8,6 +8,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/chhoumann/rouse/internal/trace"
 	"github.com/chhoumann/rouse/internal/transition"
 )
 
@@ -50,7 +51,10 @@ type Update struct {
 	// alongside the snapshot update. Empty preserves the prior cursor (or "{}"
 	// for a new snapshot row).
 	Cursor json.RawMessage
-	Eval   func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error)
+	// Trace is the span that made the update. An event without a valid one
+	// starts a trace of its own.
+	Trace trace.Context
+	Eval  func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error)
 }
 
 type Applied struct {
@@ -156,6 +160,20 @@ func (s *Store) LastFold(ctx context.Context) (id int64, err error) {
 	return id, err
 }
 
+// FoldTrace is the trace of the newest delivery up to upTo that nudged the
+// watch, or no trace without one.
+func (s *Store) FoldTrace(ctx context.Context, watchID string, upTo int64) (trace.Context, error) {
+	var c trace.Context
+	err := s.db.QueryRowContext(ctx, `
+		SELECT trace_id, parent_span_id, trace_flags FROM folds
+		WHERE id <= ? AND EXISTS (SELECT 1 FROM fold_watches WHERE fold_id = folds.id AND watch_id = ?)
+		ORDER BY id DESC LIMIT 1`, upTo, watchID).Scan(&c.TraceID, &c.SpanID, &c.Flags)
+	if errors.Is(err, sql.ErrNoRows) {
+		return trace.Context{}, nil
+	}
+	return c, err
+}
+
 // releaseFolds evaluates, in order, the folded deliveries that no watch is left
 // to report. Every transaction that retires or holds a watch needs it. A watch
 // that may not poll now gives up its folds for good. A later fold on a subject
@@ -167,7 +185,7 @@ func (s *Store) releaseFolds(ctx context.Context, tx *sql.Tx, now time.Time) err
 		return err
 	}
 	rows, err := tx.QueryContext(ctx, `
-		SELECT id, route, subject, observation, folded_at FROM folds
+		SELECT id, route, subject, observation, folded_at, trace_id, parent_span_id, trace_flags FROM folds
 		WHERE NOT EXISTS (SELECT 1 FROM fold_watches WHERE fold_id = folds.id)
 		ORDER BY id`)
 	if err != nil {
@@ -179,7 +197,8 @@ func (s *Store) releaseFolds(ctx context.Context, tx *sql.Tx, now time.Time) err
 	for rows.Next() {
 		var id, at int64
 		var route, subject, raw string
-		if err := rows.Scan(&id, &route, &subject, &raw, &at); err != nil {
+		var tc trace.Context
+		if err := rows.Scan(&id, &route, &subject, &raw, &at, &tc.TraceID, &tc.SpanID, &tc.Flags); err != nil {
 			return err
 		}
 		var obs transition.Observation
@@ -187,7 +206,9 @@ func (s *Store) releaseFolds(ctx context.Context, tx *sql.Tx, now time.Time) err
 			return err
 		}
 		ids = append(ids, id)
-		updates = append(updates, s.Unfold(route, subject, obs, fromMS(at)))
+		u := s.Unfold(route, subject, obs, fromMS(at))
+		u.Trace = tc
+		updates = append(updates, u)
 	}
 	if err := rows.Err(); err != nil {
 		return err
@@ -236,7 +257,8 @@ func (s *Store) applyUpdate(ctx context.Context, tx *sql.Tx, now, commitAt time.
 			if err != nil {
 				return err
 			}
-			res, err := tx.ExecContext(ctx, `INSERT INTO folds (route, subject, observation, folded_at) VALUES (?, ?, ?, ?)`, u.Route, u.Subject, string(raw), ms(now))
+			res, err := tx.ExecContext(ctx, `INSERT INTO folds (route, subject, observation, folded_at, trace_id, parent_span_id, trace_flags) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+				u.Route, u.Subject, string(raw), ms(now), u.Trace.TraceID, u.Trace.SpanID, u.Trace.Flags)
 			if err != nil {
 				return err
 			}
@@ -320,8 +342,10 @@ func (s *Store) insertEvent(ctx context.Context, tx *sql.Tx, now time.Time, u Up
 	if err != nil {
 		return err
 	}
+	tc := u.Trace.OrNew()
 	res, err := tx.StmtContext(ctx, s.stmts.insertEvent).ExecContext(ctx,
-		u.Stream, u.Subject, u.WatchID, u.WatchRef, u.Route, string(t.Kind), transition.Summary(u.Subject, *t), string(body), ms(now))
+		u.Stream, u.Subject, u.WatchID, u.WatchRef, u.Route, string(t.Kind), transition.Summary(u.Subject, *t), string(body), ms(now),
+		tc.TraceID, tc.SpanID, tc.Flags)
 	if err != nil {
 		return err
 	}

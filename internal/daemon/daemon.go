@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"maps"
@@ -32,6 +33,7 @@ import (
 	"github.com/chhoumann/rouse/internal/source"
 	"github.com/chhoumann/rouse/internal/store"
 	"github.com/chhoumann/rouse/internal/target"
+	"github.com/chhoumann/rouse/internal/trace"
 	"github.com/chhoumann/rouse/internal/transition"
 )
 
@@ -46,7 +48,9 @@ const (
 type Options struct {
 	Version string
 	Log     *slog.Logger
-	Now     func() time.Time
+	// Spans receives one JSON line per hop of every wake. Nil means stderr.
+	Spans io.Writer
+	Now   func() time.Time
 	// Outbox retry backoff. Zero means the outbox defaults.
 	BackoffBase, BackoffMax time.Duration
 	// Poll failure backoff cap and consecutive transient failure threshold
@@ -59,6 +63,7 @@ type Daemon struct {
 	cfg                   Config
 	opts                  Options
 	log                   *slog.Logger
+	spans                 *trace.Logger
 	now                   func() time.Time
 	store                 *store.Store
 	lock                  *os.File
@@ -141,6 +146,9 @@ func New(cfg Config, opts Options) (*Daemon, error) {
 	if opts.Log == nil {
 		opts.Log = slog.New(slog.NewTextHandler(os.Stderr, nil))
 	}
+	if opts.Spans == nil {
+		opts.Spans = os.Stderr
+	}
 	if opts.Now == nil {
 		opts.Now = func() time.Time { return time.Now().UTC() }
 	}
@@ -159,7 +167,7 @@ func New(cfg Config, opts Options) (*Daemon, error) {
 		return nil, err
 	}
 	d := &Daemon{
-		cfg: cfg, opts: opts, log: opts.Log, now: opts.Now,
+		cfg: cfg, opts: opts, log: opts.Log, spans: trace.NewLogger(opts.Spans), now: opts.Now,
 		targets:       map[string]*target.Target{},
 		routes:        map[string]*route{},
 		configHeaders: map[string]map[string]string{},
@@ -245,7 +253,7 @@ func New(cfg Config, opts Options) (*Daemon, error) {
 		return nil, err
 	}
 	d.outbox = &outbox.Worker{
-		Store: d.store, Targets: d.targets, CheckInline: d.checkInline, Now: d.now, Log: d.log,
+		Store: d.store, Targets: d.targets, CheckInline: d.checkInline, Now: d.now, Log: d.log, Spans: d.spans,
 		BackoffBase: d.opts.BackoffBase, BackoffMax: d.opts.BackoffMax,
 	}
 	return d, nil
@@ -624,6 +632,7 @@ func (d *Daemon) addWatch(ctx context.Context, spec api.WatchSpec, w store.Watch
 		initial := &store.Update{
 			Stream: store.WatchStream(w.ID), Subject: w.Subject, WatchID: w.ID, WatchRef: w.Ref,
 			Targets: targets, Args: spec.Args, WebhookTarget: webhookTarget, Webhook: webhook, Cursor: nextCursor,
+			Trace: ingressOf(ctx).Context,
 		}
 		if !noVerify && (changed || len(nextCursor) > 0) {
 			initial.Eval = func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
@@ -648,6 +657,7 @@ func (d *Daemon) addWatch(ctx context.Context, spec api.WatchSpec, w store.Watch
 				signal(d.pollWake)
 			}
 			if res.Transitions > 0 {
+				ingressOf(ctx).outcome = outcomeEnqueued
 				d.log.Info("transition", "watch", w.ID, "subject", w.Subject)
 				d.outbox.Notify()
 			}
@@ -835,7 +845,18 @@ func (d *Daemon) startPoll(ctx context.Context, w store.Watch) {
 	go d.poll(ctx, w, p)
 }
 
+// logQueued logs the root of a wake that no request made, or the child of the
+// folded delivery that did. The work behind it began at started.
+func (d *Daemon) logQueued(parent, span trace.Context, started time.Time) {
+	d.spans.Log(trace.Span{
+		Context: span, Parent: parent.SpanID, Op: trace.OpIngress,
+		Duration: d.now().Sub(started), Outcome: outcomeEnqueued,
+	})
+}
+
 func (d *Daemon) expireDueWatches(ctx context.Context) {
+	started := d.now()
+	roots := map[string]trace.Context{}
 	expired, err := d.store.ExpireWatches(ctx, func(w store.Watch) (store.ExpireResolution, error) {
 		var spec api.WatchSpec
 		if err := json.Unmarshal(w.Spec, &spec); err != nil {
@@ -845,7 +866,8 @@ func (d *Daemon) expireDueWatches(ctx context.Context) {
 		if err != nil {
 			return store.ExpireResolution{}, err
 		}
-		return store.ExpireResolution{Targets: targets, Args: spec.Args, WebhookTarget: webhookTarget, Webhook: webhook}, nil
+		roots[w.ID] = trace.New().Child()
+		return store.ExpireResolution{Targets: targets, Args: spec.Args, WebhookTarget: webhookTarget, Webhook: webhook, Trace: roots[w.ID]}, nil
 	})
 	if err != nil {
 		if ctx.Err() == nil {
@@ -863,6 +885,7 @@ func (d *Daemon) expireDueWatches(ctx context.Context) {
 	d.mu.Unlock()
 	for _, w := range expired {
 		d.log.Info("watch expired", "watch", w.ID, "subject", w.Subject, "ref", w.Ref)
+		d.logQueued(trace.Context{}, roots[w.ID], started)
 	}
 	d.outbox.Notify()
 }
@@ -990,15 +1013,25 @@ func (d *Daemon) pollOnce(ctx context.Context, id string, p *poller) bool {
 	}
 	observed := d.now()
 	batch := store.Batch{Poll: w.ID, PollStarted: started, Folded: folded}
+	var parent, span trace.Context
 	if changed {
 		targets, webhookTarget, webhook, err := watchDelivery(spec)
 		if err != nil {
 			d.recordPollFailure(ctx, w, spec, started, err, true)
 			return false
 		}
+		// A poll that a folded delivery nudged reports the change behind it, so it
+		// continues that delivery's trace.
+		if folded > 0 {
+			if parent, err = d.store.FoldTrace(ctx, w.ID, folded); err != nil && ctx.Err() == nil {
+				d.log.Error("read fold trace", "watch", w.ID, "err", err)
+			}
+		}
+		parent = parent.OrNew()
+		span = parent.Child()
 		batch.Updates = []store.Update{{
 			Stream: stream, Subject: w.Subject, WatchID: w.ID, WatchRef: w.Ref,
-			Targets: targets, Args: spec.Args, WebhookTarget: webhookTarget, Webhook: webhook, Cursor: nextCursor,
+			Targets: targets, Args: spec.Args, WebhookTarget: webhookTarget, Webhook: webhook, Cursor: nextCursor, Trace: span,
 			Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
 				return evaluateWatch(k, prev, obs, policy, observed)
 			},
@@ -1023,6 +1056,7 @@ func (d *Daemon) pollOnce(ctx context.Context, id string, p *poller) bool {
 		signal(d.pollWake)
 	}
 	if res.Transitions > 0 {
+		d.logQueued(parent, span, started)
 		d.log.Info("transition", "watch", w.ID, "subject", w.Subject)
 		d.outbox.Notify()
 	}
@@ -1080,6 +1114,7 @@ func (d *Daemon) recordPollFailure(ctx context.Context, w store.Watch, spec api.
 	msg := redact.Secrets(pollErr.Error())
 	d.log.Warn("poll failed", "watch", w.ID, "subject", w.Subject, "err", msg)
 	targets, webhookTarget, webhook, _ := watchDelivery(spec)
+	span := trace.New().Child()
 	emitted, err := d.store.RecordPollFailure(ctx, store.PollFailure{
 		WatchID:       w.ID,
 		WatchRef:      w.Ref,
@@ -1093,6 +1128,7 @@ func (d *Daemon) recordPollFailure(ctx context.Context, w store.Watch, spec api.
 		Args:          spec.Args,
 		WebhookTarget: webhookTarget,
 		Webhook:       webhook,
+		Trace:         span,
 	})
 	if err != nil && ctx.Err() == nil {
 		d.log.Error("record poll", "watch", w.ID, "err", err)
@@ -1103,6 +1139,7 @@ func (d *Daemon) recordPollFailure(ctx context.Context, w store.Watch, spec api.
 	}
 	if emitted {
 		d.log.Warn("poll error wake", "watch", w.ID, "subject", w.Subject, "err", msg)
+		d.logQueued(trace.Context{}, span, started)
 		d.outbox.Notify()
 	}
 }

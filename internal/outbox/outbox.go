@@ -16,6 +16,7 @@ import (
 
 	"github.com/chhoumann/rouse/internal/store"
 	"github.com/chhoumann/rouse/internal/target"
+	"github.com/chhoumann/rouse/internal/trace"
 	"github.com/chhoumann/rouse/internal/transition"
 )
 
@@ -31,6 +32,8 @@ type Worker struct {
 	// BackoffMax, with jitter down to half.
 	BackoffBase, BackoffMax time.Duration
 	Log                     *slog.Logger
+	// Spans logs the queue wait and delivery of each wake. Nil drops them.
+	Spans *trace.Logger
 
 	mu        sync.Mutex
 	wakeCh    map[string]chan struct{}
@@ -125,10 +128,14 @@ func (w *Worker) Run(ctx context.Context) {
 
 func (w *Worker) reapUnknownLoop(ctx context.Context, known []string, wake <-chan struct{}) {
 	for {
-		if n, err := w.Store.FailUnknownTargets(ctx, known, w.now()); err != nil && ctx.Err() == nil {
+		now := w.now()
+		if dead, err := w.Store.FailUnknownTargets(ctx, known, now); err != nil && ctx.Err() == nil {
 			w.log().Error("outbox fail unknown targets", "err", err)
-		} else if n > 0 {
-			w.log().Warn("dead-lettered rows for unknown targets", "count", n)
+		} else if len(dead) > 0 {
+			w.log().Warn("dead-lettered rows for unknown targets", "count", len(dead))
+			for _, r := range dead {
+				w.logQueued(r, now, outcomeDead)
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -168,6 +175,26 @@ func (w *Worker) runTarget(ctx context.Context, name string, wake <-chan struct{
 	}
 }
 
+// What became of a hop, beyond the ok or error of its status.
+const (
+	outcomeCoalesced = "coalesced" // delivered as part of a newer wake
+	outcomeDead      = "dead"
+	outcomeRetry     = "retry"
+	outcomeReleased  = "released" // cut short by a shutdown
+)
+
+// logQueued logs the wait of r from its commit to start, all earlier attempts
+// included, and returns the span.
+func (w *Worker) logQueued(r store.OutboxRow, start time.Time, outcome string) trace.Context {
+	parent := r.Trace.OrNew()
+	span := parent.Child()
+	w.Spans.Log(trace.Span{
+		Context: span, Parent: parent.SpanID, Op: trace.OpQueue, Failed: outcome == outcomeDead,
+		Duration: start.Sub(r.CreatedAt), Outcome: outcome,
+	})
+	return span
+}
+
 // DeliverOne claims and delivers one group of rows for targetName. It reports
 // whether anything was claimed.
 func (w *Worker) DeliverOne(ctx context.Context, targetName string) (bool, error) {
@@ -186,8 +213,13 @@ func (w *Worker) DeliverOne(ctx context.Context, targetName string) (bool, error
 	if err != nil || claim == nil {
 		return false, err
 	}
-	last := claim.Rows[len(claim.Rows)-1]
+	claimed, started := w.now(), time.Now()
+	earlier, last := claim.Rows[:len(claim.Rows)-1], claim.Rows[len(claim.Rows)-1]
+	// The delivery belongs to the trace of the wake it carries, the newest.
+	queued := w.logQueued(last, claimed, "")
+	span := trace.Span{Context: queued.Child(), Parent: queued.SpanID, Op: trace.OpDeliver}
 	env, err := envelope(claim.Rows)
+	env.Trace, env.HTTPStatus = span.Context, &span.HTTPStatus
 	if err == nil {
 		if isInline {
 			if len(last.Webhook) == 0 {
@@ -209,6 +241,26 @@ func (w *Worker) DeliverOne(ctx context.Context, targetName string) (bool, error
 			}
 		} else {
 			err = t.Deliver(ctx, env)
+		}
+	}
+	span.Duration, span.Failed = time.Since(started), err != nil
+	switch {
+	case err == nil:
+	case ctx.Err() != nil:
+		span.Outcome = outcomeReleased
+	case last.Attempts >= maxAttempts:
+		span.Outcome = outcomeDead
+	default:
+		span.Outcome = outcomeRetry
+	}
+	w.Spans.Log(span)
+	// The other traces end here. Only a settled row logs, so that a backlog
+	// retried many times does not repeat itself in full.
+	for _, r := range earlier {
+		if err == nil {
+			w.logQueued(r, claimed, outcomeCoalesced)
+		} else if ctx.Err() == nil && r.Attempts >= maxAttempts {
+			w.logQueued(r, claimed, outcomeDead)
 		}
 	}
 	if err != nil {

@@ -148,7 +148,7 @@ func TestWatchNegativeMaxNoisyWakesRejectedByDaemon(t *testing.T) {
 		GitHubAPIURL: gh.URL,
 		Targets:      map[string]target.Config{"a": {Type: "exec", Command: []string{"true"}}},
 		Defaults:     map[string]api.PolicySpec{"github.pr": {EmitInitial: &yes}},
-	}, daemon.Options{Version: "test", Log: slog.New(slog.DiscardHandler)})
+	}, daemon.Options{Version: "test", Log: slog.New(slog.DiscardHandler), Spans: io.Discard})
 	if err != nil {
 		t.Fatal(err)
 	}

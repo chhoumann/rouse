@@ -7,6 +7,7 @@ Every flag, field and guarantee, in one place. For a first look, start with the 
 - [CLI](#cli)
 - [Config](#config)
 - [Wake envelope](#wake-envelope)
+- [Tracing](#tracing)
 - [Verification](#verification)
 
 ## How it works
@@ -190,7 +191,7 @@ Clients can migrate one by one without rotating every client at once. Config upd
 
 The summary names up to four keys of a changed map: `+` added, `-` removed, `~` changed, as in `prs changed (+#45, ~#12)` or `checks changed (~lint)`. For `github.repo` comments, it names up to four affected issue or pull request targets and authors, as in `comments changed (#2351 by alice, #2352 by bot[bot])`, appending `+N more` when more changed. The full maps and lists ride in `state` and `before`.
 
-`exec` targets get the envelope on stdin as one JSON line, and `ROUSE_EVENT_ID`, `ROUSE_SUBJECT`, `ROUSE_WATCH_ID`, `ROUSE_REF`, `ROUSE_ROUTE`, `ROUSE_TARGET`, `ROUSE_KIND`, `ROUSE_SUMMARY`, `ROUSE_COUNT`, and `ROUSE_ARG_<KEY>` in the environment. The program, `command[0]`, is literal. Other argv elements are Go templates over the envelope, such as `{{.Args.to}}` or `{{.Subject}}`. Adding a watch or route runs them on its args, and fails if they read an arg it lacks on the path those args take. Read an optional arg with `index`, as in `{{with index .Args "quiet"}}-q{{end}}`. Put `--` before an operand that comes from the outside, so it cannot read as a flag. `webhook` targets and per-watch webhook callbacks send a deterministic `Idempotency-Key` header (`rouse:<watch_id|route>:<event_id>:<target>`), `X-Rouse-Event`, `X-Rouse-Kind`, plus `X-Rouse-Watch-ID` and `X-Rouse-Ref` when non-empty, alongside the JSON body (the canonical envelope by default, or the rendered `--webhook-body` / `--webhook-expire-body`). A redirect counts as a failed delivery, and errors never quote the target's URL query or credentials. A summary longer than 64 KiB is cut, so it always fits in an argument.
+`exec` targets get the envelope on stdin as one JSON line, and `ROUSE_EVENT_ID`, `ROUSE_SUBJECT`, `ROUSE_WATCH_ID`, `ROUSE_REF`, `ROUSE_ROUTE`, `ROUSE_TARGET`, `ROUSE_KIND`, `ROUSE_SUMMARY`, `ROUSE_COUNT`, and `ROUSE_ARG_<KEY>` in the environment, plus [`TRACEPARENT`](#tracing). The program, `command[0]`, is literal. Other argv elements are Go templates over the envelope, such as `{{.Args.to}}` or `{{.Subject}}`. Adding a watch or route runs them on its args, and fails if they read an arg it lacks on the path those args take. Read an optional arg with `index`, as in `{{with index .Args "quiet"}}-q{{end}}`. Put `--` before an operand that comes from the outside, so it cannot read as a flag. `webhook` targets and per-watch webhook callbacks send a deterministic `Idempotency-Key` header (`rouse:<watch_id|route>:<event_id>:<target>`), `X-Rouse-Event`, `X-Rouse-Kind`, plus `X-Rouse-Watch-ID` and `X-Rouse-Ref` when non-empty, and [`traceparent`](#tracing), alongside the JSON body (the canonical envelope by default, or the rendered `--webhook-body` / `--webhook-expire-body`). A redirect counts as a failed delivery, and errors never quote the target's URL query or credentials. A summary longer than 64 KiB is cut, so it always fits in an argument.
 
 ```json
 {
@@ -215,6 +216,30 @@ The summary names up to four keys of a changed map: `+` added, `-` removed, `~` 
 Delivery is at least once. A crash between a target accepting a wake and rouse recording it re-delivers that wake when rouse restarts. Use `event_id` to dedupe.
 
 When a live watch fails permanently (HTTP 404, 410, 401 after token refresh, or non-rate-limit 403) or hits 5 consecutive transient poll failures, rouse emits one wake with `"kind": "error"`, an `"error"` field carrying the redacted poll error, and summary `"<subject>: poll error: <redacted error>"`. Polling backs off exponentially (capped at `max(interval, 1h)`) without sending further error wakes until a subsequent poll succeeds, which resets the failure count and restores normal polling. Rate-limit responses (`429` or rate-limit `403`) defer polling, for at most a day, without triggering an error wake.
+
+## Tracing
+
+rouse carries [W3C Trace Context](https://www.w3.org/TR/trace-context-1/) from the request behind a wake to the target that receives it, and logs each hop. Nothing needs configuring.
+
+- **In**: every `POST` and `DELETE` request, to `/hooks/<name>` or the API, may carry a `traceparent` header. A missing, repeated or malformed one never fails the request. rouse then starts a new trace. Wakes that no request made (a poll, an expired watch, a failing one) start their own.
+- **Stored**: the trace commits in the same transaction as the event, so it survives restarts and retries. A delivery that waits with `fold` keeps its trace too. If the route takes the delivery back, its wake continues the trace. Otherwise each watch it nudged continues it in the wake of the next poll that starts after the delivery and succeeds. After several deliveries, that is the newest one's trace. A poll already under way when the delivery arrives may see the change first. rouse cannot tell what caused it, so that wake stays in the trace the poll began with, and the delivery's trace may end at its `folded` ingress.
+- **Out**: each attempt at a `webhook` target sends `traceparent: 00-<trace_id>-<span_id>-<flags>`, and each attempt at an `exec` target sets `TRACEPARENT` to the same. The span is the attempt itself. The flags are `01` when the caller set the sampled bit or the trace is new, and `00` otherwise. The other bits are reserved, so rouse clears them. This replaces a `traceparent` header that a target or watch configures, and `signature_header` cannot be `traceparent`. rouse does not carry `tracestate`.
+
+`rouse serve` writes one JSON object per hop to stderr, each on a line of its own between the lines of its text log:
+
+```json
+{"event":"trace.span","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"b7ad6b7169203331","parent_id":"00f067aa0ba902b7","op":"rouse.deliver","status":"ok","duration_ms":41.207,"http_status":200}
+```
+
+| Op | Parent | Duration | Outcomes |
+|---|---|---|---|
+| `rouse.ingress` | the caller's span, the folded delivery's, or none | the request, or the poll or expiry behind the wake | `enqueued`, `folded`, `duplicate`, `suppressed` |
+| `rouse.queue` | the ingress | from the commit to the start of this attempt, earlier attempts included | `coalesced`, `dead` |
+| `rouse.deliver` | the queue wait | the attempt | `retry`, `dead`, `released` |
+
+`parent_id` is `""` at the root. `status` is `ok` or `error`. `http_status` is there only when an HTTP response was: the one rouse sent for a request, or the one a webhook answered with. `outcome` is there when the status does not say it all. A request that wakes no one still logs its ingress, as `duplicate` (a delivery ID seen before) or `suppressed` (no change, or one the policy keeps silent). A poll logs only when it queues a wake.
+
+Every attempt logs a queue wait and a delivery. A coalesced delivery belongs to the trace of its newest wake. Each earlier wake ends its own trace with one `rouse.queue` span once the group is delivered (`coalesced`) or the wake runs out of attempts (`dead`). A wake whose target is gone from the config ends the same way, as `dead`. `released` is an attempt that a shutdown cut short, which runs again at the next start. Wakes queued by a rouse without tracing get a new trace at each attempt.
 
 ## Verification
 

@@ -152,6 +152,7 @@ func Open(path string) (*Store, error) {
 type statements struct {
 	cursor, watchState, finishPoll                 *sql.Stmt
 	lastFold, dropFolds                            *sql.Stmt
+	foldTrace, dropFoldTrace                       *sql.Stmt
 	insertDelivery, countDelivery                  *sql.Stmt
 	snapshot, putSnapshot, touchSnapshot           *sql.Stmt
 	insertEvent, insertOutbox                      *sql.Stmt
@@ -169,6 +170,8 @@ func (s *Store) prepare(ctx context.Context) error {
 		{&s.stmts.finishPoll, `UPDATE watches SET last_poll_at = ?, last_error = '', consecutive_failures = 0, error_woken = 0, hold_until = 0 WHERE id = ? RETURNING status`},
 		{&s.stmts.lastFold, `SELECT COALESCE(MAX(id), 0) FROM folds`},
 		{&s.stmts.dropFolds, `DELETE FROM folds WHERE id <= ? AND EXISTS (SELECT 1 FROM fold_watches WHERE fold_id = folds.id AND watch_id = ?)`},
+		{&s.stmts.foldTrace, `SELECT fold_id, trace_id, parent_span_id, trace_flags FROM fold_traces WHERE watch_id = ?`},
+		{&s.stmts.dropFoldTrace, `DELETE FROM fold_traces WHERE watch_id = ? AND fold_id <= ?`},
 		{&s.stmts.insertDelivery, `INSERT INTO seen_deliveries (route, delivery_id, seen_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING`},
 		{&s.stmts.countDelivery, `UPDATE webhook_routes SET deliveries = deliveries + 1, last_delivery_at = ? WHERE name = ?`},
 		{&s.stmts.snapshot, `SELECT state, cursor FROM snapshots WHERE stream = ?`},
@@ -177,8 +180,8 @@ func (s *Store) prepare(ctx context.Context) error {
 			ON CONFLICT(stream) DO UPDATE SET state = excluded.state, cursor = excluded.cursor, updated_at = excluded.updated_at`},
 		{&s.stmts.touchSnapshot, `UPDATE snapshots SET updated_at = MAX(updated_at, ?) WHERE stream = ?`},
 		{&s.stmts.insertEvent, `
-			INSERT INTO events (stream, subject, watch_id, watch_ref, route, kind, summary, transition, created_at, watch_origin)
-			VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, COALESCE((SELECT origin FROM watches WHERE id = ?3), ''))`},
+			INSERT INTO events (stream, subject, watch_id, watch_ref, route, kind, summary, transition, created_at, trace_id, parent_span_id, trace_flags, watch_origin)
+			VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, COALESCE((SELECT origin FROM watches WHERE id = ?3), ''))`},
 		{&s.stmts.insertOutbox, `
 			INSERT INTO outbox (event_id, stream, target, args, webhook, status, next_attempt_at, created_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`},
@@ -346,6 +349,25 @@ CREATE TABLE fold_watches (
 	fold_id  INTEGER NOT NULL REFERENCES folds(id) ON DELETE CASCADE,
 	watch_id TEXT NOT NULL,
 	PRIMARY KEY (fold_id, watch_id)
+) WITHOUT ROWID;
+`, `
+-- The W3C trace that made each event, which its outbox rows share, and the span
+-- they are children of. Rows from before this have none.
+ALTER TABLE events ADD COLUMN trace_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE events ADD COLUMN parent_span_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE events ADD COLUMN trace_flags TEXT NOT NULL DEFAULT '';
+ALTER TABLE folds ADD COLUMN trace_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE folds ADD COLUMN parent_span_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE folds ADD COLUMN trace_flags TEXT NOT NULL DEFAULT '';
+-- The newest delivery that nudged each watch, until the watch has polled for it.
+-- The first watch to poll drops the fold itself, but each one that it nudged may
+-- report the change behind it.
+CREATE TABLE fold_traces (
+	watch_id       TEXT PRIMARY KEY,
+	fold_id        INTEGER NOT NULL,
+	trace_id       TEXT NOT NULL,
+	parent_span_id TEXT NOT NULL,
+	trace_flags    TEXT NOT NULL
 ) WITHOUT ROWID;
 `}
 

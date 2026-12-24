@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -73,7 +74,7 @@ func TestLoadConfigRetentionValues(t *testing.T) {
 				return
 			}
 			cfg.DB = filepath.Join(t.TempDir(), "rouse.db")
-			d, err := New(cfg, Options{Log: slog.New(slog.DiscardHandler)})
+			d, err := New(cfg, Options{Log: slog.New(slog.DiscardHandler), Spans: io.Discard})
 			if tc.wantErr {
 				if err == nil {
 					d.Close()
@@ -132,7 +133,8 @@ func TestDaemonPruneOnceHonorsRetention(t *testing.T) {
 			DB:        filepath.Join(t.TempDir(), "rouse.db"),
 			Retention: "24h",
 		}, Options{
-			Log: slog.New(slog.DiscardHandler),
+			Log:   slog.New(slog.DiscardHandler),
+			Spans: io.Discard,
 			Now: func() time.Time {
 				mu.Lock()
 				defer mu.Unlock()
@@ -167,7 +169,8 @@ func TestDaemonPruneOnceHonorsRetention(t *testing.T) {
 			DB:        filepath.Join(t.TempDir(), "rouse.db"),
 			Retention: "off",
 		}, Options{
-			Log: slog.New(slog.DiscardHandler),
+			Log:   slog.New(slog.DiscardHandler),
+			Spans: io.Discard,
 			Now: func() time.Time {
 				mu.Lock()
 				defer mu.Unlock()

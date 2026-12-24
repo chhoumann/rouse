@@ -8,6 +8,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/chhoumann/rouse/internal/trace"
 	"github.com/chhoumann/rouse/internal/transition"
 )
 
@@ -29,6 +30,9 @@ type Batch struct {
 	// Folded is LastFold from before the poll's request. The poll reports the
 	// changes behind the deliveries folded up to it.
 	Folded int64
+	// FoldTraced is the delivery FoldTrace gave from before the poll's request. A
+	// later poll no longer continues its trace.
+	FoldTraced int64
 }
 
 type Update struct {
@@ -50,7 +54,10 @@ type Update struct {
 	// alongside the snapshot update. Empty preserves the prior cursor (or "{}"
 	// for a new snapshot row).
 	Cursor json.RawMessage
-	Eval   func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error)
+	// Trace is the span that made the update. An event without a valid one
+	// starts a trace of its own.
+	Trace trace.Context
+	Eval  func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error)
 }
 
 type Applied struct {
@@ -118,6 +125,11 @@ func (s *Store) Apply(ctx context.Context, now time.Time, b Batch) (Applied, err
 			return err
 		}
 		out.Active = status == Active
+		if b.FoldTraced > 0 {
+			if _, err := tx.StmtContext(ctx, s.stmts.dropFoldTrace).ExecContext(ctx, b.Poll, b.FoldTraced); err != nil {
+				return err
+			}
+		}
 		if _, err := tx.StmtContext(ctx, s.stmts.dropFolds).ExecContext(ctx, b.Folded, b.Poll); err != nil || out.Active {
 			return err
 		}
@@ -156,18 +168,30 @@ func (s *Store) LastFold(ctx context.Context) (id int64, err error) {
 	return id, err
 }
 
+// FoldTrace is the newest folded delivery that nudged the watch and that it has
+// not polled for since, and that delivery's trace. The id is 0 without one.
+func (s *Store) FoldTrace(ctx context.Context, watchID string) (id int64, c trace.Context, err error) {
+	err = s.stmts.foldTrace.QueryRowContext(ctx, watchID).Scan(&id, &c.TraceID, &c.SpanID, &c.Flags)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return id, c, err
+}
+
 // releaseFolds evaluates, in order, the folded deliveries that no watch is left
 // to report. Every transaction that retires or holds a watch needs it. A watch
 // that may not poll now gives up its folds for good. A later fold on a subject
 // therefore always has the watches of an earlier one, and never goes first.
 func (s *Store) releaseFolds(ctx context.Context, tx *sql.Tx, now time.Time) error {
-	if _, err := tx.ExecContext(ctx, `
-		DELETE FROM fold_watches
-		WHERE NOT EXISTS (SELECT 1 FROM watches WHERE id = watch_id AND `+mayPoll+`)`, ms(now), ms(now)); err != nil {
-		return err
+	for _, table := range []string{"fold_watches", "fold_traces"} {
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM `+table+`
+			WHERE NOT EXISTS (SELECT 1 FROM watches WHERE id = watch_id AND `+mayPoll+`)`, ms(now), ms(now)); err != nil {
+			return err
+		}
 	}
 	rows, err := tx.QueryContext(ctx, `
-		SELECT id, route, subject, observation, folded_at FROM folds
+		SELECT id, route, subject, observation, folded_at, trace_id, parent_span_id, trace_flags FROM folds
 		WHERE NOT EXISTS (SELECT 1 FROM fold_watches WHERE fold_id = folds.id)
 		ORDER BY id`)
 	if err != nil {
@@ -179,7 +203,8 @@ func (s *Store) releaseFolds(ctx context.Context, tx *sql.Tx, now time.Time) err
 	for rows.Next() {
 		var id, at int64
 		var route, subject, raw string
-		if err := rows.Scan(&id, &route, &subject, &raw, &at); err != nil {
+		var tc trace.Context
+		if err := rows.Scan(&id, &route, &subject, &raw, &at, &tc.TraceID, &tc.SpanID, &tc.Flags); err != nil {
 			return err
 		}
 		var obs transition.Observation
@@ -187,7 +212,9 @@ func (s *Store) releaseFolds(ctx context.Context, tx *sql.Tx, now time.Time) err
 			return err
 		}
 		ids = append(ids, id)
-		updates = append(updates, s.Unfold(route, subject, obs, fromMS(at)))
+		u := s.Unfold(route, subject, obs, fromMS(at))
+		u.Trace = tc
+		updates = append(updates, u)
 	}
 	if err := rows.Err(); err != nil {
 		return err
@@ -236,7 +263,8 @@ func (s *Store) applyUpdate(ctx context.Context, tx *sql.Tx, now, commitAt time.
 			if err != nil {
 				return err
 			}
-			res, err := tx.ExecContext(ctx, `INSERT INTO folds (route, subject, observation, folded_at) VALUES (?, ?, ?, ?)`, u.Route, u.Subject, string(raw), ms(now))
+			res, err := tx.ExecContext(ctx, `INSERT INTO folds (route, subject, observation, folded_at, trace_id, parent_span_id, trace_flags) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+				u.Route, u.Subject, string(raw), ms(now), u.Trace.TraceID, u.Trace.SpanID, u.Trace.Flags)
 			if err != nil {
 				return err
 			}
@@ -244,7 +272,13 @@ func (s *Store) applyUpdate(ctx context.Context, tx *sql.Tx, now, commitAt time.
 			if err != nil {
 				return err
 			}
-			_, err = tx.ExecContext(ctx, `INSERT INTO fold_watches (fold_id, watch_id) SELECT ?, id FROM watches WHERE subject = ? AND `+mayPoll, id, u.Subject, ms(commitAt), ms(commitAt))
+			if _, err := tx.ExecContext(ctx, `INSERT INTO fold_watches (fold_id, watch_id) SELECT ?, id FROM watches WHERE subject = ? AND `+mayPoll, id, u.Subject, ms(commitAt), ms(commitAt)); err != nil {
+				return err
+			}
+			_, err = tx.ExecContext(ctx, `
+				INSERT OR REPLACE INTO fold_traces (watch_id, fold_id, trace_id, parent_span_id, trace_flags)
+				SELECT id, ?, ?, ?, ? FROM watches WHERE subject = ? AND `+mayPoll,
+				id, u.Trace.TraceID, u.Trace.SpanID, u.Trace.Flags, u.Subject, ms(commitAt), ms(commitAt))
 			return err
 		}
 	}
@@ -320,8 +354,10 @@ func (s *Store) insertEvent(ctx context.Context, tx *sql.Tx, now time.Time, u Up
 	if err != nil {
 		return err
 	}
+	tc := u.Trace.OrNew()
 	res, err := tx.StmtContext(ctx, s.stmts.insertEvent).ExecContext(ctx,
-		u.Stream, u.Subject, u.WatchID, u.WatchRef, u.Route, string(t.Kind), transition.Summary(u.Subject, *t), string(body), ms(now))
+		u.Stream, u.Subject, u.WatchID, u.WatchRef, u.Route, string(t.Kind), transition.Summary(u.Subject, *t), string(body), ms(now),
+		tc.TraceID, tc.SpanID, tc.Flags)
 	if err != nil {
 		return err
 	}

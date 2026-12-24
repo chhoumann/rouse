@@ -103,7 +103,7 @@ func TestPerClientAPITokensConfigAndPrincipalLogging(t *testing.T) {
 	cfg.DB = filepath.Join(dir, "rouse.db")
 	cfg.Listen = "127.0.0.1:0"
 	var logs lockedBuffer
-	d, err := New(cfg, Options{Version: "test", Log: slog.New(slog.NewJSONHandler(&logs, nil))})
+	d, err := New(cfg, Options{Version: "test", Log: slog.New(slog.NewJSONHandler(&logs, nil)), Spans: io.Discard})
 	if err != nil {
 		t.Fatalf("New failed with per-client api_tokens: %v", err)
 	}
@@ -852,7 +852,7 @@ func TestAPIDisabledLogsReasonWithoutLeakingAuthorization(t *testing.T) {
 	t.Setenv("ROUSE_TOKEN", "")
 	var logs lockedBuffer
 	cfg := testConfig(t)
-	d, err := New(cfg, Options{Version: "test", Log: slog.New(slog.NewJSONHandler(&logs, nil))})
+	d, err := New(cfg, Options{Version: "test", Log: slog.New(slog.NewJSONHandler(&logs, nil)), Spans: io.Discard})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -906,7 +906,7 @@ func TestAuthHeaderEdgeCasesAndZeroSecretLeakage(t *testing.T) {
 		{Name: "long-client", TokenEnv: "EDGE_LONG"},
 		{Name: "revoked-client", TokenEnv: "EDGE_REVOKED", Revoked: true},
 	}
-	d, err := New(cfg, Options{Version: "test", Log: slog.New(slog.NewJSONHandler(&logs, nil))})
+	d, err := New(cfg, Options{Version: "test", Log: slog.New(slog.NewJSONHandler(&logs, nil)), Spans: io.Discard})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -253,6 +253,7 @@ func TestAPIvsConfigWebhookCredentialAndDestinationPolicy(t *testing.T) {
 	opts := Options{
 		Version:     "test",
 		Log:         slog.New(slog.NewTextHandler(&logBuf, nil)),
+		Spans:       io.Discard,
 		BackoffBase: 20 * time.Millisecond,
 		BackoffMax:  50 * time.Millisecond,
 	}

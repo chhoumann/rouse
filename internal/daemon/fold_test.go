@@ -29,6 +29,8 @@ type stepped struct {
 	gets  int           // requests the source got
 	poll  func() string // the source's answer, called while the poll is in flight; "" is a rate limit
 	got   []string      // states the route delivered, in order
+	spans syncBuffer
+	heads []string // the traceparent of each delivery, in order
 }
 
 func newStepped(t *testing.T, policy api.PolicySpec) *stepped {
@@ -45,6 +47,7 @@ func newStepped(t *testing.T, policy api.PolicySpec) *stepped {
 	}))
 	t.Cleanup(s.src.Close)
 	bot := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.heads = append(s.heads, r.Header.Get("traceparent"))
 		var env target.Envelope
 		body, _ := io.ReadAll(r.Body)
 		if err := json.Unmarshal(body, &env); err != nil {
@@ -71,6 +74,7 @@ func (s *stepped) open() {
 	s.t.Helper()
 	opts := quiet()
 	opts.Now = func() time.Time { return s.clock }
+	opts.Spans = &s.spans
 	d, err := New(s.cfg, opts)
 	if err != nil {
 		s.t.Fatal(err)
@@ -80,8 +84,17 @@ func (s *stepped) open() {
 
 func (s *stepped) request(method, path, body string, want int) []byte {
 	s.t.Helper()
+	return s.traced("", method, path, body, want)
+}
+
+func (s *stepped) traced(traceparent, method, path, body string, want int) []byte {
+	s.t.Helper()
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	if traceparent != "" {
+		req.Header.Set("traceparent", traceparent)
+	}
 	rec := httptest.NewRecorder()
-	s.d.handler(false).ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader(body)))
+	s.d.handler(false).ServeHTTP(rec, req)
 	if rec.Code != want {
 		s.t.Fatalf("%s %s = %d %s, want %d", method, path, rec.Code, rec.Body, want)
 	}

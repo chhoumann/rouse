@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/chhoumann/rouse/internal/trace"
 	"github.com/chhoumann/rouse/internal/transition"
 )
 
@@ -233,6 +234,9 @@ func reconcileWatch(ctx context.Context, tx *sql.Tx, w Watch, now time.Time) (bo
 	if _, err := tx.ExecContext(ctx, `DELETE FROM fold_watches WHERE watch_id = ?`, w.ID); err != nil {
 		return false, err
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM fold_traces WHERE watch_id = ?`, w.ID); err != nil {
+		return false, err
+	}
 	_, err = tx.ExecContext(ctx, `DELETE FROM snapshots WHERE stream = ?`, WatchStream(w.ID))
 	return err == nil, err
 }
@@ -420,6 +424,7 @@ type ExpireResolution struct {
 	Args          map[string]string
 	WebhookTarget string
 	Webhook       json.RawMessage
+	Trace         trace.Context
 }
 
 // ExpireWatches atomically retires every active watch whose expires_at has
@@ -489,6 +494,7 @@ func (s *Store) ExpireWatches(ctx context.Context, resolve func(Watch) (ExpireRe
 				Args:          dest.Args,
 				WebhookTarget: dest.WebhookTarget,
 				Webhook:       dest.Webhook,
+				Trace:         dest.Trace,
 			}
 			if err := s.insertEvent(ctx, tx, now, u, tr); err != nil {
 				return err
@@ -540,6 +546,7 @@ type PollFailure struct {
 	Args          map[string]string
 	WebhookTarget string
 	Webhook       json.RawMessage
+	Trace         trace.Context
 }
 
 // RecordPollFailure atomically increments consecutive_failures, holds the next
@@ -624,6 +631,7 @@ func (s *Store) RecordPollFailure(ctx context.Context, f PollFailure) (bool, err
 				Args:          f.Args,
 				WebhookTarget: f.WebhookTarget,
 				Webhook:       f.Webhook,
+				Trace:         f.Trace,
 			}
 			if err := s.insertEvent(ctx, tx, commitAt, u, tr); err != nil {
 				return err

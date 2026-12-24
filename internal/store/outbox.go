@@ -7,6 +7,8 @@ import (
 	"errors"
 	"strings"
 	"time"
+
+	"github.com/chhoumann/rouse/internal/trace"
 )
 
 const (
@@ -35,17 +37,18 @@ type OutboxRow struct {
 	DeliveredAt   time.Time
 	Summary       string
 	Transition    json.RawMessage
+	Trace         trace.Context // the span that queued it; zero on rows from before rouse kept traces
 }
 
 const outboxColumns = `o.id, o.event_id, e.subject, e.watch_id, e.watch_ref, e.watch_origin, e.route, o.target, o.args, o.webhook, o.status,
-	o.attempts, o.next_attempt_at, o.last_error, o.created_at, o.delivered_at, e.summary, e.transition`
+	o.attempts, o.next_attempt_at, o.last_error, o.created_at, o.delivered_at, e.summary, e.transition, e.trace_id, e.parent_span_id, e.trace_flags`
 
 func scanOutbox(rows *sql.Rows) (OutboxRow, error) {
 	var r OutboxRow
 	var args, webhook, tr string
 	var next, created, delivered int64
 	err := rows.Scan(&r.ID, &r.EventID, &r.Subject, &r.WatchID, &r.WatchRef, &r.WatchOrigin, &r.Route, &r.Target, &args, &webhook, &r.Status,
-		&r.Attempts, &next, &r.LastError, &created, &delivered, &r.Summary, &tr)
+		&r.Attempts, &next, &r.LastError, &created, &delivered, &r.Summary, &tr, &r.Trace.TraceID, &r.Trace.SpanID, &r.Trace.Flags)
 	if err != nil {
 		return r, err
 	}
@@ -198,8 +201,9 @@ func (s *Store) ResetOrphanedDeliveries(ctx context.Context, now time.Time) erro
 }
 
 // FailUnknownTargets marks pending rows for any target not in knownTargets as
-// dead so rows for targets removed from config are not stranded pending.
-func (s *Store) FailUnknownTargets(ctx context.Context, knownTargets []string, now time.Time) (int64, error) {
+// dead so rows for targets removed from config are not stranded pending. It
+// returns the Trace and CreatedAt of each.
+func (s *Store) FailUnknownTargets(ctx context.Context, knownTargets []string, now time.Time) ([]OutboxRow, error) {
 	query := `UPDATE outbox INDEXED BY outbox_active_due
 		SET status = ?, attempts = attempts + 1, next_attempt_at = ?,
 		last_error = printf('no target named "%s" in config', target)
@@ -211,11 +215,32 @@ func (s *Store) FailUnknownTargets(ctx context.Context, knownTargets []string, n
 			args = append(args, t)
 		}
 	}
-	res, err := s.execWrite(ctx, query, args...)
+	query += ` RETURNING created_at,
+		(SELECT trace_id FROM events WHERE id = event_id),
+		(SELECT parent_span_id FROM events WHERE id = event_id),
+		(SELECT trace_flags FROM events WHERE id = event_id)`
+	var dead []OutboxRow
+	err := s.tx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, query, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var r OutboxRow
+			var created int64
+			if err := rows.Scan(&created, &r.Trace.TraceID, &r.Trace.SpanID, &r.Trace.Flags); err != nil {
+				return err
+			}
+			r.CreatedAt = fromMS(created)
+			dead = append(dead, r)
+		}
+		return rows.Err()
+	})
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	return res.RowsAffected()
+	return dead, nil
 }
 
 // NextAttemptAt is when the next head for target becomes claimable. ok is false

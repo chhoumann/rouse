@@ -31,6 +31,7 @@ import (
 	"unicode"
 
 	"github.com/chhoumann/rouse/internal/redact"
+	"github.com/chhoumann/rouse/internal/trace"
 	"github.com/chhoumann/rouse/internal/transition"
 )
 
@@ -116,6 +117,30 @@ type Envelope struct {
 	Count   int               `json:"count"`
 	transition.Transition
 	Coalesced []Earlier `json:"coalesced,omitempty"`
+}
+
+// Hop is one delivery as its trace sees it. It travels in the context and not in
+// the Envelope, whose fields and methods command templates can read.
+type Hop struct {
+	// Trace is the span of the delivery, which the receiver becomes a child of. A
+	// webhook gets it as traceparent and a command as $TRACEPARENT.
+	Trace trace.Context
+	// HTTPStatus is set to the status a webhook answers with.
+	HTTPStatus int
+}
+
+type hopKey struct{}
+
+// WithHop returns a context whose delivery sends on, and reports to, h.
+func WithHop(ctx context.Context, h *Hop) context.Context {
+	return context.WithValue(ctx, hopKey{}, h)
+}
+
+func hopOf(ctx context.Context) *Hop {
+	if h, ok := ctx.Value(hopKey{}).(*Hop); ok {
+		return h
+	}
+	return &Hop{}
 }
 
 type Earlier struct {
@@ -447,7 +472,12 @@ func execTarget(name string, cfg Config) (func(context.Context, []byte, Envelope
 		cmd := exec.CommandContext(ctx, args[0], args[1:]...)
 		// One line per wake, so a command that appends stdin to a file writes JSONL.
 		cmd.Stdin = bytes.NewReader(append(payload[:len(payload):len(payload)], '\n'))
-		cmd.Env = append(os.Environ(), envVars(env)...)
+		// A tracestate rouse inherited belongs to another trace.
+		cmd.Env = slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, "TRACESTATE=") })
+		cmd.Env = append(cmd.Env, envVars(env)...)
+		if tp := hopOf(ctx).Trace.Traceparent(); tp != "" {
+			cmd.Env = append(cmd.Env, "TRACEPARENT="+tp)
+		}
 		var out tailWriter
 		cmd.Stdout, cmd.Stderr = &out, &out
 		// After a timeout kill, stop waiting on pipes a grandchild still holds.
@@ -663,6 +693,7 @@ var reservedSignatureHeaders = map[string]bool{
 	"Authorization":       true,
 	"Proxy-Authorization": true,
 	"Cookie":              true,
+	trace.Header:          true,
 }
 
 // asciiLower lowercases only A-Z. Unicode folds letters such as U+0130 onto
@@ -1311,6 +1342,12 @@ func sendWebhook(ctx context.Context, cfg webhookRequest, payload []byte, env En
 	for k, vs := range cfg.headers {
 		req.Header[k] = slices.Clone(vs)
 	}
+	// Set last, so a configured traceparent cannot break the chain. Refusing one
+	// instead would kill the queued wakes of watches that already set it.
+	hop := hopOf(ctx)
+	if tp := hop.Trace.Traceparent(); tp != "" {
+		req.Header.Set(trace.Header, tp)
+	}
 	sigHeader := cfg.sigHeader
 	if sigHeader == "" {
 		sigHeader = "X-Rouse-Signature"
@@ -1329,6 +1366,7 @@ func sendWebhook(ctx context.Context, cfg webhookRequest, payload []byte, env En
 		return fmt.Errorf("%s %s: %s", method, shown, redact.Secrets(err.Error(), cfg.secrets...))
 	}
 	defer resp.Body.Close()
+	hop.HTTPStatus = resp.StatusCode
 	if resp.StatusCode/100 == 2 {
 		io.CopyN(io.Discard, resp.Body, 512) // a drained connection is reused
 		return nil

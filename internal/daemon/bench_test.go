@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -251,7 +252,7 @@ func benchDaemon(b *testing.B) *Daemon {
 		DB:      filepath.Join(b.TempDir(), "rouse.db"),
 		Targets: map[string]target.Config{"bot": {Type: "webhook", URL: "http://127.0.0.1:1"}},
 		Routes:  []RouteConfig{benchRoute},
-	}, Options{Log: slog.New(slog.DiscardHandler)})
+	}, Options{Log: slog.New(slog.DiscardHandler), Spans: io.Discard})
 	check(b, err)
 	b.Cleanup(func() { d.Close() })
 	return d

@@ -21,6 +21,6 @@ It builds the real binary, starts `rouse serve`, registers watches with the CLI 
 go vet ./... && go test -race -count=1 ./...
 ```
 
-Keep the normal temp folder: the store and daemon tests need the real disk. A new test there starts with `t.Parallel()` unless it changes the environment or other process-wide state.
+Keep the normal temp folder: the store and daemon tests need the real disk.
 
 If you changed `spec/`, the polling or the outbox, also run `./spec/check-spock.sh`.

@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -84,7 +86,8 @@ func TestFoldedDeliverySurvivesItsWatch(t *testing.T) {
 				h.t.Fatal(err)
 			}
 		}},
-		"expired": {ttl: "500ms", retire: func(h *harness, w api.Watch) {
+		"expired": {ttl: "30m", retire: func(h *harness, w api.Watch) {
+			h.pass(45 * time.Minute)
 			eventually(h.t, "the watch to expire", func() bool { return h.get(w.ID).Status == store.Expired })
 		}},
 	} {
@@ -158,6 +161,8 @@ func TestFoldDuringAFailingPollPollsAgain(t *testing.T) {
 	h := start(t, fmt.Sprintf(foldRoute, bot.srv.URL))
 	w := h.watch(src.spec("1h"))
 	arrived, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
 	src.set(func(w http.ResponseWriter, r *http.Request) {
 		src.set(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, `{"s":"merged"}`) })
 		close(arrived)
@@ -169,7 +174,7 @@ func TestFoldDuringAFailingPollPollsAgain(t *testing.T) {
 	if nudged, _ := h.fold(w.Subject); nudged != 1 {
 		t.Fatalf("nudged %v watches", nudged)
 	}
-	close(release)
+	unblock()
 	eventually(t, "the watch to poll again and report the change", func() bool {
 		return slices.ContainsFunc(h.events(w.Subject), func(e api.Event) bool { return e.WatchID == w.ID })
 	})
@@ -202,6 +207,8 @@ func TestUnwatchDuringAPollKeepsPollsSerial(t *testing.T) {
 	h := start(t, fmt.Sprintf(foldRoute, bot.srv.URL))
 	w := h.watch(src.spec("1h"))
 	arrived, release := make(chan struct{}, 2), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
 	src.set(func(w http.ResponseWriter, r *http.Request) {
 		arrived <- struct{}{}
 		<-release
@@ -217,7 +224,7 @@ func TestUnwatchDuringAPollKeepsPollsSerial(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.d.startPoll(context.Background(), claimed) // The loop's next step.
-	close(release)
+	unblock()
 	h.d.polls.Wait()
 	if n := src.gets.Load(); n != 2 { // The baseline and the poll that was running.
 		t.Fatalf("the source got %d requests, want 2: the claim started a second poll", n)
@@ -236,16 +243,14 @@ func TestExtendingAnExpiredConfigWatchRevivesIt(t *testing.T) {
 	cfg := func(lifetime string) string {
 		return fmt.Sprintf("targets:\n  bot: {type: webhook, url: %s}\nwatches:\n  - {id: job, kind: http.json, ref: %q, target: bot, fields: {s: s}, interval: 20ms%s}\n", bot.srv.URL, src.URL, lifetime)
 	}
-	var ahead atomic.Int64
-	opts := quiet()
-	opts.Now = func() time.Time { return time.Now().Add(time.Duration(ahead.Load())) }
-	h := startIn(t, dir, cfg(", ttl: 1h"), opts)
+	h := startIn(t, dir, cfg(", ttl: 1h"), quiet())
 	h.polled("job") // It must see a state before it runs out.
-	ahead.Store(int64(2 * time.Hour))
-	signal(h.d.pollWake)
+	h.pass(2 * time.Hour)
 	eventually(t, "the watch to expire", func() bool { return h.get("job").Status == store.Expired })
 	h.stop()
 
+	opts := quiet()
+	opts.Now = h.clock.now
 	h = startIn(t, dir, cfg(", ttl: 1h"), opts)
 	if got := h.get("job").Status; got != store.Expired {
 		t.Fatalf("a restart with the same ttl made the watch %s", got)
@@ -260,4 +265,29 @@ func TestExtendingAnExpiredConfigWatchRevivesIt(t *testing.T) {
 	eventually(t, "the change since the expiry", func() bool {
 		return slices.ContainsFunc(bot.got(), func(e target.Envelope) bool { return e.State["s"] == "merged" })
 	})
+}
+
+// A child process that is just starting holds a copy of every descriptor. The
+// lock must hold while its daemon runs, and go when it closes, copy or not.
+func TestCloseReleasesTheLockHeldByACopiedDescriptor(t *testing.T) {
+	t.Parallel()
+	cfg := testConfig(t)
+	d, err := New(cfg, quiet())
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := syscall.Dup(int(d.lock.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(child)
+	if second, err := New(cfg, quiet()); err == nil {
+		second.Close()
+		t.Fatal("a second daemon opened the database of a running one")
+	}
+	d.Close()
+	if d, err = New(cfg, quiet()); err != nil {
+		t.Fatalf("reopen after close: %v", err)
+	}
+	d.Close()
 }

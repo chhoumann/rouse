@@ -161,10 +161,17 @@ routes:
 // before, and stops the daemon. Stopping it sooner would cut the last one short.
 func (h *harness) settle(n int) {
 	h.t.Helper()
-	eventually(h.t, fmt.Sprintf("%d deliveries", n), func() bool {
-		rows, err := h.client.Outbox(context.Background(), store.Delivered, 1000)
-		return err == nil && len(rows) == n
-	})
+	delivered := func() int {
+		c, err := h.d.store.Counts(context.Background())
+		if err != nil {
+			h.t.Fatal(err)
+		}
+		return c.Outbox[store.Delivered]
+	}
+	reaches(h.t, n, "deliveries", delivered)
+	if got := delivered(); got != n {
+		h.t.Fatalf("%d deliveries, want %d", got, n)
+	}
 	h.stop()
 }
 
@@ -260,8 +267,8 @@ func TestTraceOfARequestThatWakesNoOne(t *testing.T) {
 	}
 }
 
+// Not parallel: its load is its own.
 func TestTracesStayApartUnderLoad(t *testing.T) {
-	t.Parallel()
 	r := newTraceRig(t)
 	const n = 64
 	var wg sync.WaitGroup

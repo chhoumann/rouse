@@ -239,7 +239,7 @@ func New(cfg Config, opts Options) (*Daemon, error) {
 		return nil, err
 	}
 	if d.store, err = store.Open(cfg.DB); err != nil {
-		d.lock.Close()
+		unlock(d.lock)
 		return nil, err
 	}
 	d.store.SetNow(d.now)
@@ -282,10 +282,17 @@ func lockDB(db string) (*os.File, error) {
 	return f, nil
 }
 
+// unlock releases the lock at once. Closing the file alone does not while a
+// child process that is just starting still has its copy of the descriptor.
+func unlock(lock *os.File) {
+	syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	lock.Close()
+}
+
 // Close releases the database and its lock. Serve closes on its way out.
 func (d *Daemon) Close() error {
 	err := d.store.Close()
-	d.lock.Close()
+	unlock(d.lock)
 	return err
 }
 

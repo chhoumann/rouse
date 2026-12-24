@@ -43,8 +43,8 @@ func flakyTarget(t *testing.T) *wakeRecorder {
 // Webhooks, their duplicates, folds, polls, both kinds of target, expiry,
 // completion, unwatching, operator retries, pruning and reads all overlap on
 // one daemon. Whatever the interleaving, the history it leaves must add up.
+// Not parallel: its load is its own.
 func TestConcurrentLifecycleKeepsEveryTransitionOnce(t *testing.T) {
-	t.Parallel()
 	const (
 		subjects, perSubject = 3, 12
 		perGroup             = 5
@@ -142,7 +142,7 @@ routes:
 	})
 
 	ingest.Wait()
-	eventually(t, "polls to pile up", func() bool { return polls.Load() >= 100 })
+	reaches(t, 100, "polls", func() int { return int(polls.Load()) })
 	for i := range perGroup {
 		ingest.Go(func() {
 			if _, err := h.client.DeleteWatchByRef(ctx, fmt.Sprintf("cancelled-%d", i)); err != nil {
@@ -152,9 +152,13 @@ routes:
 	}
 	finish.Store(true)
 	ingest.Wait()
-	eventually(t, "every watch to retire", func() bool {
+	const watches = 3 * perGroup
+	reaches(t, watches, "watches retired", func() int {
 		active, err := h.d.store.WatchesFiltered(ctx, "", store.Active)
-		return err == nil && len(active) == 0
+		if err != nil {
+			t.Fatal(err)
+		}
+		return watches - len(active)
 	})
 	close(stop)
 	background.Wait()

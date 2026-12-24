@@ -2255,6 +2255,18 @@ func TestSQLiteWriteLockContentionAcrossDeadline(t *testing.T) {
 	path := tempDB(t)
 	s := open(t, path)
 
+	var ahead atomic.Int64
+	s.SetNow(func() time.Time { return time.Now().Add(time.Duration(ahead.Load())) })
+	// passDeadline moves the clock two hours ahead once a write waits for SQLite's
+	// lock, or has returned without waiting.
+	passDeadline := func(returned func() bool) {
+		for len(s.writeSem) == 0 && !returned() {
+			time.Sleep(time.Millisecond)
+		}
+		time.Sleep(60 * time.Millisecond) // From the store's own lock into BEGIN IMMEDIATE.
+		ahead.Add(int64(2 * time.Hour))
+	}
+
 	blockerDB, err := sql.Open("sqlite", sqliteDSN(path))
 	if err != nil {
 		t.Fatal(err)
@@ -2282,11 +2294,11 @@ func TestSQLiteWriteLockContentionAcrossDeadline(t *testing.T) {
 	// 1. Scheduled poll started BEFORE expires_at blocks on BEGIN IMMEDIATE across
 	// expires_at; once released, s.now() sampled AFTER BeginTx is past expires_at,
 	// so the late completion is dropped and ExpireWatches emits one expired event.
-	pollExp := time.Now().UTC().Add(120 * time.Millisecond)
+	pollExp := s.now().Add(time.Hour)
 	insert(t, s, Watch{
 		ID: "w_lock_poll", Subject: "http.json:https://example.com/lock-poll", Ref: "lock-poll",
 		Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Minute,
-		ExpiresAt: pollExp, NextPollAt: time.Now().UTC(), CreatedAt: time.Now().UTC(),
+		ExpiresAt: pollExp, NextPollAt: s.now(), CreatedAt: s.now(),
 	})
 
 	release := holdImmediate(t)
@@ -2295,7 +2307,7 @@ func TestSQLiteWriteLockContentionAcrossDeadline(t *testing.T) {
 		err error
 	}
 	applyCh := make(chan applyRes, 1)
-	startedBefore := time.Now().UTC()
+	startedBefore := s.now()
 	go func() {
 		got, err := s.Apply(ctx, startedBefore, Batch{
 			Poll: "w_lock_poll",
@@ -2308,9 +2320,7 @@ func TestSQLiteWriteLockContentionAcrossDeadline(t *testing.T) {
 		})
 		applyCh <- applyRes{got, err}
 	}()
-	// Give the goroutine time to enter BeginTx and block on SQLite's write lock,
-	// then wait past pollExp before releasing the blocker transaction.
-	time.Sleep(time.Until(pollExp) + 60*time.Millisecond)
+	passDeadline(func() bool { return len(applyCh) > 0 })
 	release()
 
 	ar := <-applyCh
@@ -2334,7 +2344,7 @@ func TestSQLiteWriteLockContentionAcrossDeadline(t *testing.T) {
 	// 2. Initial registration with absolute expires_at started BEFORE expires_at
 	// blocks on BEGIN IMMEDIATE across expires_at; once released, it inserts
 	// directly as expired with one expired event and zero late completion.
-	initExp := time.Now().UTC().Add(120 * time.Millisecond)
+	initExp := s.now().Add(time.Hour)
 	release2 := holdImmediate(t)
 	type initRes struct {
 		ok  bool
@@ -2342,7 +2352,7 @@ func TestSQLiteWriteLockContentionAcrossDeadline(t *testing.T) {
 		err error
 	}
 	initCh := make(chan initRes, 1)
-	initStarted := time.Now().UTC()
+	initStarted := s.now()
 	go func() {
 		w := Watch{
 			ID: "w_lock_init", Subject: "http.json:https://example.com/lock-init", Ref: "lock-init",
@@ -2357,7 +2367,7 @@ func TestSQLiteWriteLockContentionAcrossDeadline(t *testing.T) {
 		})
 		initCh <- initRes{ok, got, err}
 	}()
-	time.Sleep(time.Until(initExp) + 60*time.Millisecond)
+	passDeadline(func() bool { return len(initCh) > 0 })
 	release2()
 
 	ir := <-initCh

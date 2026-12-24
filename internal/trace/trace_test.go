@@ -21,7 +21,11 @@ func TestParse(t *testing.T) {
 	valid := map[string]Context{
 		"00-" + traceID + "-" + spanID + "-01":           want,
 		"00-" + traceID + "-" + spanID + "-00":           {traceID, spanID, "00"},
-		"00-" + traceID + "-" + spanID + "-ff":           {traceID, spanID, "ff"},
+		"00-" + traceID + "-" + spanID + "-ff":           want, // Only the sampled bit is kept.
+		"00-" + traceID + "-" + spanID + "-03":           want,
+		"00-" + traceID + "-" + spanID + "-fe":           {traceID, spanID, "00"},
+		"00-" + traceID + "-" + spanID + "-10":           {traceID, spanID, "00"},
+		"01-" + traceID + "-" + spanID + "-fe-future":    {traceID, spanID, "00"},
 		"01-" + traceID + "-" + spanID + "-01":           want,
 		"01-" + traceID + "-" + spanID + "-01-what-ever": want,
 		"fe-" + traceID + "-" + spanID + "-01-":          want,
@@ -29,6 +33,9 @@ func TestParse(t *testing.T) {
 	for in, want := range valid {
 		if got, ok := Parse(in); !ok || got != want {
 			t.Errorf("Parse(%q) = %+v, %v; want %+v", in, got, ok, want)
+		}
+		if out := "00-" + traceID + "-" + spanID + "-" + want.Flags; want.Traceparent() != out {
+			t.Errorf("Parse(%q) goes on as %q, want %q", in, want.Traceparent(), out)
 		}
 	}
 	for name, in := range map[string]string{
@@ -51,6 +58,7 @@ func TestParse(t *testing.T) {
 		"uppercase flags":          "00-" + traceID + "-" + spanID + "-0A",
 		"short trace id":           "00-" + traceID[1:] + "-" + spanID + "-01",
 		"long parent id":           "00-" + traceID + "-0" + spanID + "-01",
+		"flags not hex":            "00-" + traceID + "-" + spanID + "-0g",
 		"one digit flags":          "00-" + traceID + "-" + spanID + "-1",
 		"flags run on in 01":       "01-" + traceID + "-" + spanID + "-01.what",
 		"space":                    " 00-" + traceID + "-" + spanID + "-01",
@@ -103,7 +111,7 @@ func TestTraceparentNeedsASpan(t *testing.T) {
 }
 
 func TestOrNew(t *testing.T) {
-	for _, bad := range []Context{{}, {TraceID: traceID}, {TraceID: traceID, SpanID: "x", Flags: "01"}, {SpanID: spanID, Flags: "01"}} {
+	for _, bad := range []Context{{}, {TraceID: traceID}, {TraceID: traceID, SpanID: "x", Flags: "01"}, {SpanID: spanID, Flags: "01"}, {traceID, spanID, "ff"}} {
 		if got := bad.OrNew(); !got.Valid() || got.SpanID != "" || got.TraceID == traceID {
 			t.Errorf("%+v.OrNew() = %+v, want a new trace", bad, got)
 		}

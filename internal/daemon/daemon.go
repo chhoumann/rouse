@@ -1001,6 +1001,12 @@ func (d *Daemon) pollOnce(ctx context.Context, id string, p *poller) bool {
 		d.recordPollFailure(ctx, w, spec, started, err, false)
 		return false
 	}
+	// A poll that a folded delivery nudged reports the change behind it, so it
+	// continues that delivery's trace.
+	traced, parent, err := d.store.FoldTrace(ctx, w.ID)
+	if err != nil && ctx.Err() == nil {
+		d.log.Error("read fold trace", "watch", w.ID, "err", err)
+	}
 	obs, nextCursor, changed, cache, err := d.pollWatch(ctx, k, p.cache, cursor, spec)
 	if err != nil {
 		var limited *source.RateLimitError
@@ -1012,23 +1018,16 @@ func (d *Daemon) pollOnce(ctx context.Context, id string, p *poller) bool {
 		return false
 	}
 	observed := d.now()
-	batch := store.Batch{Poll: w.ID, PollStarted: started, Folded: folded}
-	var parent, span trace.Context
+	batch := store.Batch{Poll: w.ID, PollStarted: started, Folded: folded, FoldTraced: traced}
+	var span trace.Context
 	if changed {
+		parent = parent.OrNew()
+		span = parent.Child()
 		targets, webhookTarget, webhook, err := watchDelivery(spec)
 		if err != nil {
 			d.recordPollFailure(ctx, w, spec, started, err, true)
 			return false
 		}
-		// A poll that a folded delivery nudged reports the change behind it, so it
-		// continues that delivery's trace.
-		if folded > 0 {
-			if parent, err = d.store.FoldTrace(ctx, w.ID, folded); err != nil && ctx.Err() == nil {
-				d.log.Error("read fold trace", "watch", w.ID, "err", err)
-			}
-		}
-		parent = parent.OrNew()
-		span = parent.Child()
 		batch.Updates = []store.Update{{
 			Stream: stream, Subject: w.Subject, WatchID: w.ID, WatchRef: w.Ref,
 			Targets: targets, Args: spec.Args, WebhookTarget: webhookTarget, Webhook: webhook, Cursor: nextCursor, Trace: span,

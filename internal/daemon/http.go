@@ -144,13 +144,26 @@ func (w *statusWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }
 
+// serverWriter is the writer the server made. http.MaxBytesReader needs it to
+// have the server close the connection of a body over the limit, and unlike
+// http.ResponseController it does not look for it through Unwrap.
+func serverWriter(w http.ResponseWriter) http.ResponseWriter {
+	for {
+		sw, ok := w.(*statusWriter)
+		if !ok {
+			return w
+		}
+		w = sw.ResponseWriter
+	}
+}
+
 func (d *Daemon) hook(w http.ResponseWriter, r *http.Request) {
 	rt := d.routes[r.PathValue("route")]
 	if rt == nil {
 		writeError(w, http.StatusNotFound, errors.New("no such route"))
 		return
 	}
-	del, err := rt.route.ParseRequest(w, r)
+	del, err := rt.route.ParseRequest(serverWriter(w), r)
 	if err != nil {
 		code := http.StatusBadRequest
 		switch {
@@ -229,7 +242,7 @@ func (d *Daemon) apiAddWatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var spec api.WatchSpec
-	r.Body = http.MaxBytesReader(w, r.Body, maxAPIBody)
+	r.Body = http.MaxBytesReader(serverWriter(w), r.Body, maxAPIBody)
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&spec); err != nil {

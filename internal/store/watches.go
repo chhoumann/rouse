@@ -234,6 +234,9 @@ func reconcileWatch(ctx context.Context, tx *sql.Tx, w Watch, now time.Time) (bo
 	if _, err := tx.ExecContext(ctx, `DELETE FROM fold_watches WHERE watch_id = ?`, w.ID); err != nil {
 		return false, err
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM fold_traces WHERE watch_id = ?`, w.ID); err != nil {
+		return false, err
+	}
 	_, err = tx.ExecContext(ctx, `DELETE FROM snapshots WHERE stream = ?`, WatchStream(w.ID))
 	return err == nil, err
 }

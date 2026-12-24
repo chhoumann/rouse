@@ -219,7 +219,8 @@ func (w *Worker) DeliverOne(ctx context.Context, targetName string) (bool, error
 	queued := w.logQueued(last, claimed, "")
 	span := trace.Span{Context: queued.Child(), Parent: queued.SpanID, Op: trace.OpDeliver}
 	env, err := envelope(claim.Rows)
-	env.Trace, env.HTTPStatus = span.Context, &span.HTTPStatus
+	hop := &target.Hop{Trace: span.Context}
+	hopCtx := target.WithHop(ctx, hop)
 	if err == nil {
 		if isInline {
 			if len(last.Webhook) == 0 {
@@ -231,19 +232,19 @@ func (w *Worker) DeliverOne(ctx context.Context, targetName string) (bool, error
 					err = w.CheckInline(last.WatchOrigin, spec.URL)
 				}
 				if err == nil {
-					err = target.DeliverWebhook(ctx, spec, env)
+					err = target.DeliverWebhook(hopCtx, spec, env)
 				}
 			}
 		} else if len(last.Webhook) > 0 {
 			var spec target.WebhookSpec
 			if err = json.Unmarshal(last.Webhook, &spec); err == nil {
-				err = t.DeliverWithSpec(ctx, spec, env)
+				err = t.DeliverWithSpec(hopCtx, spec, env)
 			}
 		} else {
-			err = t.Deliver(ctx, env)
+			err = t.Deliver(hopCtx, env)
 		}
 	}
-	span.Duration, span.Failed = time.Since(started), err != nil
+	span.Duration, span.Failed, span.HTTPStatus = time.Since(started), err != nil, hop.HTTPStatus
 	switch {
 	case err == nil:
 	case ctx.Err() != nil:

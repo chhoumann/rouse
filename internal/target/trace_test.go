@@ -19,10 +19,9 @@ var span = trace.Context{TraceID: "4bf92f3577b34da6a3ce929d0e0e4736", SpanID: "0
 
 const spanHeader = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 
-func tracedEnv(status *int) Envelope {
-	e := env
-	e.Trace, e.HTTPStatus = span, status
-	return e
+func traced() (context.Context, *Hop) {
+	h := &Hop{Trace: span}
+	return WithHop(context.Background(), h), h
 }
 
 // Rouse's own traceparent replaces any that the target or watch configures, on
@@ -51,22 +50,22 @@ func TestWebhookSendsTheDeliverysTraceparent(t *testing.T) {
 		t.Fatal(err)
 	}
 	watch := map[string]string{"TRACEPARENT": "stale"}
-	for name, deliver := range map[string]func(Envelope) error{
-		"target header": func(e Envelope) error { return plain.Deliver(context.Background(), e) },
-		"secret header": func(e Envelope) error { return secret.Deliver(context.Background(), e) },
-		"watch header": func(e Envelope) error {
-			return open.DeliverWithSpec(context.Background(), WebhookSpec{Target: "bot", Headers: watch}, e)
+	for name, deliver := range map[string]func(context.Context) error{
+		"target header": func(ctx context.Context) error { return plain.Deliver(ctx, env) },
+		"secret header": func(ctx context.Context) error { return secret.Deliver(ctx, env) },
+		"watch header": func(ctx context.Context) error {
+			return open.DeliverWithSpec(ctx, WebhookSpec{Target: "bot", Headers: watch}, env)
 		},
-		"inline header": func(e Envelope) error {
-			return DeliverWebhook(context.Background(), WebhookSpec{URL: srv.URL, Headers: map[string]string{"traceparent": "stale", "X-Tenant": "a"}}, e)
+		"inline header": func(ctx context.Context) error {
+			return DeliverWebhook(ctx, WebhookSpec{URL: srv.URL, Headers: map[string]string{"traceparent": "stale", "X-Tenant": "a"}}, env)
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			for _, code = range []int{http.StatusAccepted, http.StatusServiceUnavailable} {
-				status := 0
-				err := deliver(tracedEnv(&status))
-				if (err == nil) != (code == http.StatusAccepted) || status != code {
-					t.Fatalf("answer %d: status %d, err %v", code, status, err)
+				ctx, hop := traced()
+				err := deliver(ctx)
+				if (err == nil) != (code == http.StatusAccepted) || hop.HTTPStatus != code {
+					t.Fatalf("answer %d: status %d, err %v", code, hop.HTTPStatus, err)
 				}
 				if tp := got.Values("traceparent"); !slices.Equal(tp, []string{spanHeader}) || got.Get("X-Tenant") != "a" {
 					t.Fatalf("headers = %v, want only %s and the tenant", got, spanHeader)
@@ -95,9 +94,9 @@ func TestNoAnswerLeavesNoHTTPStatus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	status := 0
-	if err := tg.Deliver(context.Background(), tracedEnv(&status)); err == nil || status != 0 {
-		t.Fatalf("timed out delivery: status %d, err %v", status, err)
+	ctx, hop := traced()
+	if err := tg.Deliver(ctx, env); err == nil || hop.HTTPStatus != 0 {
+		t.Fatalf("timed out delivery: status %d, err %v", hop.HTTPStatus, err)
 	}
 }
 
@@ -105,6 +104,18 @@ func TestSignatureHeaderCannotBeTraceparent(t *testing.T) {
 	t.Setenv("KEY", "k")
 	if _, err := New("bot", Config{Type: "webhook", URL: "https://x.example", Secret: "env:KEY", SignatureHeader: "traceparent"}); err == nil {
 		t.Fatal("signature_header traceparent was accepted")
+	}
+}
+
+// What a trace needs is not something a command template can read, so a typo such
+// as {{.HTTPStatus}} still fails when the target loads.
+func TestTemplatesCannotReadTheTrace(t *testing.T) {
+	for _, field := range []string{"Trace", "Trace.TraceID", "HTTPStatus", "Hop", "Traceparent", "WithHop"} {
+		for _, arg := range []string{"{{." + field + "}}", "{{with ." + field + "}}x{{end}}"} {
+			if _, err := New("agent", Config{Type: "exec", Command: []string{"true", arg}}); err == nil || !strings.Contains(err.Error(), "can't evaluate field") {
+				t.Errorf("New with %s: %v, want an unknown field", arg, err)
+			}
+		}
 	}
 }
 
@@ -119,8 +130,8 @@ func TestExecSetsTraceparent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	status := 0
-	if err := tg.Deliver(context.Background(), tracedEnv(&status)); err != nil {
+	ctx, hop := traced()
+	if err := tg.Deliver(ctx, env); err != nil {
 		t.Fatal(err)
 	}
 	var rec struct{ Env []string }
@@ -134,7 +145,7 @@ func TestExecSetsTraceparent(t *testing.T) {
 			got = append(got, kv)
 		}
 	}
-	if !slices.Equal(got, []string{"TRACEPARENT=" + spanHeader}) || status != 0 {
-		t.Fatalf("env = %q, status %d", got, status)
+	if !slices.Equal(got, []string{"TRACEPARENT=" + spanHeader}) || hop.HTTPStatus != 0 {
+		t.Fatalf("env = %q, status %d", got, hop.HTTPStatus)
 	}
 }

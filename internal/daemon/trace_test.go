@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/chhoumann/rouse/internal/api"
+	"github.com/chhoumann/rouse/internal/source"
 	"github.com/chhoumann/rouse/internal/store"
 	"github.com/chhoumann/rouse/internal/trace"
 )
@@ -187,14 +188,15 @@ func (r *traceRig) sent() []string {
 
 func TestTraceRunsFromTheRequestToTheWebhook(t *testing.T) {
 	r := newTraceRig(t)
-	if code := r.alert(traceparent(callerTrace, callerSpan, "00"), "", "cpu", "firing"); code != http.StatusAccepted {
+	if code := r.alert(traceparent(callerTrace, callerSpan, "fe"), "", "cpu", "firing"); code != http.StatusAccepted {
 		t.Fatalf("hook = %d", code)
 	}
 	r.settle(1)
 
 	chain := waterfall(t, parseSpans(t, r.spans.String()), callerTrace, callerSpan)
 	wantHops(t, chain, "rouse.ingress ok 202 enqueued", "rouse.queue ok -", "rouse.deliver ok 204")
-	// The caller's flags travel on, and the receiver is a child of the delivery.
+	// Of the caller's flags only sampled travels on, which this one left unset. The
+	// receiver is a child of the delivery.
 	if got, want := r.sent()[0], traceparent(callerTrace, chain[2].SpanID, "00"); got != want {
 		t.Fatalf("the bot got traceparent %q, want %q", got, want)
 	}
@@ -407,6 +409,111 @@ func TestTraceOfAFoldedDelivery(t *testing.T) {
 		s.deliverAll()
 		wantHops(t, s.lastChain(callerSpan), "rouse.ingress ok 202 folded", "rouse.queue ok -", "rouse.deliver ok 200")
 	})
+}
+
+// One delivery can nudge several watches. Each reports it in the same trace,
+// though the first poll to commit drops the delivery for all of them.
+func TestTraceOfADeliveryThatNudgedTwoWatches(t *testing.T) {
+	poll := func(s *stepped, w store.Watch) { s.d.pollOnce(context.Background(), w.ID, &poller{}) }
+	for name, run := range map[string]func(s *stepped, due []store.Watch){
+		"one after the other": func(s *stepped, due []store.Watch) {
+			poll(s, due[0])
+			poll(s, due[1])
+		},
+		"one within the other": func(s *stepped, due []store.Watch) {
+			s.poll = func() string { // The source answers the first poll once the second is done.
+				s.poll = func() string { return "closed" }
+				poll(s, due[1])
+				return "closed"
+			}
+			poll(s, due[0])
+		},
+		"across a restart": func(s *stepped, due []store.Watch) {
+			poll(s, due[0])
+			s.d.Close()
+			s.open()
+			poll(s, due[1])
+		},
+		"after a failed poll": func(s *stepped, due []store.Watch) {
+			poll(s, due[0])
+			ok := s.src.Config.Handler
+			s.src.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadGateway) })
+			poll(s, due[1])
+			s.src.Config.Handler = ok
+			poll(s, due[1])
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newStepped(t, api.PolicySpec{})
+			w := s.watch("")
+			s.watch("")
+			s.traced(traceparent(callerTrace, callerSpan, "01"), "POST", "/hooks/hooks",
+				fmt.Sprintf(`{"subject":%q,"s":"closed"}`, w.Subject), http.StatusAccepted)
+			s.poll = func() string { return "closed" }
+			due, err := s.d.store.ClaimDuePolls(context.Background(), s.clock)
+			if err != nil || len(due) != 2 {
+				t.Fatalf("claimed %d polls (err %v), want both watches", len(due), err)
+			}
+			run(s, due)
+			s.deliverAll()
+
+			children := map[string][]spanLine{}
+			for _, sp := range parseSpans(t, s.spans.String()) {
+				if sp.TraceID == callerTrace {
+					children[sp.ParentID] = append(children[sp.ParentID], sp)
+				}
+			}
+			hook := children[callerSpan]
+			wantHops(t, hook, "rouse.ingress ok 202 folded")
+			polls := children[hook[0].SpanID]
+			wantHops(t, polls, "rouse.ingress ok - enqueued", "rouse.ingress ok - enqueued")
+			var want []string
+			for _, p := range polls {
+				queued := children[p.SpanID]
+				wantHops(t, queued, "rouse.queue ok -")
+				sent := children[queued[0].SpanID]
+				wantHops(t, sent, "rouse.deliver ok 200")
+				want = append(want, traceparent(callerTrace, sent[0].SpanID, "01"))
+			}
+			if got := slices.Sorted(slices.Values(s.heads)); !slices.Equal(got, slices.Sorted(slices.Values(want))) {
+				t.Fatalf("the bot got %q, want %q", got, want)
+			}
+
+			// The trace is spent: the next change is not the delivery's doing.
+			s.poll = func() string { return "open" }
+			s.clock = s.clock.Add(2 * time.Hour)
+			poll(s, due[0])
+			poll(s, due[1])
+			s.deliverAll()
+			if len(s.heads) != 4 || strings.Contains(strings.Join(s.heads[2:], " "), callerTrace) {
+				t.Fatalf("the bot got %q, want two more wakes, each in a new trace", s.heads)
+			}
+		})
+	}
+}
+
+// A body over the limit costs the sender its connection, so that the server does
+// not read on. The span's writer must not hide that from the server.
+func TestOversizedBodyClosesTheConnection(t *testing.T) {
+	r := newTraceRig(t)
+	resp, err := http.Post(r.base+"/hooks/alerts", "application/json", strings.NewReader(`"`+strings.Repeat("x", source.MaxBody)+`"`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge || !resp.Close {
+		t.Fatalf("hook: %d, close %v; want 413 and close", resp.StatusCode, resp.Close)
+	}
+	srv := httptest.NewServer(r.d.handler(false))
+	defer srv.Close()
+	resp, err = http.Post(srv.URL+"/api/v1/watches", "application/json", strings.NewReader(`{"kind":"`+strings.Repeat("x", maxAPIBody)+`"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge || !resp.Close {
+		t.Fatalf("API: %d, close %v; want 413 and close", resp.StatusCode, resp.Close)
+	}
 }
 
 // Without a sink, spans go to stderr as whole lines beside the text log.

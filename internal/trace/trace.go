@@ -16,27 +16,38 @@ import (
 // Header is the W3C Trace Context header. Rouse always sends it itself.
 const Header = "Traceparent"
 
-const sampled = "01"
+// The only flag version 00 defines is the lowest bit, sampled. The others must be
+// sent as zero.
+const (
+	sampled    = "01"
+	notSampled = "00"
+)
 
 // Context names a position in a trace: the trace, and the span that the next
 // hop is a child of. The zero Context is no trace at all.
 type Context struct {
 	TraceID string // 32 lowercase hex digits
 	SpanID  string // 16 lowercase hex digits, or "" before the first span
-	Flags   string // 2 lowercase hex digits
+	Flags   string // "01" when the caller may have recorded the trace, or "00"
 }
 
 // New starts a trace that has no span yet.
 func New() Context { return Context{TraceID: randomHex(16), Flags: sampled} }
 
-// Parse reads a traceparent header value. A version after 00 may append
-// fields, which are ignored.
+// Parse reads a traceparent header value. A version after 00 may append fields,
+// which are ignored, as are flags other than sampled.
 func Parse(s string) (Context, bool) {
 	f := strings.SplitN(s, "-", 5)
 	if len(f) < 4 || !isHex(f[0], 2) || f[0] == "ff" || f[0] == "00" && len(f) != 4 {
 		return Context{}, false
 	}
-	c := Context{TraceID: f[1], SpanID: f[2], Flags: f[3]}
+	if !isHex(f[3], 2) {
+		return Context{}, false
+	}
+	c := Context{TraceID: f[1], SpanID: f[2], Flags: notSampled}
+	if strings.Contains("13579bdf", f[3][1:]) {
+		c.Flags = sampled
+	}
 	return c, c.SpanID != "" && c.Valid()
 }
 
@@ -53,7 +64,7 @@ func FromHeader(h http.Header) Context {
 
 // Valid reports whether c can be continued.
 func (c Context) Valid() bool {
-	return isID(c.TraceID, 32) && (c.SpanID == "" || isID(c.SpanID, 16)) && isHex(c.Flags, 2)
+	return isID(c.TraceID, 32) && (c.SpanID == "" || isID(c.SpanID, 16)) && (c.Flags == sampled || c.Flags == notSampled)
 }
 
 // OrNew is c, or a new trace when c is not valid, as on rows stored before

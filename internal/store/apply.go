@@ -30,6 +30,9 @@ type Batch struct {
 	// Folded is LastFold from before the poll's request. The poll reports the
 	// changes behind the deliveries folded up to it.
 	Folded int64
+	// FoldTraced is the delivery FoldTrace gave from before the poll's request. A
+	// later poll no longer continues its trace.
+	FoldTraced int64
 }
 
 type Update struct {
@@ -122,6 +125,11 @@ func (s *Store) Apply(ctx context.Context, now time.Time, b Batch) (Applied, err
 			return err
 		}
 		out.Active = status == Active
+		if b.FoldTraced > 0 {
+			if _, err := tx.StmtContext(ctx, s.stmts.dropFoldTrace).ExecContext(ctx, b.Poll, b.FoldTraced); err != nil {
+				return err
+			}
+		}
 		if _, err := tx.StmtContext(ctx, s.stmts.dropFolds).ExecContext(ctx, b.Folded, b.Poll); err != nil || out.Active {
 			return err
 		}
@@ -160,18 +168,14 @@ func (s *Store) LastFold(ctx context.Context) (id int64, err error) {
 	return id, err
 }
 
-// FoldTrace is the trace of the newest delivery up to upTo that nudged the
-// watch, or no trace without one.
-func (s *Store) FoldTrace(ctx context.Context, watchID string, upTo int64) (trace.Context, error) {
-	var c trace.Context
-	err := s.db.QueryRowContext(ctx, `
-		SELECT trace_id, parent_span_id, trace_flags FROM folds
-		WHERE id <= ? AND EXISTS (SELECT 1 FROM fold_watches WHERE fold_id = folds.id AND watch_id = ?)
-		ORDER BY id DESC LIMIT 1`, upTo, watchID).Scan(&c.TraceID, &c.SpanID, &c.Flags)
+// FoldTrace is the newest folded delivery that nudged the watch and that it has
+// not polled for since, and that delivery's trace. The id is 0 without one.
+func (s *Store) FoldTrace(ctx context.Context, watchID string) (id int64, c trace.Context, err error) {
+	err = s.stmts.foldTrace.QueryRowContext(ctx, watchID).Scan(&id, &c.TraceID, &c.SpanID, &c.Flags)
 	if errors.Is(err, sql.ErrNoRows) {
-		return trace.Context{}, nil
+		err = nil
 	}
-	return c, err
+	return id, c, err
 }
 
 // releaseFolds evaluates, in order, the folded deliveries that no watch is left
@@ -179,10 +183,12 @@ func (s *Store) FoldTrace(ctx context.Context, watchID string, upTo int64) (trac
 // that may not poll now gives up its folds for good. A later fold on a subject
 // therefore always has the watches of an earlier one, and never goes first.
 func (s *Store) releaseFolds(ctx context.Context, tx *sql.Tx, now time.Time) error {
-	if _, err := tx.ExecContext(ctx, `
-		DELETE FROM fold_watches
-		WHERE NOT EXISTS (SELECT 1 FROM watches WHERE id = watch_id AND `+mayPoll+`)`, ms(now), ms(now)); err != nil {
-		return err
+	for _, table := range []string{"fold_watches", "fold_traces"} {
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM `+table+`
+			WHERE NOT EXISTS (SELECT 1 FROM watches WHERE id = watch_id AND `+mayPoll+`)`, ms(now), ms(now)); err != nil {
+			return err
+		}
 	}
 	rows, err := tx.QueryContext(ctx, `
 		SELECT id, route, subject, observation, folded_at, trace_id, parent_span_id, trace_flags FROM folds
@@ -266,7 +272,13 @@ func (s *Store) applyUpdate(ctx context.Context, tx *sql.Tx, now, commitAt time.
 			if err != nil {
 				return err
 			}
-			_, err = tx.ExecContext(ctx, `INSERT INTO fold_watches (fold_id, watch_id) SELECT ?, id FROM watches WHERE subject = ? AND `+mayPoll, id, u.Subject, ms(commitAt), ms(commitAt))
+			if _, err := tx.ExecContext(ctx, `INSERT INTO fold_watches (fold_id, watch_id) SELECT ?, id FROM watches WHERE subject = ? AND `+mayPoll, id, u.Subject, ms(commitAt), ms(commitAt)); err != nil {
+				return err
+			}
+			_, err = tx.ExecContext(ctx, `
+				INSERT OR REPLACE INTO fold_traces (watch_id, fold_id, trace_id, parent_span_id, trace_flags)
+				SELECT id, ?, ?, ?, ? FROM watches WHERE subject = ? AND `+mayPoll,
+				id, u.Trace.TraceID, u.Trace.SpanID, u.Trace.Flags, u.Subject, ms(commitAt), ms(commitAt))
 			return err
 		}
 	}

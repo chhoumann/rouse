@@ -65,8 +65,8 @@ func TestUpgradeFromV8KeepsRowsWithoutATrace(t *testing.T) {
 		}
 	}
 
-	if tc, err := s.FoldTrace(ctx, "w", 1); err != nil || tc != (trace.Context{}) {
-		t.Fatalf("FoldTrace = %+v, %v; want none", tc, err)
+	if id, tc, err := s.FoldTrace(ctx, "w"); err != nil || id != 0 || tc != (trace.Context{}) {
+		t.Fatalf("FoldTrace = %d, %+v, %v; want none", id, tc, err)
 	}
 	// Releasing the old fold gives its wake a trace of its own.
 	if err := s.DeleteWatch(ctx, "w"); err != nil {
@@ -143,37 +143,85 @@ func TestEventsKeepTheirTrace(t *testing.T) {
 	}
 }
 
-func TestFoldTraceIsTheNewestTheWatchSaw(t *testing.T) {
-	s := open(t, tempDB(t))
-	s.Unfold = unfoldBot
-	for _, id := range []string{"w", "x"} {
-		insert(t, s, Watch{ID: id, Subject: "subject-" + id, Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Minute})
-	}
-	fold := func(subject string) (int64, trace.Context) {
-		t.Helper()
-		u := unfoldBot("hook", subject, transition.Observation{"v": 1}, t0)
-		u.Fold, u.Trace = true, trace.New().Child()
-		if res, err := s.Apply(ctx, t0, Batch{Route: "hook", Updates: []Update{u}}); err != nil || res.Nudged != 1 {
-			t.Fatalf("fold = %+v, %v", res, err)
+// Each watch keeps the trace of the newest delivery that nudged it until it has
+// polled for it, whatever the other watches on the subject do.
+func TestFoldTraceIsPerWatch(t *testing.T) {
+	setup := func(t *testing.T) (s *Store, fold func() (int64, trace.Context), want func(watch string, id int64, tc trace.Context)) {
+		s = open(t, tempDB(t))
+		s.SetNow(func() time.Time { return t0 })
+		s.Unfold = unfoldBot
+		for _, id := range []string{"w", "x"} {
+			insert(t, s, Watch{ID: id, Subject: "s", Spec: json.RawMessage(`{}`), Origin: OriginAPI, Interval: time.Minute})
 		}
-		id, err := s.LastFold(ctx)
+		fold = func() (int64, trace.Context) {
+			t.Helper()
+			u := unfoldBot("hook", "s", transition.Observation{"v": 1}, t0)
+			u.Fold, u.Trace = true, trace.New().Child()
+			if _, err := s.Apply(ctx, t0, Batch{Route: "hook", Updates: []Update{u}}); err != nil {
+				t.Fatal(err)
+			}
+			id, err := s.LastFold(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return id, u.Trace
+		}
+		want = func(watch string, id int64, tc trace.Context) {
+			t.Helper()
+			if gotID, got, err := s.FoldTrace(ctx, watch); err != nil || gotID != id || got != tc {
+				t.Fatalf("FoldTrace(%s) = %d, %+v, %v; want %d, %+v", watch, gotID, got, err, id, tc)
+			}
+		}
+		return s, fold, want
+	}
+	must := func(t *testing.T, err error) {
+		t.Helper()
 		if err != nil {
 			t.Fatal(err)
 		}
-		return id, u.Trace
 	}
-	id1, tr1 := fold("subject-w")
-	id2, tr2 := fold("subject-w")
-	id3, tr3 := fold("subject-x")
-	for _, tc := range []struct {
-		watch string
-		upTo  int64
-		want  trace.Context
-	}{
-		{"w", id1, tr1}, {"w", id2, tr2}, {"w", id3, tr2}, {"x", id3, tr3}, {"x", id2, trace.Context{}}, {"w", 0, trace.Context{}},
-	} {
-		if got, err := s.FoldTrace(ctx, tc.watch, tc.upTo); err != nil || got != tc.want {
-			t.Errorf("FoldTrace(%s, %d) = %+v, %v; want %+v", tc.watch, tc.upTo, got, err, tc.want)
+	none := trace.Context{}
+
+	t.Run("spent by the watch's own poll", func(t *testing.T) {
+		s, fold, want := setup(t)
+		want("w", 0, none)
+		id1, _ := fold()
+		id2, tr2 := fold()
+		want("w", id2, tr2)
+		// A poll that began between the two covers only the first.
+		_, err := s.Apply(ctx, t0, Batch{Poll: "w", Folded: id1, FoldTraced: id1})
+		must(t, err)
+		want("w", id2, tr2)
+		_, err = s.Apply(ctx, t0, Batch{Poll: "w", Folded: id2, FoldTraced: id2})
+		must(t, err)
+		want("w", 0, none)
+		want("x", id2, tr2) // The fold is gone, its trace is not.
+		if c, err := s.Counts(ctx); err != nil || c.Folds != 0 {
+			t.Fatalf("%d folds wait (err %v), want none", c.Folds, err)
 		}
+	})
+	// A watch that may not poll for a delivery any more does not continue it.
+	for name, stop := range map[string]func(*Store) error{
+		"unwatched": func(s *Store) error { return s.DeleteWatch(ctx, "w") },
+		"held":      func(s *Store) error { return s.RecordPoll(ctx, "w", t0, t0.Add(time.Hour), "rate limited") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, fold, want := setup(t)
+			id, tr := fold()
+			must(t, stop(s))
+			want("w", 0, none)
+			want("x", id, tr)
+		})
 	}
+	t.Run("retargeted", func(t *testing.T) {
+		s, fold, want := setup(t)
+		w := configWatch("cfg", "s")
+		must(t, s.Reconcile(ctx, []Route{{Name: "hook", Fold: true}}, []Watch{w}, t0))
+		id, tr := fold()
+		want("cfg", id, tr)
+		w.ResetKey = "other"
+		must(t, s.Reconcile(ctx, []Route{{Name: "hook", Fold: true}}, []Watch{w}, t0))
+		want("cfg", 0, none)
+		want("x", id, tr)
+	})
 }

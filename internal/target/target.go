@@ -117,12 +117,30 @@ type Envelope struct {
 	Count   int               `json:"count"`
 	transition.Transition
 	Coalesced []Earlier `json:"coalesced,omitempty"`
+}
 
-	// Trace is the span of this delivery, which the receiver becomes a child of.
-	// A webhook gets it as traceparent and a command as $TRACEPARENT.
-	Trace trace.Context `json:"-"`
-	// HTTPStatus, when set, receives the status a webhook answers with.
-	HTTPStatus *int `json:"-"`
+// Hop is one delivery as its trace sees it. It travels in the context and not in
+// the Envelope, whose fields and methods command templates can read.
+type Hop struct {
+	// Trace is the span of the delivery, which the receiver becomes a child of. A
+	// webhook gets it as traceparent and a command as $TRACEPARENT.
+	Trace trace.Context
+	// HTTPStatus is set to the status a webhook answers with.
+	HTTPStatus int
+}
+
+type hopKey struct{}
+
+// WithHop returns a context whose delivery sends on, and reports to, h.
+func WithHop(ctx context.Context, h *Hop) context.Context {
+	return context.WithValue(ctx, hopKey{}, h)
+}
+
+func hopOf(ctx context.Context) *Hop {
+	if h, ok := ctx.Value(hopKey{}).(*Hop); ok {
+		return h
+	}
+	return &Hop{}
 }
 
 type Earlier struct {
@@ -457,6 +475,9 @@ func execTarget(name string, cfg Config) (func(context.Context, []byte, Envelope
 		// A tracestate rouse inherited belongs to another trace.
 		cmd.Env = slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, "TRACESTATE=") })
 		cmd.Env = append(cmd.Env, envVars(env)...)
+		if tp := hopOf(ctx).Trace.Traceparent(); tp != "" {
+			cmd.Env = append(cmd.Env, "TRACEPARENT="+tp)
+		}
 		var out tailWriter
 		cmd.Stdout, cmd.Stderr = &out, &out
 		// After a timeout kill, stop waiting on pipes a grandchild still holds.
@@ -480,9 +501,6 @@ func envVars(env Envelope) []string {
 		"ROUSE_KIND=" + string(env.Kind),
 		"ROUSE_COUNT=" + strconv.Itoa(env.Count),
 		"ROUSE_SUMMARY=" + env.Summary,
-	}
-	if tp := env.Trace.Traceparent(); tp != "" {
-		vars = append(vars, "TRACEPARENT="+tp)
 	}
 	for k, v := range env.Args {
 		vars = append(vars, "ROUSE_ARG_"+envName(k)+"="+v)
@@ -1326,7 +1344,8 @@ func sendWebhook(ctx context.Context, cfg webhookRequest, payload []byte, env En
 	}
 	// Set last, so a configured traceparent cannot break the chain. Refusing one
 	// instead would kill the queued wakes of watches that already set it.
-	if tp := env.Trace.Traceparent(); tp != "" {
+	hop := hopOf(ctx)
+	if tp := hop.Trace.Traceparent(); tp != "" {
 		req.Header.Set(trace.Header, tp)
 	}
 	sigHeader := cfg.sigHeader
@@ -1347,9 +1366,7 @@ func sendWebhook(ctx context.Context, cfg webhookRequest, payload []byte, env En
 		return fmt.Errorf("%s %s: %s", method, shown, redact.Secrets(err.Error(), cfg.secrets...))
 	}
 	defer resp.Body.Close()
-	if env.HTTPStatus != nil {
-		*env.HTTPStatus = resp.StatusCode
-	}
+	hop.HTTPStatus = resp.StatusCode
 	if resp.StatusCode/100 == 2 {
 		io.CopyN(io.Discard, resp.Body, 512) // a drained connection is reused
 		return nil

@@ -177,9 +177,8 @@ func New(cfg Config, opts Options) (*Daemon, error) {
 		pollWake:      make(chan struct{}, 1),
 		pollers:       map[string]*poller{},
 	}
-	// A request must finish well inside the default 60s poll interval.
-	d.fetcher = source.NewFetcher(30*time.Second, d.now)
-	d.github = &source.GitHub{BaseURL: cfg.GitHubAPIURL, Fetcher: d.fetcher, Token: &source.Token{Now: d.fetcher.Now}}
+	d.fetcher = source.NewFetcher(d.now)
+	d.github = &source.GitHub{BaseURL: cfg.GitHubAPIURL, Fetcher: d.fetcher, Token: &source.Token{}}
 	d.kinds = newKinds(d.github, d.fetcher)
 	if cfg.DedupeTTL != "" {
 		ttl, err := time.ParseDuration(cfg.DedupeTTL)
@@ -622,7 +621,7 @@ func (d *Daemon) addWatch(ctx context.Context, spec api.WatchSpec, w store.Watch
 			}()
 		}
 		started = d.now()
-		obs, nextCursor, changed, cache, err = d.pollWatch(pollCtx, k, nil, nil, spec)
+		obs, nextCursor, changed, cache, err = d.pollWatch(pollCtx, k, nil, nil, spec, policy, w.Interval)
 		if err != nil {
 			msg := fmt.Sprintf("verify watch %s: %s", w.Subject, redact.Secrets(err.Error()))
 			return api.Watch{}, &verifyError{code: verifyErrorCode(err), msg: msg, err: err}
@@ -987,13 +986,18 @@ func (d *Daemon) dropRetired(ctx context.Context, id string) {
 // pollWatch runs one poll of spec against a fresh view of base. On a GitHub
 // 401 where a different non-empty token resolves after the reset, it retries
 // once before failing.
-func (d *Daemon) pollWatch(ctx context.Context, k Kind, base *source.Cache, cursor json.RawMessage, spec api.WatchSpec) (transition.Observation, json.RawMessage, bool, *source.Cache, error) {
+//
+// A request that outlasts the watch's interval has gone stale, so it ends then.
+// A watch that polls faster than the default still gives a request the default
+// interval: a slow answer only delays its next poll, as its polls never overlap.
+func (d *Daemon) pollWatch(ctx context.Context, k Kind, base *source.Cache, cursor json.RawMessage, spec api.WatchSpec, policy transition.Policy, interval time.Duration) (transition.Observation, json.RawMessage, bool, *source.Cache, error) {
+	ctx = source.WithRequestTimeout(ctx, max(interval, api.DefaultInterval))
 	cache := base.Next()
-	obs, nextCursor, changed, err := k.Poll(ctx, cache, cursor, spec)
+	obs, nextCursor, changed, err := k.Poll(ctx, cache, cursor, spec, policy)
 	var se *source.StatusError
 	if strings.HasPrefix(spec.Kind, "github.") && errors.As(err, &se) && se.Code == http.StatusUnauthorized && d.github.Token.Refresh(ctx) {
 		cache = base.Next()
-		obs, nextCursor, changed, err = k.Poll(ctx, cache, cursor, spec)
+		obs, nextCursor, changed, err = k.Poll(ctx, cache, cursor, spec, policy)
 	}
 	return obs, nextCursor, changed, cache, err
 }
@@ -1055,8 +1059,9 @@ func (d *Daemon) pollOnce(ctx context.Context, id string, p *poller) bool {
 	if err != nil && ctx.Err() == nil {
 		d.log.Error("read fold trace", "watch", w.ID, "err", err)
 	}
-	obs, nextCursor, changed, cache, err := d.pollWatch(ctx, k, p.cache, cursor, spec)
+	obs, nextCursor, changed, cache, err := d.pollWatch(ctx, k, p.cache, cursor, spec, policy, w.Interval)
 	if err != nil {
+		d.setCache(p, cache.Keep())
 		var limited *source.RateLimitError
 		if errors.As(err, &limited) {
 			d.recordRateLimit(ctx, w, started, limited.Until, err)
@@ -1086,6 +1091,7 @@ func (d *Daemon) pollOnce(ctx context.Context, id string, p *poller) bool {
 	}
 	res, err := d.store.Apply(ctx, observed, batch)
 	if err != nil {
+		d.setCache(p, cache.Keep())
 		if ctx.Err() == nil {
 			d.log.Error("apply poll", "watch", w.ID, "err", err)
 		}
@@ -1108,6 +1114,12 @@ func (d *Daemon) pollOnce(ctx context.Context, id string, p *poller) bool {
 		d.outbox.Notify()
 	}
 	return res.Active
+}
+
+func (d *Daemon) setCache(p *poller, cache *source.Cache) {
+	d.mu.Lock()
+	p.cache = cache
+	d.mu.Unlock()
 }
 
 func isPermanentPollError(err error) bool {

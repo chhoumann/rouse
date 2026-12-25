@@ -116,6 +116,54 @@ type Server struct {
 	pull304s    int
 	notModified int
 	full        int
+	quota       *quota
+}
+
+// quota is a primary rate limit: so many full responses a window.
+type quota struct {
+	limit, left int
+	window      time.Duration
+	reset       time.Time
+	now         func() time.Time
+	windows     int
+}
+
+// Limit gives the server a primary rate limit of n full responses a window. A
+// 304 costs nothing, but once the quota is spent even those are refused.
+func (s *Server) Limit(n int, window time.Duration, now func() time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.quota = &quota{limit: n, window: window, now: now}
+}
+
+// Windows counts the rate limit windows that saw a request.
+func (s *Server) Windows() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.quota.windows
+}
+
+// charge spends cost from the quota and reports whether there was any left.
+func (s *Server) charge(w http.ResponseWriter, cost int) bool {
+	q := s.quota
+	if q == nil {
+		return true
+	}
+	if now := q.now(); !now.Before(q.reset) {
+		q.left, q.reset = q.limit, now.Add(q.window).Truncate(time.Second)
+		q.windows++
+	}
+	spent := q.left == 0
+	if !spent {
+		q.left -= cost
+	}
+	w.Header().Set("X-RateLimit-Remaining", strconv.Itoa(q.left))
+	w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(q.reset.Unix(), 10))
+	if spent {
+		w.WriteHeader(http.StatusForbidden)
+		w.Write([]byte(`{"message":"API rate limit exceeded"}`))
+	}
+	return !spent
 }
 
 func New() *Server {
@@ -127,8 +175,8 @@ func New() *Server {
 	mux.HandleFunc("GET /repos/{o}/{r}/issues/comments", s.repoComments)
 	mux.HandleFunc("GET /repos/{o}/{r}/pulls/comments", s.repoComments)
 	mux.HandleFunc("GET /repos/{o}/{r}/pulls/{n}", s.pull)
-	mux.HandleFunc("GET /repos/{o}/{r}/pulls/{n}/reviews", s.prList(func(p *PR) []any { return comments(p.Reviews) }))
-	mux.HandleFunc("GET /repos/{o}/{r}/pulls/{n}/comments", s.prList(func(p *PR) []any { return comments(p.ReviewComments) }))
+	mux.HandleFunc("GET /repos/{o}/{r}/pulls/{n}/reviews", s.prList(func(_ *http.Request, p *PR) []any { return comments(p.Reviews) }))
+	mux.HandleFunc("GET /repos/{o}/{r}/pulls/{n}/comments", s.prList(func(r *http.Request, p *PR) []any { return s.reviewComments(r, r.PathValue("n"), p) }))
 	mux.HandleFunc("GET /repos/{o}/{r}/issues/{n}/comments", s.issueComments)
 	mux.HandleFunc("GET /repos/{o}/{r}/issues/{n}", s.issue)
 	mux.HandleFunc("GET /repos/{o}/{r}/commits/{sha}/check-runs", s.commitList("check_runs", func(c commit) []any { return checkRuns(c.checkRuns) }))
@@ -263,7 +311,7 @@ func (s *Server) pull(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) prList(list func(*PR) []any) http.HandlerFunc {
+func (s *Server) prList(list func(*http.Request, *PR) []any) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -272,7 +320,7 @@ func (s *Server) prList(list func(*PR) []any) http.HandlerFunc {
 			http.NotFound(w, r)
 			return
 		}
-		s.writePage(w, r, list(p), "")
+		s.writePage(w, r, list(r, p), "")
 	}
 }
 
@@ -409,6 +457,17 @@ func (s *Server) repoPulls(w http.ResponseWriter, r *http.Request) {
 	s.writePage(w, r, out, "")
 }
 
+// reviewComments lists the review comments on pull request n, the same in the
+// pull request's own list as in the repository's.
+func (s *Server) reviewComments(r *http.Request, n string, p *PR) []any {
+	out := comments(p.ReviewComments)
+	for _, c := range out {
+		c.(map[string]any)["pull_request_url"] = fmt.Sprintf("%s/repos/%s/%s/pulls/%s", s.URL, r.PathValue("o"), r.PathValue("r"), n)
+		c.(map[string]any)["path"] = "main.go"
+	}
+	return out
+}
+
 // repoComments lists the repository's issue and pull request comments, or
 // with /pulls/comments its review comments, sorted by creation.
 func (s *Server) repoComments(w http.ResponseWriter, r *http.Request) {
@@ -417,22 +476,21 @@ func (s *Server) repoComments(w http.ResponseWriter, r *http.Request) {
 	review := strings.HasSuffix(r.URL.Path, "/pulls/comments")
 	var out []any
 	for _, it := range s.numbers(r) {
+		if review {
+			if it.pr != nil {
+				out = append(out, s.reviewComments(r, strconv.FormatInt(it.n, 10), it.pr)...)
+			}
+			continue
+		}
 		var list []Comment
 		switch {
-		case review && it.pr != nil:
-			list = it.pr.ReviewComments
 		case !review && it.pr != nil:
 			list = it.pr.Comments
-		case !review && it.issue != nil:
+		case it.issue != nil:
 			list = it.issue.Comments
 		}
 		for _, c := range comments(list) {
-			if review {
-				c.(map[string]any)["pull_request_url"] = s.issueURL(r, "pulls", it.n)
-				c.(map[string]any)["path"] = "main.go"
-			} else {
-				c.(map[string]any)["issue_url"] = s.issueURL(r, "issues", it.n)
-			}
+			c.(map[string]any)["issue_url"] = s.issueURL(r, "issues", it.n)
 			out = append(out, c)
 		}
 	}
@@ -516,7 +574,11 @@ func (s *Server) workflows(w http.ResponseWriter, r *http.Request) {
 	for _, c := range slices.Backward(repo.Runs) {
 		if id := workflowID(c); !listed[id] {
 			listed[id] = true
-			out = append(out, map[string]any{"id": id, "name": c.Name, "state": cmp.Or(repo.WorkflowStates[id], "active")})
+			path := fmt.Sprintf(".github/workflows/%d.yml", id)
+			if c.Event == "dynamic" {
+				path = fmt.Sprintf("dynamic/%d", id)
+			}
+			out = append(out, map[string]any{"id": id, "name": c.Name, "path": path, "state": cmp.Or(repo.WorkflowStates[id], "active")})
 		}
 	}
 	s.writePage(w, r, out, "workflows")
@@ -598,6 +660,7 @@ func (s *Server) writePage(w http.ResponseWriter, r *http.Request, items []any, 
 	if page <= 0 {
 		page = 1
 	}
+	s.setLink(w, r, page, (len(items)+per-1)/per)
 	lo, hi := min((page-1)*per, len(items)), min(page*per, len(items))
 	if key == "" {
 		s.write(w, r, items[lo:hi])
@@ -606,13 +669,50 @@ func (s *Server) writePage(w http.ResponseWriter, r *http.Request, items []any, 
 	s.write(w, r, map[string]any{"total_count": len(items), key: items[lo:hi]})
 }
 
+// setLink adds the RFC 8288 Link header GitHub pages its lists with. A list of
+// one page has none.
+func (s *Server) setLink(w http.ResponseWriter, r *http.Request, page, last int) {
+	var links []string
+	add := func(rel string, page int) {
+		u := *r.URL
+		u.Scheme, u.Host = "http", r.Host
+		q := u.Query()
+		q.Set("page", strconv.Itoa(page))
+		u.RawQuery = q.Encode()
+		links = append(links, fmt.Sprintf(`<%s>; rel="%s"`, &u, rel))
+	}
+	if page > 1 {
+		add("prev", page-1)
+	}
+	if page < last {
+		add("next", page+1)
+		add("last", last)
+	}
+	if page > 1 {
+		add("first", 1)
+	}
+	if len(links) > 0 {
+		w.Header().Set("Link", strings.Join(links, ", "))
+	}
+}
+
 // write serves v as JSON with an ETag. It answers 304, and reports false,
 // when the ETag matches.
 func (s *Server) write(w http.ResponseWriter, r *http.Request, v any) bool {
 	body, _ := json.Marshal(v)
 	sum := sha256.Sum256(body)
 	etag := `"` + hex.EncodeToString(sum[:8]) + `"`
-	if r.Header.Get("If-None-Match") == etag {
+	unchanged := r.Header.Get("If-None-Match") == etag
+	cost := 1
+	if unchanged {
+		cost = 0
+	}
+	if !s.charge(w, cost) {
+		return true
+	}
+	if unchanged {
+		// A 304 need not repeat the Link header (RFC 9110, section 15.4.5).
+		w.Header().Del("Link")
 		s.notModified++
 		w.WriteHeader(http.StatusNotModified)
 		return false

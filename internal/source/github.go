@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -21,6 +23,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/chhoumann/rouse/internal/redact"
 	"github.com/chhoumann/rouse/internal/transition"
 )
 
@@ -75,10 +78,11 @@ type GitHub struct {
 	BaseURL string
 	Fetcher *Fetcher
 	Token   *Token
+	// PointsPerMinute is the REST budget all polls share, 0 for GitHub's
+	// documented 900. A GitHub Enterprise Server sets its own.
+	PointsPerMinute int
 
-	mu       sync.Mutex
-	cooldown time.Time
-	strikes  int
+	quota quota
 }
 
 // perPage is GitHub's maximum page size.
@@ -100,35 +104,17 @@ func (g *GitHub) repoURL(r Ref, format string, args ...any) string {
 	return fmt.Sprintf("%s/repos/%s/%s", strings.TrimSuffix(g.BaseURL, "/"), r.Owner, r.Repo) + fmt.Sprintf(format, args...)
 }
 
-// limit pauses every watch until GitHub's rate limit lifts. Without a time
-// from GitHub, its docs say to wait at least a minute and back off
-// exponentially. The wait stops doubling at an hour, the primary rate limit
-// window. Concurrent hits during an active cooldown share one strike.
-func (g *GitHub) limit(rl *RateLimitError) *RateLimitError {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	now := g.Fetcher.Now()
-	until := rl.Until
-	if until.IsZero() {
-		if now.Before(g.cooldown) {
-			return &RateLimitError{Until: g.cooldown}
-		}
-		g.strikes++
-		until = now.Add(min(time.Minute<<min(g.strikes-1, 6), time.Hour))
-	}
-	if until.After(g.cooldown) {
-		g.cooldown = until
-	}
-	return &RateLimitError{Until: g.cooldown}
-}
-
 // poll runs one conditional fetch session. It is safe for concurrent use by
 // goroutines within a single poll; after the first error sibling requests are
-// cancelled and subsequent fetches are no-ops.
+// cancelled and subsequent fetches are no-ops. After a rate limit, though, the
+// requests GitHub already has may finish, since they are paid for and the next
+// poll goes on from them.
 type poll struct {
 	g      *GitHub
 	ctx    context.Context
 	cancel context.CancelFunc
+	queue  context.Context // ends the wait of requests not sent yet
+	leave  context.CancelFunc
 	cache  *Cache
 	header http.Header
 	token  string
@@ -140,11 +126,9 @@ type poll struct {
 
 func (g *GitHub) start(ctx context.Context, cache *Cache) *poll {
 	pctx, cancel := context.WithCancel(ctx)
-	p := &poll{g: g, ctx: pctx, cancel: cancel, cache: cache}
-	g.mu.Lock()
-	until := g.cooldown
-	g.mu.Unlock()
-	if g.Fetcher.Now().Before(until) {
+	queue, leave := context.WithCancel(pctx)
+	p := &poll{g: g, ctx: pctx, cancel: cancel, queue: queue, leave: leave, cache: cache}
+	if until, paused := g.quota.paused(g.Fetcher.Now()); paused {
 		p.err = &RateLimitError{Until: until}
 		cancel()
 		return p
@@ -160,60 +144,179 @@ func (p *poll) failed() bool {
 	return failed
 }
 
+// get is every request a poll makes. It spends the quota all polls share.
+func (p *poll) get(url string) (response, error) {
+	q, points, now := &p.g.quota, cmp.Or(p.g.PointsPerMinute, pointsPerMinute), p.g.Fetcher.Now
+	release, err := q.acquire(p.queue, points, now)
+	if err != nil {
+		return response{}, err
+	}
+	defer release()
+	resp, err := p.g.Fetcher.fetch(p.ctx, p.cache, url, p.header, func(redirect http.Header) error {
+		q.observe(redirect)
+		return q.spend(p.queue, points, now)
+	})
+	if err == nil {
+		q.observe(resp.header)
+	}
+	return resp, err
+}
+
+// getAt is get for a resource known to be at version, or at no known one if it
+// is "". A page an earlier, failed poll read at that version takes no request.
+func (p *poll) getAt(url, version string) (response, error) {
+	if e, ok := p.cache.load(url); ok && version != "" && e.version == version {
+		p.cache.store(url, e)
+		// As with a 304, a page may follow that the link does not name.
+		return response{body: e.body, fresh: e.unreported, notModified: true, link: e.link}, nil
+	}
+	return p.get(url)
+}
+
 func (p *poll) object(url string, out any) {
 	if p.failed() {
 		return
 	}
-	body, fresh, err := p.g.Fetcher.Get(p.ctx, p.cache, url, p.header)
+	resp, err := p.get(url)
 	if err == nil {
-		err = transition.Decode(body, out)
-	}
-	p.note(fresh, err)
-}
-
-// optional is object for a resource that may be missing: a 404 leaves out
-// as it was, is not an error, does not cancel sibling requests, and reports
-// false.
-func (p *poll) optional(url string, out any) bool {
-	if p.failed() {
-		return false
-	}
-	body, fresh, err := p.g.Fetcher.Get(p.ctx, p.cache, url, p.header)
-	if isNotFound(err) {
-		p.noteNotFound(url)
-		return false
-	}
-	if err == nil {
-		err = transition.Decode(body, out)
-	}
-	p.note(fresh, err)
-	return err == nil
-}
-
-// optionalList is list for a resource that may be missing: a 404 on page 1 is
-// not an error and returns nil. A 404 on a later page fails the poll and
-// leaves page 1's cache entry intact.
-func (p *poll) optionalList(url, key string) []any {
-	if p.failed() {
-		return nil
-	}
-	batch, fresh, err := p.g.Fetcher.getPage(p.ctx, p.cache, url, p.header, perPage, 1, key)
-	if isNotFound(err) {
-		p.noteNotFound(pageURL(url, perPage, 1))
-		return nil
-	}
-	p.note(fresh, err)
-	if err != nil {
-		return nil
-	}
-	items := batch
-	for page := 2; len(batch) >= perPage && !p.failed(); page++ {
-		batch, fresh, err = p.g.Fetcher.getPage(p.ctx, p.cache, url, p.header, perPage, page, key)
-		p.note(fresh, err)
-		if err != nil {
-			return nil
+		if err = transition.Decode(resp.body, out); err != nil {
+			p.cache.drop(url)
 		}
-		items = append(items, batch...)
+	}
+	p.note(resp.fresh, err)
+}
+
+// pager walks a list endpoint a page at a time, each page conditional on its
+// own validators. It follows the rel="next" link GitHub sends (RFC 8288).
+type pager struct {
+	p    *poll
+	url  string // the list, without paging parameters
+	key  string // the array in an object page, such as "check_runs", or "" when the page is the array
+	next string // the page to read next, or "" after the last one
+	page int
+	date string          // the first page's Date header
+	done map[string]bool // the pages read
+	// capped marks a list GitHub cuts off, as it does filtered workflow runs at
+	// 1000, so nothing follows a last page however full it is.
+	capped bool
+	// version is the state the whole list is known to be at, or "". See getAt.
+	version string
+}
+
+func (p *poll) pager(url, key string) *pager {
+	return &pager{p: p, url: url, key: key, next: pageURL(url, perPage, 1), done: map[string]bool{}}
+}
+
+func (l *pager) more() bool { return l.next != "" && !l.p.failed() }
+
+// read returns the next page. With optional, a list that does not exist, which
+// answers 404 on its first page, is empty and not an error.
+func (l *pager) read(optional bool) []any {
+	at := l.next
+	l.next = ""
+	l.page++
+	resp, err := l.p.getAt(at, l.version)
+	if optional && l.page == 1 && isNotFound(err) {
+		l.p.noteNotFound(at, l.url)
+		return nil
+	}
+	if err != nil {
+		l.fail(err)
+		return nil
+	}
+	l.done[at] = true
+	batch, err := l.decode(resp.body)
+	next := ""
+	if err == nil {
+		next, err = l.after(at, resp, len(batch) >= perPage)
+	}
+	if err != nil {
+		l.fail(err)
+		return nil
+	}
+	// Only now is the page good enough to go on from.
+	e, _ := l.p.cache.load(at)
+	e.list, e.version = l.url, l.version
+	l.p.cache.store(at, e)
+	if !resp.notModified {
+		l.p.cache.readAnew(l.url)
+	}
+	l.p.note(resp.fresh, nil)
+	if l.page == 1 {
+		l.date = resp.header.Get("Date")
+	}
+	l.next = next
+	return batch
+}
+
+// fail ends the poll. Unless the list only has to wait, or stopped for another
+// request's error, one of the pages read may have led to err with a bad link or
+// body, so the next poll reads them all anew.
+func (l *pager) fail(err error) {
+	if !errors.As(err, new(*RateLimitError)) && !errors.Is(err, context.Canceled) && len(l.done) > 0 {
+		for at := range l.done {
+			l.p.cache.drop(at)
+		}
+		l.p.cache.readAnew(l.url)
+	}
+	l.p.note(false, err)
+}
+
+func (l *pager) decode(body []byte) ([]any, error) {
+	var doc any
+	if err := transition.Decode(body, &doc); err != nil {
+		return nil, fmt.Errorf("GET %s: %w", redact.URL(l.url), err)
+	}
+	list, _ := transition.Lookup(doc, l.key)
+	batch, ok := list.([]any)
+	if !ok {
+		return nil, fmt.Errorf("GET %s: page %d has no list %q", redact.URL(l.url), l.page, l.key)
+	}
+	return batch, nil
+}
+
+// after is the page that follows the one read from at. A 304 vouches for the
+// items of a full last page, not that no page has followed it since, so that one
+// is worth a look, as is a full page from a server that sends no links. A link to
+// another origin, as behind a proxy, says there is a page but never gets the
+// token.
+func (l *pager) after(at string, resp response, full bool) (string, error) {
+	base, err := url.Parse(at)
+	if err != nil {
+		return "", fmt.Errorf("GET %s: bad request", redact.URL(l.url))
+	}
+	link, err := nextLink(resp.link, base)
+	if err != nil {
+		return "", fmt.Errorf("GET %s: page %d: %w", redact.URL(l.url), l.page, err)
+	}
+	next := ""
+	switch {
+	case link != nil && sameOrigin(link, base):
+		next = link.String()
+	case link != nil || full && (resp.link == "" || resp.notModified && !l.capped):
+		next = pageURL(l.url, perPage, l.page+1)
+	}
+	if l.done[next] {
+		return "", fmt.Errorf("GET %s: page %d links back to a page before it", redact.URL(l.url), l.page)
+	}
+	return next, nil
+}
+
+func pageURL(url string, perPage, page int) string {
+	sep := "?"
+	if strings.Contains(url, "?") {
+		sep = "&"
+	}
+	return fmt.Sprintf("%s%sper_page=%d&page=%d", url, sep, perPage, page)
+}
+
+func (l *pager) rest(optional bool) []any {
+	items := []any{}
+	for l.more() {
+		items = append(items, l.read(optional)...)
+	}
+	if l.p.failed() {
+		return nil
 	}
 	return items
 }
@@ -223,52 +326,27 @@ func isNotFound(err error) bool {
 	return errors.As(err, &se) && se.Code == http.StatusNotFound
 }
 
-func (p *poll) noteNotFound(url string) {
+func (p *poll) noteNotFound(url, list string) {
 	prev, cached := p.cache.load(url)
-	p.cache.store(url, entry{notFound: true})
-	if !cached || !prev.notFound {
+	fresh := !cached || !prev.notFound || prev.unreported
+	p.cache.store(url, entry{notFound: true, unreported: fresh, list: list})
+	if fresh {
 		p.note(true, nil)
 	}
 }
 
 // list fetches every page of url. key names the array in an object page.
-func (p *poll) list(url, key string) []any {
-	if p.failed() {
-		return nil
-	}
-	items, fresh, err := p.g.Fetcher.GetPages(p.ctx, p.cache, url, p.header, perPage, key)
-	p.note(fresh, err)
-	return items
-}
+func (p *poll) list(url, key string) []any { return p.pager(url, key).rest(false) }
 
-// since fetches a list sorted newest first by the time at path, a page at a
-// time, until a page reaches past mark (the newest timestamp read by the last
-// poll). So a burst longer than a page between two polls hides nothing, even
-// one within the second GitHub dates that item to, and a quiet list costs one
-// request. A first poll (polled == false) reads one page.
-func (p *poll) since(url, path string, polled bool, mark string) ([]any, string) {
-	var items []any
-	for page := 1; !p.failed(); page++ {
-		var batch []any
-		p.object(pageURL(url, perPage, page), &batch)
-		if p.failed() {
-			return nil, ""
-		}
-		items = append(items, batch...)
-		if !polled || len(batch) < perPage || str(batch[len(batch)-1], path) < mark {
-			break
-		}
-	}
-	nextMark := ""
-	if len(items) > 0 {
-		nextMark = str(items[0], path)
-	}
-	return items, nextMark
-}
+// optionalList is list for a resource that may be missing: a 404 on page 1 is
+// not an error. A 404 on a later page fails the poll and leaves page 1's cache
+// entry intact.
+func (p *poll) optionalList(url, key string) []any { return p.pager(url, key).rest(true) }
 
-// forEach runs fn(0)..fn(n-1) with at most limit concurrent goroutines,
-// stopping dispatch early if the poll fails or ctx is cancelled.
-func (p *poll) forEach(limit, n int, fn func(i int)) {
+// forEach runs fn(0)..fn(n-1) concurrently, stopping dispatch early if the poll
+// fails or ctx is cancelled. The shared quota bounds the requests in flight, so
+// more goroutines than it has slots would only wait.
+func (p *poll) forEach(n int, fn func(i int)) {
 	if n <= 0 || p.failed() {
 		return
 	}
@@ -276,7 +354,7 @@ func (p *poll) forEach(limit, n int, fn func(i int)) {
 		p.note(false, err)
 		return
 	}
-	workers := min(limit, n)
+	workers := min(maxConcurrent, n)
 	var idx atomic.Int64
 	var wg sync.WaitGroup
 	wg.Add(workers)
@@ -305,13 +383,14 @@ func (p *poll) forEach(limit, n int, fn func(i int)) {
 	}
 }
 
-func (p *poll) runBounded(limit int, tasks ...func()) {
-	p.forEach(limit, len(tasks), func(i int) { tasks[i]() })
+func (p *poll) parallel(tasks ...func()) {
+	p.forEach(len(tasks), func(i int) { tasks[i]() })
 }
 
 // note drops the token after a 401, so the next poll resolves a new one.
-// On the first error, it cancels sibling requests and prefers propagating a
-// RateLimitError over a secondary cancellation error.
+// On the first error, it cancels sibling requests, or after a rate limit only
+// the ones not sent yet, and prefers propagating a RateLimitError over a
+// secondary cancellation error.
 func (p *poll) note(fresh bool, err error) {
 	if err == nil {
 		if fresh {
@@ -326,7 +405,7 @@ func (p *poll) note(fresh bool, err error) {
 	isRL := errors.As(err, &rl)
 	switch {
 	case isRL:
-		err = p.g.limit(rl)
+		err = p.g.quota.limit(rl, p.g.Fetcher.Now())
 	case errors.As(err, &se) && se.Code == http.StatusUnauthorized:
 		p.g.Token.ResetIf(p.token)
 	}
@@ -337,7 +416,10 @@ func (p *poll) note(fresh bool, err error) {
 		p.err = err
 	}
 	p.mu.Unlock()
-	if first {
+	switch {
+	case first && isRL:
+		p.leave()
+	case first:
 		p.cancel()
 	}
 }
@@ -354,9 +436,7 @@ func (p *poll) result(obs transition.Observation) (transition.Observation, bool,
 	if err != nil {
 		return nil, false, err
 	}
-	p.g.mu.Lock()
-	p.g.strikes = 0
-	p.g.mu.Unlock()
+	p.g.quota.succeeded(p.g.Fetcher.Now())
 	return obs, fresh, nil
 }
 
@@ -383,24 +463,30 @@ func (g *GitHub) PR(ctx context.Context, cache *Cache, r Ref) (transition.Observ
 	if p.failed() {
 		return p.result(nil)
 	}
-	sha := pull.Head.SHA
+	checkRunsURL := g.repoURL(r, "/commits/%s/check-runs", pull.Head.SHA)
+	statusURL := g.repoURL(r, "/commits/%s/status", pull.Head.SHA)
+	workflowsURL := g.repoURL(r, "/actions/runs?head_sha=%s", pull.Head.SHA)
+	reviewsURL := g.repoURL(r, "/pulls/%d/reviews", r.Number)
+	issueCommentsURL := g.repoURL(r, "/issues/%d/comments", r.Number)
+	reviewCommentsURL := g.repoURL(r, "/pulls/%d/comments", r.Number)
+	cache.expect([]string{checkRunsURL, statusURL, workflowsURL, reviewsURL, issueCommentsURL, reviewCommentsURL})
 
 	var (
 		runs, statuses, workflows              []any
 		reviews, issueComments, reviewComments []any
 	)
-	p.runBounded(repoConcurrency,
-		func() { runs = p.list(g.repoURL(r, "/commits/%s/check-runs", sha), "check_runs") },
-		func() { statuses = p.list(g.repoURL(r, "/commits/%s/status", sha), "statuses") },
+	p.parallel(
+		func() { runs = p.list(checkRunsURL, "check_runs") },
+		func() { statuses = p.list(statusURL, "statuses") },
 		func() {
 			// Workflow runs from forks that wait for maintainer approval show up only
 			// here, as conclusion action_required, before any check run exists. With
 			// Actions disabled, this endpoint answers 404.
-			workflows = p.optionalList(g.repoURL(r, "/actions/runs?head_sha=%s", sha), "workflow_runs")
+			workflows = p.optionalList(workflowsURL, "workflow_runs")
 		},
-		func() { reviews = p.list(g.repoURL(r, "/pulls/%d/reviews", r.Number), "") },
-		func() { issueComments = p.list(g.repoURL(r, "/issues/%d/comments", r.Number), "") },
-		func() { reviewComments = p.list(g.repoURL(r, "/pulls/%d/comments", r.Number), "") },
+		func() { reviews = p.list(reviewsURL, "") },
+		func() { issueComments = p.list(issueCommentsURL, "") },
+		func() { reviewComments = p.list(reviewCommentsURL, "") },
 	)
 	if p.failed() {
 		return p.result(nil)
@@ -437,7 +523,7 @@ func (g *GitHub) PR(ctx context.Context, cache *Cache, r Ref) (transition.Observ
 	}
 	return p.result(transition.Observation{
 		"state":           state,
-		"head_sha":        sha,
+		"head_sha":        pull.Head.SHA,
 		"mergeable_state": pull.MergeableState,
 		"checks":          checks,
 		"reviews":         reviewStates,
@@ -502,7 +588,7 @@ func (g *GitHub) Issue(ctx context.Context, cache *Cache, r Ref) (transition.Obs
 		} `json:"assignees"`
 	}
 	var rawComments []any
-	p.runBounded(2,
+	p.parallel(
 		func() { p.object(g.repoURL(r, "/issues/%d", r.Number), &issue) },
 		func() { rawComments = p.list(g.repoURL(r, "/issues/%d/comments", r.Number), "") },
 	)
@@ -526,69 +612,130 @@ func (g *GitHub) Issue(ctx context.Context, cache *Cache, r Ref) (transition.Obs
 	})
 }
 
-// reviewedPRs bounds the review requests of one repository poll. GitHub
-// lists reviews only per pull request, and its secondary rate limit allows
-// 900 REST requests a minute. At 25, a poll of a repository whose lists fit
-// one page sends 32 requests, so about 25 repository watches fit that limit
-// at the 60s default interval. A review moves its pull request to the front,
-// so a new one is read unless 25 other pull requests changed since the last
-// poll. Any other change, such as a comment, moves a pull request to the
-// front too, so a poll reports only the reviews the last poll did not read:
-// new, edited or dismissed ones, and on a pull request new to the window,
-// ones submitted since the last poll read it.
-const (
-	reviewedPRs       = 25
-	repoConcurrency   = 5
-	maxOutOfWindowPRs = 20
-)
-
 // RepoCursor holds the compact, durable poll state for a github.repo watch.
 // Persisted atomically alongside the watch snapshot, it keeps restart behavior
-// exact (no false review wakes, no dropped >100-comment bursts) while leaving
-// source.Cache strictly an ephemeral HTTP validator cache.
+// exact (no false wakes, no dropped bursts) while leaving source.Cache strictly
+// an ephemeral HTTP validator cache.
 type RepoCursor struct {
-	Polled            bool               `json:"polled,omitempty"`
-	CommentMark       string             `json:"comment_mark,omitempty"`
-	ReviewCommentMark string             `json:"review_comment_mark,omitempty"`
-	WindowFloor       string             `json:"window_floor,omitempty"`
-	PRUpdatedAt       map[int64]string   `json:"pr_updated_at,omitempty"`
-	WindowReviews     map[int64][]string `json:"window_reviews,omitempty"`
+	Polled            bool        `json:"polled,omitempty"`
+	CommentMark       string      `json:"comment_mark,omitempty"`
+	ReviewCommentMark string      `json:"review_comment_mark,omitempty"`
+	Comments          *ListCursor `json:"comments,omitempty"`
+	ReviewComments    *ListCursor `json:"review_comments,omitempty"`
+	// PRUpdatedAt is the updated_at up to which the reviews of an open pull
+	// request are known. WindowReviews holds the identities of those reviews. A
+	// pull request in WindowReviews alone is read again. Through v0.5, no
+	// pull request was in both: PRUpdatedAt held ones whose reviews were not read.
+	PRUpdatedAt   map[int64]string   `json:"pr_updated_at,omitempty"`
+	WindowReviews map[int64][]string `json:"window_reviews,omitempty"`
+	// PRComments holds the identities of the review comments on each open pull
+	// request, on every page, up to the same updated_at.
+	PRComments map[int64][]string `json:"pr_comments,omitempty"`
+	// WindowFloor is only read. Through v0.5 it was the newest updated_at among
+	// the open pull requests that neither map held.
+	WindowFloor string `json:"window_floor,omitempty"`
+}
+
+// ListCursor is what a poll read of a list sorted newest first: the identity of
+// each item, and the oldest one, unless the poll read the list to its end. An
+// item older than that was there before, on a page the poll did not read.
+type ListCursor struct {
+	Seen    []string `json:"seen"`
+	FloorAt string   `json:"floor_at,omitempty"`
+	FloorID int64    `json:"floor_id,omitempty"`
+}
+
+func (c *ListCursor) before(createdAt string, id int64) bool {
+	return cmp.Or(strings.Compare(createdAt, c.FloorAt), cmp.Compare(id, c.FloorID)) < 0
+}
+
+// commentsSince reads the repository's comments at url, newest first, and
+// returns the ones that are new or edited since the last poll. It reads until a
+// page reaches past mark, the newest timestamp the last poll read, so a burst
+// longer than a page hides nothing, even one within the second GitHub dates
+// that comment to, and a quiet list costs one request. A first poll reads until
+// a page holds a comment the watch keeps, so ignored ones never hide the latest
+// exchange.
+//
+// Through v0.5 a cursor held the mark alone. That does not tell a comment read
+// in the second of the mark from one that came later in it, so the first poll
+// after such a cursor takes all up to the mark as read. One that did come later
+// in that second is not reported. The comments taken as read are in reread, to
+// refresh the ones the caller still has.
+func (p *poll) commentsSince(url, kind, link string, polled bool, mark string, last *ListCursor, keeps func([]any) bool) (news, reread []any, nextMark string, next *ListCursor) {
+	legacy := polled && last == nil
+	if last == nil {
+		last = &ListCursor{}
+	}
+	seen := set(last.Seen)
+	next = &ListCursor{Seen: []string{}}
+	news = []any{}
+	list := p.pager(url, "")
+	for list.more() {
+		batch := repoComments(list.read(false), kind, link)
+		for _, c := range batch {
+			createdAt, id := str(c, "created_at"), num(c, "id")
+			nextMark = max(nextMark, createdAt)
+			next.FloorAt, next.FloorID = createdAt, id
+			h := identity(c)
+			next.Seen = append(next.Seen, h)
+			switch {
+			case legacy && createdAt <= mark:
+				reread = append(reread, c)
+			case !seen[h] && !last.before(createdAt, id):
+				news = append(news, c)
+			}
+		}
+		if polled && len(batch) > 0 && next.FloorAt < mark || !polled && keeps(batch) {
+			break
+		}
+	}
+	if list.next == "" {
+		next.FloorAt, next.FloorID = "", 0
+	}
+	slices.Sort(next.Seen)
+	next.Seen = slices.Compact(next.Seen)
+	return news, reread, nextMark, next
 }
 
 // Repo observes a repository:
 //
 //	issues     #number -> {title, author, labels} of each open issue
 //	prs        #number -> {title, author, draft, head_sha, labels} of each open pull request
-//	comments   issue and pull request comments and review comments, newest first, back to the newest the last poll read
-//	reviews    reviews submitted or changed since the last poll on the 25 most recently updated open pull requests
+//	comments   issue and pull request comments and review comments, newest first, new or edited since the last poll
+//	reread     on the first poll after a cursor of v0.5, older comments, in case the caller has an outdated copy; else absent
+//	reviews    reviews submitted or changed since the last poll on open pull requests
 //	workflows  workflow:<name> -> state of its newest run on the default branch or for a release, or "unknown"
 //
-// A workflow reads "unknown" when its newest run has not settled, or when a
-// full page of runs may have pushed its newest run off. GitHub lists a
-// re-run in place of the run it repeats, so the run before is no news about
-// the result the re-run replaces. The caller keeps the workflow's last
-// state instead.
+// A workflow reads "unknown" when its newest run has not settled, or when
+// GitHub's pages of runs end before one of its runs. GitHub lists a re-run in
+// place of the run it repeats, so the run before is no news about the result
+// the re-run replaces. The caller keeps the workflow's last state instead.
+//
+// keeps reports whether the watch keeps any of the given comments; nil means it
+// keeps them all.
 //
 // No issue or pull request entry changes when someone comments, so a comment
 // an ignore filter drops moves nothing. Every request is conditional, so a
-// quiet repository costs no rate limit.
-func (g *GitHub) Repo(ctx context.Context, cache *Cache, cursor RepoCursor, r Ref) (transition.Observation, RepoCursor, bool, error) {
+// quiet repository costs no primary rate limit.
+func (g *GitHub) Repo(ctx context.Context, cache *Cache, cursor RepoCursor, r Ref, keeps func(comments []any) bool) (transition.Observation, RepoCursor, bool, error) {
 	p := g.start(ctx, cache)
 	defer p.cancel()
+	if keeps == nil {
+		keeps = func(comments []any) bool { return len(comments) > 0 }
+	}
 
 	var (
 		openIssues, pulls             []any
+		pullsAsOf                     string
 		issueComments, reviewComments []any
-		nextCommentMark               string
-		nextReviewCommentMark         string
-		onDefault, releases           struct {
-			Runs []any `json:"workflow_runs"`
-		}
-		workflowList []any
+		rereadIssue, rereadReview     []any
+		workflows                     map[string]any
 	)
+	nextCursor := RepoCursor{Polled: true}
 
-	// Phase 1: fetch independent repository endpoints with bounded concurrency.
-	p.runBounded(repoConcurrency,
+	// Phase 1: fetch independent repository endpoints concurrently.
+	p.parallel(
 		func() {
 			var repo struct {
 				DefaultBranch string `json:"default_branch"`
@@ -597,29 +744,25 @@ func (g *GitHub) Repo(ctx context.Context, cache *Cache, cursor RepoCursor, r Re
 			if p.failed() {
 				return
 			}
-			// Server-side filters keep the page to default branch and release runs,
-			// so a busy pull request queue cannot push them off it. A pull request
-			// from a fork's branch of the same name is not the default branch, and
-			// GitHub's own jobs, such as Dependabot updates and Pages builds, run as
-			// dynamic events named per job. With Actions disabled, both lists answer 404.
-			if p.optional(g.repoURL(r, "/actions/runs?exclude_pull_requests=true&branch=%s&per_page=%d", url.QueryEscape(repo.DefaultBranch), perPage), &onDefault) {
-				p.object(g.repoURL(r, "/actions/runs?exclude_pull_requests=true&event=release&per_page=%d", perPage), &releases)
-			}
-			if !p.failed() && (len(onDefault.Runs) == perPage || len(releases.Runs) == perPage) {
-				workflowList = p.list(g.repoURL(r, "/actions/workflows"), "workflows")
-			}
+			workflows = p.repoWorkflows(r, repo.DefaultBranch)
 		},
 		func() {
 			openIssues = p.list(g.repoURL(r, "/issues?state=open"), "")
 		},
 		func() {
-			pulls = p.list(g.repoURL(r, "/pulls?state=open"), "")
+			list := p.pager(g.repoURL(r, "/pulls?state=open"), "")
+			pulls = list.rest(false)
+			if at, err := http.ParseTime(list.date); err == nil {
+				pullsAsOf = at.UTC().Format(time.RFC3339)
+			}
 		},
 		func() {
-			issueComments, nextCommentMark = p.since(g.repoURL(r, "/issues/comments?sort=created&direction=desc"), "created_at", cursor.Polled, cursor.CommentMark)
+			issueComments, rereadIssue, nextCursor.CommentMark, nextCursor.Comments = p.commentsSince(g.repoURL(r, "/issues/comments?sort=created&direction=desc"),
+				"comment", "issue_url", cursor.Polled, cursor.CommentMark, cursor.Comments, keeps)
 		},
 		func() {
-			reviewComments, nextReviewCommentMark = p.since(g.repoURL(r, "/pulls/comments?sort=created&direction=desc"), "created_at", cursor.Polled, cursor.ReviewCommentMark)
+			reviewComments, rereadReview, nextCursor.ReviewCommentMark, nextCursor.ReviewComments = p.commentsSince(g.repoURL(r, "/pulls/comments?sort=created&direction=desc"),
+				"review_comment", "pull_request_url", cursor.Polled, cursor.ReviewCommentMark, cursor.ReviewComments, keeps)
 		},
 	)
 	if p.failed() {
@@ -643,148 +786,283 @@ func (g *GitHub) Repo(ctx context.Context, cache *Cache, cursor RepoCursor, r Re
 			"head_sha": str(pr, "head.sha"), "labels": labelNames(pr),
 		}
 	}
-	comments := append(repoComments(issueComments, "comment", "issue_url"), repoComments(reviewComments, "review_comment", "pull_request_url")...)
-
-	active := slices.Clone(pulls)
-	slices.SortFunc(active, func(a, b any) int {
-		return cmp.Or(strings.Compare(str(b, "updated_at"), str(a, "updated_at")), cmp.Compare(num(b, "number"), num(a, "number")))
-	})
-	window := active[:min(len(active), reviewedPRs)]
-
-	// Phase 2: fetch per-PR review lists with bounded concurrency into pre-sized
-	// slots so output ordering is deterministic regardless of completion order.
-	prReviews := make([][]any, len(window))
-	p.forEach(repoConcurrency, len(window), func(i int) {
-		n := num(window[i], "number")
-		prReviews[i] = p.list(g.repoURL(r, "/pulls/%d/reviews", n), "")
-	})
+	reviews, prComments := p.pullsSince(r, pulls, pullsAsOf, cursor, &nextCursor)
 	if p.failed() {
 		obs, fresh, err := p.result(nil)
 		return obs, RepoCursor{}, fresh, err
 	}
 
-	nextWindow := make(map[int64][]string, len(window))
-	reviews := []any{}
-	for i, pr := range window {
+	// The two reads of a review comment overlap. The pull request's is later.
+	later := map[int64]bool{}
+	for _, c := range prComments {
+		later[num(c, "id")] = true
+	}
+	reviewComments = slices.DeleteFunc(reviewComments, func(c any) bool { return later[num(c, "id")] })
+	out := transition.Observation{
+		"issues":    issues,
+		"prs":       prs,
+		"comments":  slices.Concat(issueComments, reviewComments, prComments),
+		"reviews":   reviews,
+		"workflows": workflows,
+	}
+	if reread := append(rereadIssue, rereadReview...); len(reread) > 0 {
+		out["reread"] = reread
+	}
+	obs, fresh, err := p.result(out)
+	if err != nil {
+		return nil, RepoCursor{}, false, err
+	}
+	// The cursor can move without a fresh response, once a pull request's
+	// updated_at lies in the past.
+	return obs, nextCursor, fresh || !reflect.DeepEqual(cursor, nextCursor), nil
+}
+
+// pullsSince returns the reviews and review comments on the open pull requests
+// that are new or changed since cursor, and records in next what it knows of
+// each. GitHub lists reviews only per pull request, so it reads those of the
+// pull requests whose updated_at moved, which submitting a review does.
+//
+// It reads their review comments too. The repository's list has them by the time
+// they were drafted, so one drafted a while before its review was submitted
+// appears behind newer ones, on a page commentsSince does not reach. The same
+// goes for an edit of an old one. The first read of a pull request only learns
+// which comments it has: commentsSince reports the ones made since the last
+// poll. A closed pull request has only the repository's list.
+//
+// asOf is GitHub's time when it listed pulls. GitHub dates updates to the
+// second, so another review can still land in the second of asOf without moving
+// updated_at. Such a pull request is read again next time.
+func (p *poll) pullsSince(r Ref, pulls []any, asOf string, cursor RepoCursor, next *RepoCursor) (news, comments []any) {
+	active := slices.Clone(pulls)
+	slices.SortFunc(active, func(a, b any) int {
+		return cmp.Or(strings.Compare(str(b, "updated_at"), str(a, "updated_at")), cmp.Compare(num(b, "number"), num(a, "number")))
+	})
+	if len(active) > 0 {
+		next.PRUpdatedAt = make(map[int64]string, len(active))
+		next.WindowReviews = make(map[int64][]string, len(active))
+		next.PRComments = make(map[int64][]string, len(active))
+	}
+	var dirty []any
+	for _, pr := range active {
+		n, updatedAt := num(pr, "number"), str(pr, "updated_at")
+		if updatedAt != "" && updatedAt < asOf {
+			next.PRUpdatedAt[n] = updatedAt
+		}
+		reviews, reviewsRead := cursor.WindowReviews[n]
+		comments, commentsRead := cursor.PRComments[n]
+		if reviewsRead && commentsRead && updatedAt != "" && cursor.PRUpdatedAt[n] == updatedAt {
+			next.WindowReviews[n], next.PRComments[n] = reviews, comments
+			continue
+		}
+		dirty = append(dirty, pr)
+	}
+	// Pre-sized slots keep the order deterministic, whichever finishes first.
+	paths := []string{"/pulls/%d/reviews", "/pulls/%d/comments"}
+	lists := make([][]any, len(paths)*len(dirty))
+	urls := make([]string, len(lists))
+	for i := range urls {
+		urls[i] = p.g.repoURL(r, paths[i%len(paths)], num(dirty[i/len(paths)], "number"))
+	}
+	p.cache.expect(urls)
+	p.forEach(len(lists), func(i int) {
+		list := p.pager(urls[i], "")
+		list.version = next.PRUpdatedAt[num(dirty[i/len(paths)], "number")]
+		lists[i] = list.rest(false)
+	})
+	if p.failed() {
+		return nil, nil
+	}
+	if len(next.PRUpdatedAt) == 0 {
+		next.PRUpdatedAt = nil // as it reads back from JSON
+	}
+
+	news = []any{}
+	for i, pr := range dirty {
 		n := num(pr, "number")
-		prevSeen, inWindow := cursor.WindowReviews[n]
-		var seenSet map[string]bool
-		if inWindow && len(prevSeen) > 0 {
-			seenSet = make(map[string]bool, len(prevSeen))
-			for _, h := range prevSeen {
-				seenSet[h] = true
-			}
-		}
+		known, read := cursor.WindowReviews[n]
+		seen := set(known)
 		cutoff := ""
-		if !inWindow {
-			cutoff = cursor.PRUpdatedAt[n]
-			if cutoff == "" && cursor.WindowFloor != "" {
-				cutoff = cursor.WindowFloor
-			}
+		if !read {
+			cutoff = cmp.Or(cursor.PRUpdatedAt[n], cursor.WindowFloor)
 		}
+		untouched := str(pr, "updated_at") <= cutoff
 
 		hashes := []string{}
-		for _, rv := range prReviews[i] {
+		for _, rv := range lists[len(paths)*i] {
 			state, body := str(rv, "state"), str(rv, "body")
 			// An empty COMMENTED review only holds review comments, which comments has.
 			if state == "PENDING" || (state == "COMMENTED" && body == "") {
 				continue
 			}
-			author, submittedAt := str(rv, "user.login"), str(rv, "submitted_at")
-			id := at(rv, "id")
-			h := reviewHash(id, author, state, body, submittedAt)
+			review := map[string]any{
+				"id": at(rv, "id"), "author": str(rv, "user.login"), "state": state, "body": body, "submitted_at": str(rv, "submitted_at"),
+			}
+			h := identity(review)
 			hashes = append(hashes, h)
-
 			switch {
 			// A review the last poll read as it is now is no news.
-			case inWindow && seenSet[h]:
+			case seen[h] || seen[legacyIdentity(h)]:
 				continue
-			// Nor is one a pull request new to the window had at the last poll,
-			// unless it is dismissed: GitHub does not date a dismissal, which
-			// may have come after the last poll read the review.
-			case !inWindow && cutoff != "" && submittedAt <= cutoff && state != "DISMISSED":
+			// Nor is one from before the cursor, on a pull request whose reviews
+			// it never read. GitHub does not date a dismissal, so one on a pull
+			// request that changed since may be new.
+			case cutoff != "" && (untouched || str(review, "submitted_at") <= cutoff && state != "DISMISSED"):
 				continue
 			}
-			reviews = append(reviews, map[string]any{
-				"id": id, "pr": at(pr, "number"), "author": author,
-				"state": state, "body": body, "submitted_at": submittedAt,
-			})
+			review["pr"] = at(pr, "number")
+			news = append(news, review)
 		}
 		slices.Sort(hashes)
-		hashes = slices.Compact(hashes)
-		nextWindow[n] = hashes
+		next.WindowReviews[n] = slices.Compact(hashes)
+
+		known, read = cursor.PRComments[n]
+		seen, hashes = set(known), []string{}
+		for _, c := range repoComments(lists[len(paths)*i+1], "review_comment", "pull_request_url") {
+			h := identity(c)
+			hashes = append(hashes, h)
+			if read && !seen[h] {
+				comments = append(comments, c)
+			}
+		}
+		slices.Sort(hashes)
+		next.PRComments[n] = slices.Compact(hashes)
+	}
+	return news, comments
+}
+
+func set(items []string) map[string]bool {
+	out := make(map[string]bool, len(items))
+	for _, item := range items {
+		out[item] = true
+	}
+	return out
+}
+
+// identity is the hex SHA-256 of an item, so an edited item has a new one.
+func identity(item any) string {
+	raw, _ := transition.Canonical(item)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+// legacyIdentity is how cursors through v0.5 spell the review identity h:
+// its first 8 bytes in unpadded URL-safe base64.
+func legacyIdentity(h string) string {
+	sum, _ := hex.DecodeString(h)
+	return base64.RawURLEncoding.EncodeToString(sum[:8])
+}
+
+// repoWorkflows reads the state of each workflow's newest run on the default
+// branch or for a release.
+//
+// Server-side filters keep the pages to those runs, so a busy pull request
+// queue cannot crowd them. A pull request from a fork's branch of the same name
+// is not the default branch, and GitHub's own jobs, such as Dependabot updates
+// and Pages builds, run as dynamic events named per job. With Actions disabled,
+// the lists answer 404.
+func (p *poll) repoWorkflows(r Ref, branch string) map[string]any {
+	lists := []*runList{
+		{pager: p.pager(p.g.repoURL(r, "/actions/runs?exclude_pull_requests=true&branch=%s", url.QueryEscape(branch)), "workflow_runs")},
+		{pager: p.pager(p.g.repoURL(r, "/actions/runs?exclude_pull_requests=true&event=release"), "workflow_runs")},
+	}
+	lists[0].capped, lists[1].capped = true, true
+	lists[0].read(true)
+	if p.failed() || lists[0].missing() {
+		return map[string]any{}
+	}
+	lists[1].read(false)
+
+	// The first page of each may hold every run. If not, read on until each
+	// active workflow's newest run is known. GitHub numbers runs in the order
+	// they start, so a list's unread runs are older than its horizon.
+	newest := map[int64]any{}
+	collect := func(runs []any) {
+		for _, run := range runs {
+			event, id := str(run, "event"), num(run, "workflow_id")
+			if strings.HasPrefix(event, "pull_request") || event == "dynamic" {
+				continue
+			}
+			if cur, ok := newest[id]; !ok || newer(run, cur) {
+				newest[id] = run
+			}
+		}
+	}
+	collect(lists[0].page)
+	collect(lists[1].page)
+	recent := maps.Clone(newest)
+	active := map[int64]string{}
+	if lists[0].more() || lists[1].more() {
+		for _, w := range p.list(p.g.repoURL(r, "/actions/workflows"), "workflows") {
+			if str(w, "state") == "active" && !strings.HasPrefix(str(w, "path"), "dynamic/") {
+				active[num(w, "id")] = str(w, "name")
+			}
+		}
+	}
+	horizon := func() int64 { return max(lists[0].horizon(), lists[1].horizon()) }
+	known := func(id int64) bool {
+		run, ok := newest[id]
+		return ok && num(run, "id") >= horizon()
+	}
+	for !p.failed() && horizon() > 0 && slices.ContainsFunc(slices.Collect(maps.Keys(active)), func(id int64) bool { return !known(id) }) {
+		// Only the list with the highest horizon can lower it.
+		list := lists[0]
+		if lists[1].horizon() > list.horizon() {
+			list = lists[1]
+		}
+		list.read(false)
+		collect(list.page)
+	}
+	if p.failed() {
+		return nil
 	}
 
-	nextCursor := RepoCursor{
-		Polled:            true,
-		CommentMark:       nextCommentMark,
-		ReviewCommentMark: nextReviewCommentMark,
-	}
-	if len(nextWindow) > 0 {
-		nextCursor.WindowReviews = nextWindow
-	}
-	if rest := active[len(window):]; len(rest) > 0 {
-		keep := min(len(rest), maxOutOfWindowPRs)
-		nextCursor.PRUpdatedAt = make(map[int64]string, keep)
-		for _, pr := range rest[:keep] {
-			nextCursor.PRUpdatedAt[num(pr, "number")] = str(pr, "updated_at")
-		}
-		if len(rest) > keep {
-			nextCursor.WindowFloor = str(rest[keep], "updated_at")
-		}
-	}
-
-	// A full page may have pushed newer runs of a workflow off it, so a run
-	// older than every run on a full page may not be its workflow's newest.
-	// GitHub numbers runs in the order they start.
-	var horizon int64
-	for _, page := range [][]any{onDefault.Runs, releases.Runs} {
-		if len(page) < perPage {
+	workflows := map[string]any{}
+	for _, id := range slices.Sorted(maps.Keys(newest)) {
+		// A workflow the repository no longer has fades with its runs from the
+		// first pages, however far the others made this poll read.
+		if active[id] == "" && recent[id] == nil {
 			continue
 		}
-		oldest := num(page[0], "id")
-		for _, run := range page {
-			oldest = min(oldest, num(run, "id"))
-		}
-		horizon = max(horizon, oldest)
-	}
-	runs := slices.DeleteFunc(slices.Concat(onDefault.Runs, releases.Runs), func(run any) bool {
-		event := str(run, "event")
-		return strings.HasPrefix(event, "pull_request") || event == "dynamic"
-	})
-	workflows := map[string]any{}
-	for _, run := range latestRuns(runs) {
-		state := "unknown"
-		if settled(run) && num(run, "id") >= horizon {
+		run, state := newest[id], "unknown"
+		if settled(run) && known(id) {
 			state = runState(str(run, "status"), str(run, "conclusion"))
 		}
 		addWorkflow(workflows, "workflow:"+str(run, "name"), state)
 	}
-	for _, w := range workflowList {
-		if name := "workflow:" + str(w, "name"); str(w, "state") == "active" && workflows[name] == nil {
+	for _, name := range active {
+		if name = "workflow:" + name; workflows[name] == nil {
 			workflows[name] = "unknown"
 		}
 	}
-
-	obs, fresh, err := p.result(transition.Observation{
-		"issues":    issues,
-		"prs":       prs,
-		"comments":  comments,
-		"reviews":   reviews,
-		"workflows": workflows,
-	})
-	if err != nil {
-		return nil, RepoCursor{}, false, err
-	}
-	return obs, nextCursor, fresh, nil
+	return workflows
 }
 
-func reviewHash(id any, author, state, body, submittedAt string) string {
-	raw, _ := transition.Canonical(map[string]any{
-		"id": id, "author": author, "state": state, "body": body, "submitted_at": submittedAt,
-	})
-	sum := sha256.Sum256(raw)
-	return base64.RawURLEncoding.EncodeToString(sum[:8])
+// runList is a list of workflow runs, newest first.
+type runList struct {
+	*pager
+	page   []any // the page read last
+	oldest int64 // the lowest run ID read
+}
+
+func (l *runList) read(optional bool) {
+	l.page = l.pager.read(optional)
+	for _, run := range l.page {
+		if id := num(run, "id"); l.oldest == 0 || id < l.oldest {
+			l.oldest = id
+		}
+	}
+}
+
+// missing reports a first page that answered 404.
+func (l *runList) missing() bool { return l.page == nil }
+
+// horizon is the ID below which the list may hold unread runs, or 0 when it is
+// read to its end.
+func (l *runList) horizon() int64 {
+	if !l.more() {
+		return 0
+	}
+	return l.oldest
 }
 
 // addWorkflow sets workflows[name] to state. Two workflows may share a name.
@@ -980,36 +1258,31 @@ func sortedAny(list []string) []any {
 }
 
 // Token resolves a GitHub token from GITHUB_TOKEN, GH_TOKEN, or `gh auth
-// token`, and caches it until ResetIf. After a miss it looks again at most once
-// per default poll interval, so a later login is picked up without running gh
-// on every poll.
+// token`, and caches it until ResetIf. It never caches a miss, so the next poll
+// picks up a later login.
 type Token struct {
-	Now func() time.Time
-
 	mu       sync.Mutex
 	token    string
 	rejected string
-	retryAt  time.Time
 }
 
-const tokenRetry = time.Minute
-
-func (t *Token) now() time.Time {
-	if t.Now != nil {
-		return t.Now()
-	}
-	return time.Now()
-}
-
-// Get returns the token, or "" to poll unauthenticated.
+// Get returns the token, or "" to poll unauthenticated. It resolves without the
+// lock, so a gh that hangs holds up only the poll that started it, until that
+// poll's request timeout.
 func (t *Token) Get(ctx context.Context) string {
 	t.mu.Lock()
+	token := t.token
+	t.mu.Unlock()
+	if token != "" {
+		return token
+	}
+	ctx, _, cancel := startRequest(ctx)
+	defer cancel()
+	token = resolveToken(ctx)
+	t.mu.Lock()
 	defer t.mu.Unlock()
-	now := t.now()
-	if t.token == "" && !now.Before(t.retryAt) {
-		if t.token = resolveToken(ctx); t.token == "" && ctx.Err() == nil {
-			t.retryAt = now.Add(tokenRetry)
-		}
+	if t.token == "" {
+		t.token = token
 	}
 	return t.token
 }
@@ -1020,7 +1293,7 @@ func (t *Token) ResetIf(failed string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.token == failed {
-		t.rejected, t.token, t.retryAt = failed, "", time.Time{}
+		t.rejected, t.token = failed, ""
 	}
 }
 
@@ -1040,8 +1313,6 @@ func resolveToken(ctx context.Context) string {
 			return v
 		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
 	out, err := exec.CommandContext(ctx, "gh", "auth", "token").Output()
 	if err != nil {
 		return ""

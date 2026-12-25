@@ -4,10 +4,12 @@ package source
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -17,7 +19,6 @@ import (
 	"time"
 
 	"github.com/chhoumann/rouse/internal/redact"
-	"github.com/chhoumann/rouse/internal/transition"
 )
 
 // MaxBody bounds a polled response and a webhook payload: 25 MiB, GitHub's
@@ -26,18 +27,32 @@ const MaxBody = 25 << 20
 
 // Cache holds one subject's ephemeral HTTP conditional-GET validators and
 // bodies by URL. A poll works on the cache Next returns (safe for concurrent
-// requests within that poll). The caller keeps that cache only once the poll's
-// result is committed, so a failed poll never moves a validator past a change
-// it did not report.
+// requests within that poll). Once the poll's result is committed, the caller
+// keeps that cache with Seal. After a failed poll it keeps what the poll did
+// read with Keep, so a poll too long for one rate-limit window goes on where it
+// stopped, and still reports every change it had read.
 type Cache struct {
 	mu            sync.Mutex
 	prev, entries map[string]entry
+	// What Keep leaves out of prev: the pages of lists read anew, and, once the
+	// poll knows which lists it still has to read, all but theirs.
+	anew    map[string]bool
+	pending map[string]bool // nil while unknown
 }
 
 type entry struct {
 	etag, lastModified string
+	link               string // the Link header, which a 304 may leave out
 	body               []byte
 	notFound           bool
+	// unreported marks a response whose poll has not been committed. It stays
+	// fresh, also when the next poll gets a 304 for it.
+	unreported bool
+	// version is what the resource was known to be at when it was read, or "".
+	// It answers for that version without a request.
+	version string
+	list    string // the list this is a page of, or ""
+	dropped bool   // the response was no good, so the next poll asks anew
 }
 
 // Next starts a poll that reads c, which may be nil.
@@ -52,18 +67,59 @@ func (c *Cache) Next() *Cache {
 }
 
 // Seal drops the entries the poll did not visit, such as the checks of a
-// head commit the PR has moved past.
+// head commit the PR has moved past, and marks the rest as reported.
 func (c *Cache) Seal() {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.prev = nil
-	c.mu.Unlock()
+	for url, e := range c.entries {
+		e.unreported = false
+		c.entries[url] = e
+	}
 }
+
+// Keep returns what a failed poll leaves the next one: all it read, and the
+// entries before it that it did not get to but another poll still would.
+func (c *Cache) Keep() *Cache {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entries := make(map[string]entry, len(c.prev)+len(c.entries))
+	for url, e := range c.prev {
+		if !c.anew[e.list] && (c.pending == nil || c.pending[e.list]) {
+			entries[url] = e
+		}
+	}
+	maps.Copy(entries, c.entries)
+	maps.DeleteFunc(entries, func(_ string, e entry) bool { return e.dropped })
+	return &Cache{entries: entries}
+}
+
+// expect says that from here on the poll reads only the given lists.
+func (c *Cache) expect(lists []string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pending = set(lists)
+}
+
+// readAnew says the pages after this one are not the ones the last poll knew.
+func (c *Cache) readAnew(list string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.anew == nil {
+		c.anew = map[string]bool{}
+	}
+	c.anew[list] = true
+}
+
+// drop forgets the response for url, so the next request for it is not
+// conditional.
+func (c *Cache) drop(url string) { c.store(url, entry{dropped: true}) }
 
 func (c *Cache) load(url string) (entry, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if e, ok := c.entries[url]; ok {
-		return e, true
+		return e, !e.dropped
 	}
 	e, ok := c.prev[url]
 	return e, ok
@@ -105,29 +161,118 @@ type Fetcher struct {
 }
 
 // NewFetcher returns a Fetcher whose client follows redirects only within
-// one origin, so a redirect never carries request headers to another host.
-func NewFetcher(timeout time.Duration, now func() time.Time) *Fetcher {
-	return &Fetcher{Now: now, Client: &http.Client{Timeout: timeout, CheckRedirect: sameOrigin}}
+// one origin, so a redirect never carries request headers to another host. The
+// caller's context bounds each request: see WithRequestTimeout.
+func NewFetcher(now func() time.Time) *Fetcher {
+	return &Fetcher{Now: now, Client: &http.Client{CheckRedirect: checkRedirect}}
 }
 
-func sameOrigin(req *http.Request, via []*http.Request) error {
-	if len(via) >= 10 { // net/http's own limit
-		return errors.New("stopped after 10 redirects")
-	}
-	if from := via[0].URL; req.URL.Scheme != from.Scheme || req.URL.Host != from.Host {
+// checkRedirect refuses a redirect to another origin, and one back to a URL
+// this request already visited. A longer chain ends with the request's context.
+// Each hop is a request of its own, so it takes its turn as one.
+func checkRedirect(req *http.Request, via []*http.Request) error {
+	if !sameOrigin(req.URL, via[0].URL) {
 		return fmt.Errorf("refusing a redirect to another origin: %s", redact.URL(req.URL.String()))
+	}
+	next := withoutFragment(req.URL)
+	for _, r := range via {
+		if withoutFragment(r.URL) == next {
+			return fmt.Errorf("refusing a redirect loop back to %s", redact.URL(next))
+		}
+	}
+	if hop, ok := req.Context().Value(hopKey{}).(func(http.Header) error); ok {
+		return hop(req.Response.Header)
 	}
 	return nil
 }
 
+// hopKey holds what to call with the header of each redirect before following it.
+type hopKey struct{}
+
+func sameOrigin(a, b *url.URL) bool { return a.Scheme == b.Scheme && a.Host == b.Host }
+
+// withoutFragment is the URL as a server sees it.
+func withoutFragment(u *url.URL) string {
+	c := *u
+	c.Fragment, c.RawFragment = "", ""
+	return c.String()
+}
+
+type requestTimeoutKey struct{}
+
+// WithRequestTimeout bounds each request made under ctx to d, redirects and
+// body included. It is not a deadline for ctx itself, so a poll of many
+// requests that waits its turn under a shared rate limit still finishes.
+func WithRequestTimeout(ctx context.Context, d time.Duration) context.Context {
+	return context.WithValue(ctx, requestTimeoutKey{}, d)
+}
+
+// requestClock ends a request's context once its timeout has run out.
+type requestClock struct {
+	timer *time.Timer // nil without a timeout
+	left  time.Duration
+	since time.Time
+}
+
+func startRequest(ctx context.Context) (context.Context, *requestClock, context.CancelFunc) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	c := &requestClock{since: time.Now()}
+	if d, ok := ctx.Value(requestTimeoutKey{}).(time.Duration); ok {
+		c.left = d
+		c.timer = time.AfterFunc(d, func() { cancel(context.DeadlineExceeded) })
+	}
+	return ctx, c, func() {
+		if c.timer != nil {
+			c.timer.Stop()
+		}
+		cancel(nil)
+	}
+}
+
+// without runs fn off the clock, for a wait the server has no part in.
+func (c *requestClock) without(fn func() error) error {
+	if c.timer != nil && c.timer.Stop() {
+		c.left -= time.Since(c.since)
+		defer func() {
+			c.since = time.Now()
+			c.timer.Reset(c.left)
+		}()
+	}
+	return fn()
+}
+
+// response is what a GET read. fresh means no committed poll has reported it.
+type response struct {
+	body        []byte
+	fresh       bool
+	notModified bool // the server answered 304
+	link        string
+	header      http.Header
+}
+
 // Get fetches url, sending the cached validators. fresh is false on 304 Not
-// Modified, and body is then the cached body. Errors name url without its
+// Modified, unless no committed poll has reported the cached body, which body then
+// is. Errors name url without its
 // credentials and never quote a credential the request sent.
 func (f *Fetcher) Get(ctx context.Context, cache *Cache, url string, header http.Header) (body []byte, fresh bool, err error) {
+	resp, err := f.fetch(ctx, cache, url, header, nil)
+	return resp.body, resp.fresh, err
+}
+
+// fetch is Get. It calls hop, unless nil, before it follows each redirect, with
+// that redirect's header. The request's timeout does not run during hop.
+func (f *Fetcher) fetch(ctx context.Context, cache *Cache, url string, header http.Header, hop func(http.Header) error) (response, error) {
+	ctx, clock, cancel := startRequest(ctx)
+	defer cancel()
+	if hop != nil {
+		ctx = context.WithValue(ctx, hopKey{}, func(h http.Header) error {
+			return clock.without(func() error { return hop(h) })
+		})
+	}
 	shown := redact.URL(url)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil, false, fmt.Errorf("GET %s: bad request", shown)
+		return response{}, fmt.Errorf("GET %s: bad request", shown)
 	}
 	for k, vs := range header {
 		req.Header[k] = slices.Clone(vs)
@@ -143,29 +288,37 @@ func (f *Fetcher) Get(ctx context.Context, cache *Cache, url string, header http
 	}
 	resp, err := f.Client.Do(req)
 	if err != nil {
-		return nil, false, fmt.Errorf("GET %s: %w", shown, redactErr(unwrapURL(err), url, header))
+		if ctx.Err() != nil {
+			err = context.Cause(ctx)
+		}
+		return response{}, fmt.Errorf("GET %s: %w", shown, redactErr(unwrapURL(err), url, header))
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNotModified && cached && !prev.notFound {
+		prev.link = cmp.Or(strings.Join(resp.Header.Values("Link"), ", "), prev.link)
 		cache.store(url, prev)
-		return prev.body, false, nil
+		return response{body: prev.body, fresh: prev.unreported, notModified: true, link: prev.link, header: resp.Header}, nil
 	}
-	body, err = io.ReadAll(io.LimitReader(resp.Body, MaxBody+1))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxBody+1))
 	if err != nil {
-		return nil, false, fmt.Errorf("GET %s: %w", shown, redactErr(err, url, header))
+		if ctx.Err() != nil {
+			err = context.Cause(ctx)
+		}
+		return response{}, fmt.Errorf("GET %s: %w", shown, redactErr(err, url, header))
 	}
 	if len(body) > MaxBody {
-		return nil, false, fmt.Errorf("GET %s: body exceeds %d bytes", shown, MaxBody)
+		return response{}, fmt.Errorf("GET %s: body exceeds %d bytes", shown, MaxBody)
 	}
 	if until, limited := f.rateLimit(resp, body); limited {
-		return nil, false, &RateLimitError{Until: until}
+		return response{}, &RateLimitError{Until: until}
 	}
 	if resp.StatusCode/100 != 2 {
-		return nil, false, &StatusError{URL: shown, Code: resp.StatusCode, Body: excerpt(body, url, header)}
+		return response{}, &StatusError{URL: shown, Code: resp.StatusCode, Body: excerpt(body, url, header)}
 	}
-	cache.store(url, entry{etag: resp.Header.Get("ETag"), lastModified: resp.Header.Get("Last-Modified"), body: body})
-	return body, true, nil
+	link := strings.Join(resp.Header.Values("Link"), ", ")
+	cache.store(url, entry{etag: resp.Header.Get("ETag"), lastModified: resp.Header.Get("Last-Modified"), link: link, body: body, unreported: true})
+	return response{body: body, fresh: true, link: link, header: resp.Header}, nil
 }
 
 func unwrapURL(err error) error {
@@ -200,81 +353,106 @@ func excerpt(body []byte, url string, header http.Header) string {
 	return strings.TrimSpace(s[:min(len(s), 200)])
 }
 
-// maxRateLimitWait bounds how long an upstream can put off the next poll. Quota
-// windows run up to a day, and asking once a day costs one request, while a
-// reset time in the wrong unit would silence the watch for good.
-const maxRateLimitWait = 24 * time.Hour
+// maxUnix is the last second of the year 9999, the last a JSON timestamp or an
+// HTTP date can carry. A time past it is no time, such as a reset in
+// milliseconds, which would silence the watch for millennia.
+const maxUnix = 253402300799
 
-// rateLimit reads Retry-After and the X-RateLimit-* convention on 403 and
-// 429. A 429, or a 403 whose body speaks of a rate limit, with neither is
-// still a rate limit, with no time given.
+// rateLimit reads Retry-After (RFC 9110) and the X-RateLimit-* convention on
+// 403 and 429, and waits as long as they say. A 429, or a 403 whose body
+// speaks of a rate limit, with no valid time is still a rate limit, with no
+// time given.
 func (f *Fetcher) rateLimit(resp *http.Response, body []byte) (time.Time, bool) {
 	if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusForbidden {
 		return time.Time{}, false
 	}
-	latest := f.Now().Add(maxRateLimitWait)
-	if s := resp.Header.Get("Retry-After"); s != "" {
-		if secs, err := strconv.Atoi(s); err == nil {
-			secs = max(0, min(secs, int(maxRateLimitWait/time.Second)))
-			return f.Now().Add(time.Duration(secs) * time.Second), true
-		}
-		if at, err := http.ParseTime(s); err == nil {
-			if at.After(latest) {
-				at = latest
-			}
-			return at, true
-		}
+	if at, ok := retryAfter(resp.Header.Get("Retry-After"), f.Now()); ok {
+		return at, true
 	}
-	if resp.Header.Get("X-RateLimit-Remaining") == "0" {
-		if reset, err := strconv.ParseInt(resp.Header.Get("X-RateLimit-Reset"), 10, 64); err == nil {
-			return time.Unix(max(0, min(reset, latest.Unix())), 0), true
-		}
+	if at, ok := quotaReset(resp.Header); ok {
+		return at, true
 	}
-	limited := resp.StatusCode == http.StatusTooManyRequests || bytes.Contains(bytes.ToLower(body), []byte("rate limit"))
+	limited := resp.StatusCode == http.StatusTooManyRequests || resp.Header.Get("X-RateLimit-Remaining") == "0" ||
+		bytes.Contains(bytes.ToLower(body), []byte("rate limit"))
 	return time.Time{}, limited
 }
 
-// GetPages fetches every page of a list endpoint by page number, each page
-// conditional on its own validators, and returns the items in order. key
-// names the array in an object page, such as "check_runs", and "" means the
-// page is the array. A full page always means another page is fetched, so a
-// new item on a later page is never hidden behind a 304 on an earlier one.
-// fresh is true if any page changed.
-func (f *Fetcher) GetPages(ctx context.Context, cache *Cache, url string, header http.Header, perPage int, key string) (items []any, fresh bool, err error) {
-	for page := 1; ; page++ {
-		batch, pageFresh, err := f.getPage(ctx, cache, url, header, perPage, page, key)
-		if err != nil {
-			return nil, false, err
+// retryAfter parses a Retry-After value: seconds from now, or an HTTP date.
+func retryAfter(s string, now time.Time) (time.Time, bool) {
+	if secs, err := strconv.ParseUint(s, 10, 63); err == nil {
+		if int64(secs) > maxUnix-now.Unix() {
+			return time.Time{}, false
 		}
-		items = append(items, batch...)
-		fresh = fresh || pageFresh
-		if len(batch) < perPage {
-			return items, fresh, nil
-		}
+		// A time.Duration holds only 292 years.
+		return time.Unix(now.Unix()+int64(secs), int64(now.Nanosecond())).UTC(), true
 	}
+	at, err := http.ParseTime(s)
+	return at, err == nil
 }
 
-func (f *Fetcher) getPage(ctx context.Context, cache *Cache, url string, header http.Header, perPage, page int, key string) (batch []any, fresh bool, err error) {
-	body, fresh, err := f.Get(ctx, cache, pageURL(url, perPage, page), header)
-	if err != nil {
-		return nil, false, err
+// quotaReset is when a spent X-RateLimit-* quota renews.
+func quotaReset(h http.Header) (time.Time, bool) {
+	if h.Get("X-RateLimit-Remaining") != "0" {
+		return time.Time{}, false
 	}
-	var doc any
-	if err := transition.Decode(body, &doc); err != nil {
-		return nil, false, fmt.Errorf("GET %s: %w", redact.URL(url), err)
+	reset, err := strconv.ParseInt(h.Get("X-RateLimit-Reset"), 10, 64)
+	if err != nil || reset < 0 || reset > maxUnix {
+		return time.Time{}, false
 	}
-	list, _ := transition.Lookup(doc, key)
-	batch, ok := list.([]any)
-	if !ok {
-		return nil, false, fmt.Errorf("GET %s: page %d has no list %q", redact.URL(url), page, key)
-	}
-	return batch, fresh, nil
+	return time.Unix(reset, 0).UTC(), true
 }
 
-func pageURL(url string, perPage, page int) string {
-	sep := "?"
-	if strings.Contains(url, "?") {
-		sep = "&"
+// nextLink is the target of the rel="next" link in a Link header (RFC 8288),
+// resolved against base, or nil without one.
+func nextLink(link string, base *url.URL) (*url.URL, error) {
+	for link != "" {
+		_, rest, ok := strings.Cut(link, "<")
+		if !ok {
+			return nil, nil
+		}
+		target, rest, ok := strings.Cut(rest, ">")
+		if !ok {
+			return nil, nil
+		}
+		var params []string
+		params, link = linkParams(rest)
+		for _, param := range params {
+			name, value, _ := strings.Cut(param, "=")
+			if !strings.EqualFold(strings.TrimSpace(name), "rel") {
+				continue
+			}
+			// rel holds one or more relation types.
+			rels := strings.Fields(strings.Trim(strings.TrimSpace(value), `"`))
+			if slices.ContainsFunc(rels, func(rel string) bool { return strings.EqualFold(rel, "next") }) {
+				u, err := base.Parse(target)
+				if err != nil {
+					return nil, errors.New("the next link is no URL") // It may hold credentials.
+				}
+				return u, nil
+			}
+			break // Only the first rel of a link counts.
+		}
 	}
-	return fmt.Sprintf("%s%sper_page=%d&page=%d", url, sep, perPage, page)
+	return nil, nil
+}
+
+// linkParams splits off the parameters of the first link in s. A comma or a
+// semicolon inside a quoted value separates nothing.
+func linkParams(s string) (params []string, rest string) {
+	start, quoted := 0, false
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case quoted && c == '\\':
+			i++
+		case c == '"':
+			quoted = !quoted
+		case !quoted && (c == ';' || c == ','):
+			params = append(params, s[start:i])
+			start = i + 1
+			if c == ',' {
+				return params, s[start:]
+			}
+		}
+	}
+	return append(params, s[start:]), ""
 }

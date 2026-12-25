@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
-	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -25,7 +24,7 @@ import (
 
 var ctx = context.Background()
 
-func fetcher() *Fetcher { return NewFetcher(10*time.Second, time.Now) }
+func fetcher() *Fetcher { return NewFetcher(time.Now) }
 
 func TestPollJSONHonorsETagAndLastModified(t *testing.T) {
 	var hits, conditional atomic.Int32
@@ -57,6 +56,7 @@ func TestPollJSONHonorsETagAndLastModified(t *testing.T) {
 	if want := (transition.Observation{"status": "running", "missing": nil}); !reflect.DeepEqual(obs, want) {
 		t.Fatalf("obs = %v, want %v", obs, want)
 	}
+	cache.Seal()
 	obs, changed, err = PollJSON(ctx, fetcher(), &cache, srv.URL, h, fields)
 	if err != nil || changed || obs != nil || conditional.Load() != 1 {
 		t.Fatalf("second poll: changed=%v obs=%v err=%v conditional=%d", changed, obs, err, conditional.Load())
@@ -136,6 +136,7 @@ func TestGitHubPRProjection(t *testing.T) {
 		t.Errorf("comments = %v, want the issue comment and bob's review body", obs["comments"])
 	}
 
+	cache.Seal()
 	before := srv.NotModified()
 	if _, changed, err = g.PR(ctx, cache, r); err != nil || changed {
 		t.Fatalf("unchanged poll: changed=%v err=%v", changed, err)
@@ -150,25 +151,32 @@ func TestGitHubPRProjection(t *testing.T) {
 	}
 }
 
+// A new item after a last page that is exactly full leaves every page before it
+// unchanged, so each answers 304.
 func TestGitHubPagesPastAFullPage(t *testing.T) {
-	srv := fakegithub.New()
-	defer srv.Close()
-	var list []fakegithub.Comment
-	for i := range perPage {
-		list = append(list, fakegithub.Comment{ID: int64(i), User: "u", Body: "c"})
-	}
-	srv.SetPR("acme/app#1", func(p *fakegithub.PR) { p.HeadSHA = "s"; p.Comments = list })
-	g, cache := githubFor(srv), &Cache{}
-	r, _ := ParseRef("acme/app#1")
-	if _, _, err := g.PR(ctx, cache, r); err != nil {
-		t.Fatal(err)
-	}
-	srv.SetPR("acme/app#1", func(p *fakegithub.PR) {
-		p.Comments = append(p.Comments, fakegithub.Comment{ID: 999, User: "u", Body: "new"})
-	})
-	obs, changed, err := g.PR(ctx, cache, r)
-	if err != nil || !changed || len(obs["comments"].([]any)) != perPage+1 {
-		t.Fatalf("changed=%v err=%v comments=%d, want %d", changed, err, len(obs["comments"].([]any)), perPage+1)
+	for _, pages := range []int{1, 2} {
+		srv := fakegithub.New()
+		defer srv.Close()
+		full := pages * perPage
+		srv.SetPR("acme/app#1", func(p *fakegithub.PR) {
+			p.HeadSHA = "s"
+			for i := range full {
+				p.Comments = append(p.Comments, fakegithub.Comment{ID: int64(i), User: "u", Body: "c"})
+			}
+		})
+		g, cache := githubFor(srv), &Cache{}
+		r, _ := ParseRef("acme/app#1")
+		if _, _, err := g.PR(ctx, cache, r); err != nil {
+			t.Fatal(err)
+		}
+		cache.Seal()
+		srv.SetPR("acme/app#1", func(p *fakegithub.PR) {
+			p.Comments = append(p.Comments, fakegithub.Comment{ID: 999, User: "u", Body: "new"})
+		})
+		obs, changed, err := g.PR(ctx, cache, r)
+		if err != nil || !changed || len(obs["comments"].([]any)) != full+1 {
+			t.Fatalf("%d full pages: changed=%v err=%v comments %v, want %d", pages, changed, err, obs["comments"], full+1)
+		}
 	}
 }
 
@@ -431,7 +439,7 @@ func TestGitHubRateLimitPausesEveryWatch(t *testing.T) {
 	}))
 	defer srv.Close()
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	g := &GitHub{BaseURL: srv.URL, Fetcher: NewFetcher(time.Second, func() time.Time { return now }), Token: &Token{token: "t"}}
+	g := &GitHub{BaseURL: srv.URL, Fetcher: NewFetcher(func() time.Time { return now }), Token: &Token{token: "t"}}
 
 	_, _, err := g.PR(ctx, &Cache{}, Ref{Owner: "a", Repo: "b", Number: 1})
 	var rl *RateLimitError
@@ -449,39 +457,17 @@ func TestGitHubRateLimitPausesEveryWatch(t *testing.T) {
 	}
 }
 
-func TestTokenRetriesAMiss(t *testing.T) {
+func TestTokenNeverCachesAMiss(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	t.Setenv("GITHUB_TOKEN", "")
 	t.Setenv("GH_TOKEN", "")
-	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	tok := Token{Now: func() time.Time { return now }}
+	var tok Token
 	if got := tok.Get(ctx); got != "" {
 		t.Fatalf("token = %q", got)
 	}
 	t.Setenv("GITHUB_TOKEN", "late")
-	if got := tok.Get(ctx); got != "" {
-		t.Fatal("a miss was retried at once, so every poll would run gh")
-	}
-	now = now.Add(tokenRetry)
 	if got := tok.Get(ctx); got != "late" {
-		t.Fatalf("after the retry delay: token = %q, want the token set after the first miss", got)
-	}
-}
-
-func TestTokenCancelDoesNotBackoff(t *testing.T) {
-	t.Setenv("PATH", t.TempDir())
-	t.Setenv("GITHUB_TOKEN", "")
-	t.Setenv("GH_TOKEN", "")
-	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	tok := Token{Now: func() time.Time { return now }}
-	cctx, cancel := context.WithCancel(ctx)
-	cancel()
-	if got := tok.Get(cctx); got != "" {
-		t.Fatalf("token = %q", got)
-	}
-	t.Setenv("GITHUB_TOKEN", "recovered")
-	if got := tok.Get(ctx); got != "recovered" {
-		t.Fatalf("after a cancelled miss: token = %q, want immediate retry without backoff", got)
+		t.Fatalf("token = %q, want the one set after the miss", got)
 	}
 }
 
@@ -593,7 +579,7 @@ func TestGitHubRepoProjection(t *testing.T) {
 	g, cache := githubFor(srv), (*Cache)(nil).Next()
 	r, _ := ParseRepo("acme/app")
 
-	obs, cur, changed, err := g.Repo(ctx, cache, RepoCursor{}, r)
+	obs, cur, changed, err := g.Repo(ctx, cache, RepoCursor{}, r, nil)
 	if err != nil || !changed {
 		t.Fatalf("first poll: changed=%v err=%v", changed, err)
 	}
@@ -618,42 +604,11 @@ func TestGitHubRepoProjection(t *testing.T) {
 	}
 
 	requests, full := srv.Requests(""), srv.FullResponses()
-	if _, _, changed, err = g.Repo(ctx, cache.Next(), cur, r); err != nil || changed {
+	if _, _, changed, err = g.Repo(ctx, cache.Next(), cur, r, nil); err != nil || changed {
 		t.Fatalf("unchanged poll: changed=%v err=%v", changed, err)
 	}
 	if sent, bodies := srv.Requests("")-requests, srv.FullResponses()-full; sent == 0 || bodies != 0 {
 		t.Fatalf("unchanged poll sent %d requests and got %d full responses, want every request answered 304", sent, bodies)
-	}
-}
-
-// Reviews are read per pull request, so a poll reads them only for the 25
-// most recently updated open pull requests, and none without any.
-func TestRepoReadsReviewsOfTheMostRecentlyUpdatedPRs(t *testing.T) {
-	srv := fakegithub.New()
-	defer srv.Close()
-	srv.SetRepo("acme/app", func(*fakegithub.Repo) {})
-	g, r := githubFor(srv), Ref{Owner: "acme", Repo: "app"}
-	if _, _, _, err := g.Repo(ctx, &Cache{}, RepoCursor{}, r); err != nil || srv.Requests("/reviews") != 0 {
-		t.Fatalf("a repository without pull requests sent %d review requests (err %v)", srv.Requests("/reviews"), err)
-	}
-	for n := 1; n <= 30; n++ {
-		srv.SetPR(fmt.Sprintf("acme/app#%d", n), func(p *fakegithub.PR) {
-			p.HeadSHA = "s"
-			p.Reviews = []fakegithub.Comment{{ID: int64(n), User: "rev", State: "APPROVED"}}
-		})
-	}
-	srv.SetPR("acme/app#3", func(*fakegithub.PR) {})
-	obs, _, _, err := g.Repo(ctx, &Cache{}, RepoCursor{}, r)
-	if err != nil || srv.Requests("/reviews") != reviewedPRs {
-		t.Fatalf("30 open pull requests: %d review requests, want %d (err %v)", srv.Requests("/reviews"), reviewedPRs, err)
-	}
-	var read []int64
-	for _, rv := range obs["reviews"].([]any) {
-		read = append(read, num(rv, "pr"))
-	}
-	slices.Sort(read)
-	if got := fmt.Sprint(read); got != "[3 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30]" {
-		t.Fatalf("reviews read on %s, want #3, just updated, and #7 to #30", got)
 	}
 }
 
@@ -664,14 +619,14 @@ func TestRepoWithActionsDisabledHasNoWorkflows(t *testing.T) {
 	defer srv.Close()
 	srv.SetRepo("acme/app", func(r *fakegithub.Repo) { r.ActionsDisabled = true })
 	srv.SetIssue("acme/app#1", func(i *fakegithub.Issue) { i.Title = "hi" })
-	obs, _, changed, err := githubFor(srv).Repo(ctx, &Cache{}, RepoCursor{}, Ref{Owner: "acme", Repo: "app"})
+	obs, _, changed, err := githubFor(srv).Repo(ctx, &Cache{}, RepoCursor{}, Ref{Owner: "acme", Repo: "app"}, nil)
 	if err != nil || !changed || transition.String(obs["workflows"]) != "{}" || transition.String(obs["issues"]) == "{}" {
 		t.Fatalf("Actions disabled: workflows %v, issues %v, changed=%v, err %v", obs["workflows"], obs["issues"], changed, err)
 	}
 	if n := srv.Requests("/actions/"); n != 1 {
 		t.Fatalf("Actions disabled: a poll sent %d Actions requests, want 1", n)
 	}
-	if _, _, _, err := githubFor(srv).Repo(ctx, &Cache{}, RepoCursor{}, Ref{Owner: "acme", Repo: "gone"}); err == nil || !strings.Contains(err.Error(), "404") {
+	if _, _, _, err := githubFor(srv).Repo(ctx, &Cache{}, RepoCursor{}, Ref{Owner: "acme", Repo: "gone"}, nil); err == nil || !strings.Contains(err.Error(), "404") {
 		t.Fatalf("a missing repository: err = %v, want its 404", err)
 	}
 }
@@ -694,7 +649,7 @@ func TestRepoReadsCommentsBackToTheLastPoll(t *testing.T) {
 	poll := func(c *Cache) (transition.Observation, int) {
 		t.Helper()
 		before := srv.Requests("/issues/comments")
-		obs, next, _, err := g.Repo(ctx, c, cur, r)
+		obs, next, _, err := g.Repo(ctx, c, cur, r, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -731,7 +686,7 @@ func TestFailedRepoPollLeavesTheCacheAlone(t *testing.T) {
 	g, r := githubFor(srv), Ref{Owner: "acme", Repo: "app"}
 	committed := (*Cache)(nil).Next()
 	cur, err := func() (RepoCursor, error) {
-		_, c, _, err := g.Repo(ctx, committed, RepoCursor{}, r)
+		_, c, _, err := g.Repo(ctx, committed, RepoCursor{}, r, nil)
 		return c, err
 	}()
 	if err != nil {
@@ -741,11 +696,11 @@ func TestFailedRepoPollLeavesTheCacheAlone(t *testing.T) {
 
 	srv.SetIssue("acme/app#1", func(i *fakegithub.Issue) { i.Title = "new" })
 	srv.Fail("/pulls/comments")
-	if _, _, _, err := g.Repo(ctx, committed.Next(), cur, r); err == nil {
+	if _, _, _, err := g.Repo(ctx, committed.Next(), cur, r, nil); err == nil {
 		t.Fatal("poll with a failing review comments request succeeded")
 	}
 	srv.Fail("")
-	obs, _, changed, err := g.Repo(ctx, committed.Next(), cur, r)
+	obs, _, changed, err := g.Repo(ctx, committed.Next(), cur, r, nil)
 	if err != nil || !changed || transition.String(obs["issues"]) != `{"#1":{"author":"","labels":[],"title":"new"}}` {
 		t.Fatalf("after a failed poll: changed=%v issues %v err=%v, want the new issue", changed, obs["issues"], err)
 	}
@@ -786,7 +741,7 @@ func TestRepoWithActionsDisabledStabilizesAndDetectsTransition(t *testing.T) {
 
 	// First poll with Actions enabled.
 	c := (*Cache)(nil).Next()
-	_, cur, changed, err := g.Repo(ctx, c, RepoCursor{}, r)
+	_, cur, changed, err := g.Repo(ctx, c, RepoCursor{}, r, nil)
 	if err != nil || !changed {
 		t.Fatalf("enabled poll: changed=%v err=%v", changed, err)
 	}
@@ -795,7 +750,7 @@ func TestRepoWithActionsDisabledStabilizesAndDetectsTransition(t *testing.T) {
 	// Disable Actions -> transition must be fresh so workflows clear.
 	srv.SetRepo("acme/app", func(r *fakegithub.Repo) { r.ActionsDisabled = true })
 	c = c.Next()
-	obs, cur, changed, err := g.Repo(ctx, c, cur, r)
+	obs, cur, changed, err := g.Repo(ctx, c, cur, r, nil)
 	if err != nil || !changed || transition.String(obs["workflows"]) != "{}" {
 		t.Fatalf("enabled->disabled poll: changed=%v workflows=%v err=%v", changed, obs["workflows"], err)
 	}
@@ -803,7 +758,7 @@ func TestRepoWithActionsDisabledStabilizesAndDetectsTransition(t *testing.T) {
 
 	// Subsequent poll while still disabled must report changed=false.
 	c = c.Next()
-	if _, cur, changed, err = g.Repo(ctx, c, cur, r); err != nil || changed {
+	if _, cur, changed, err = g.Repo(ctx, c, cur, r, nil); err != nil || changed {
 		t.Fatalf("steady disabled poll: changed=%v err=%v, want changed=false", changed, err)
 	}
 	c.Seal()
@@ -811,7 +766,7 @@ func TestRepoWithActionsDisabledStabilizesAndDetectsTransition(t *testing.T) {
 	// Non-404 errors (e.g. 502) on /actions/runs must fail the poll, not be swallowed.
 	srv.Fail("/actions/runs")
 	before := srv.Requests("/actions/runs")
-	if _, _, _, err := g.Repo(ctx, c.Next(), cur, r); err == nil {
+	if _, _, _, err := g.Repo(ctx, c.Next(), cur, r, nil); err == nil {
 		t.Fatal("502 on /actions/runs succeeded")
 	}
 	if got := srv.Requests("/actions/runs") - before; got != 1 {
@@ -819,7 +774,7 @@ func TestRepoWithActionsDisabledStabilizesAndDetectsTransition(t *testing.T) {
 	}
 }
 
-func TestOptionalListPage2NotFoundFailsAndPreservesPage1Cache(t *testing.T) {
+func TestOptionalListPage2NotFoundFailsAndReadsPage1Again(t *testing.T) {
 	page1Body := `{"workflow_runs":[` + strings.TrimSuffix(strings.Repeat(`{"id":1},`, perPage), ",") + `]}`
 	page2Status := http.StatusNotFound
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -853,9 +808,10 @@ func TestOptionalListPage2NotFoundFailsAndPreservesPage1Cache(t *testing.T) {
 	if items != nil {
 		t.Fatalf("page 2 404: items = %v, want nil", items)
 	}
-	p1, ok := c.load(pageURL(u, perPage, 1))
-	if !ok || p1.notFound || p1.etag != `"p1"` {
-		t.Fatalf("page 1 cache entry = %+v (ok=%v), want preserved ETag \"p1\" and notFound=false", p1, ok)
+	// Page 1 may have linked to a page that never was, so the next poll reads it
+	// again, and never takes the list for missing.
+	if p1, ok := c.Keep().load(pageURL(u, perPage, 1)); ok {
+		t.Fatalf("page 1 cache entry = %+v, want none", p1)
 	}
 
 	// When page 2 succeeds, both pages are returned.
@@ -923,24 +879,24 @@ func TestRepoParallelFetchBoundedConcurrencyAndDeterminism(t *testing.T) {
 	g := &GitHub{BaseURL: proxy.URL, Fetcher: fetcher(), Token: &Token{token: "test"}}
 	r := Ref{Owner: "acme", Repo: "app"}
 
-	// First run: prove bounded concurrency (peak in [2, repoConcurrency]).
+	// First run: prove the review fetches overlap.
 	c1 := (*Cache)(nil).Next()
-	obs1, cur1, changed, err := g.Repo(ctx, c1, RepoCursor{}, r)
+	obs1, cur1, changed, err := g.Repo(ctx, c1, RepoCursor{}, r, nil)
 	if err != nil || !changed {
 		t.Fatalf("first parallel poll: changed=%v err=%v", changed, err)
 	}
 	c1.Seal()
 
 	peak := maxInFlight.Load()
-	if peak < 2 || peak > repoConcurrency {
-		t.Fatalf("peak in-flight requests = %d, want in [2, %d]", peak, repoConcurrency)
+	if peak < 2 {
+		t.Fatalf("peak in-flight requests = %d, want them to overlap", peak)
 	}
 
 	// Repeat cold polls and verify identical deterministic observation and cursor.
 	wantObs := transition.String(obs1)
 	wantCur, _ := json.Marshal(cur1)
 	for i := range 3 {
-		obs, cur, _, err := g.Repo(ctx, (*Cache)(nil).Next(), RepoCursor{}, r)
+		obs, cur, _, err := g.Repo(ctx, (*Cache)(nil).Next(), RepoCursor{}, r, nil)
 		if err != nil {
 			t.Fatalf("repeat %d: %v", i, err)
 		}
@@ -954,37 +910,38 @@ func TestRepoParallelFetchBoundedConcurrencyAndDeterminism(t *testing.T) {
 	}
 
 	// Warm 304 fast path with sealed cache still returns changed=false.
-	if _, _, changed, err := g.Repo(ctx, c1.Next(), cur1, r); err != nil || changed {
+	if _, _, changed, err := g.Repo(ctx, c1.Next(), cur1, r, nil); err != nil || changed {
 		t.Fatalf("warm parallel poll: changed=%v err=%v, want changed=false", changed, err)
 	}
 }
 
-// When one concurrent per-PR request hits a GitHub rate limit, sibling
-// goroutines stop cleanly, remaining PRs are not fetched, the RateLimitError
-// propagates (not context.Canceled), and concurrent hits share one strike.
+// When one concurrent per-PR request hits a GitHub rate limit, remaining PRs are
+// not fetched, the ones GitHub already has finish, the RateLimitError propagates
+// (not context.Canceled), and concurrent hits share one strike.
 func TestRepoParallelRateLimitShortCircuits(t *testing.T) {
 	gh := fakegithub.New()
 	defer gh.Close()
 	gh.SetRepo("acme/app", func(*fakegithub.Repo) {})
-	for n := 1; n <= 25; n++ {
+	for n := 1; n <= 3*maxConcurrent; n++ {
 		gh.SetPR(fmt.Sprintf("acme/app#%d", n), func(p *fakegithub.PR) {
 			p.Title, p.User, p.HeadSHA = fmt.Sprintf("pr %d", n), "alice", "s"
 		})
 	}
 
-	var reviewHits atomic.Int32
+	var reviewHits, abandoned atomic.Int32
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.Contains(r.URL.Path, "/reviews") {
+		if strings.Contains(r.URL.Path, "/pulls/") && !strings.HasSuffix(r.URL.Path, "/pulls/comments") {
 			hit := reviewHits.Add(1)
 			if hit <= 2 {
 				w.WriteHeader(http.StatusForbidden)
 				w.Write([]byte(`{"message":"You have exceeded a secondary rate limit."}`))
 				return
 			}
-			// Slow sibling request that should observe cancellation.
+			// A slow sibling request GitHub already counts.
 			select {
-			case <-time.After(2 * time.Second):
+			case <-time.After(200 * time.Millisecond):
 			case <-r.Context().Done():
+				abandoned.Add(1)
 				return
 			}
 		}
@@ -1004,12 +961,10 @@ func TestRepoParallelRateLimitShortCircuits(t *testing.T) {
 	defer proxy.Close()
 
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	g := &GitHub{BaseURL: proxy.URL, Fetcher: NewFetcher(5*time.Second, func() time.Time { return now }), Token: &Token{token: "test"}}
+	g := &GitHub{BaseURL: proxy.URL, Fetcher: NewFetcher(func() time.Time { return now }), Token: &Token{token: "test"}}
 	r := Ref{Owner: "acme", Repo: "app"}
 
-	start := time.Now()
-	_, _, _, err := g.Repo(ctx, (*Cache)(nil).Next(), RepoCursor{}, r)
-	elapsed := time.Since(start)
+	_, _, _, err := g.Repo(ctx, (*Cache)(nil).Next(), RepoCursor{}, r, nil)
 
 	var rl *RateLimitError
 	if !errors.As(err, &rl) {
@@ -1019,11 +974,11 @@ func TestRepoParallelRateLimitShortCircuits(t *testing.T) {
 	if !rl.Until.Equal(now.Add(time.Minute)) {
 		t.Fatalf("rate limit until = %v, want %v (single strike)", rl.Until, now.Add(time.Minute))
 	}
-	if got := reviewHits.Load(); got > repoConcurrency+2 {
-		t.Fatalf("dispatched %d review requests after rate limit, expected short-circuiting well below 25", got)
+	if got := reviewHits.Load(); got > maxConcurrent+2 {
+		t.Fatalf("dispatched %d per-PR requests after rate limit, want at most the ones in flight", got)
 	}
-	if elapsed > time.Second {
-		t.Fatalf("short-circuit took %v, siblings did not cancel promptly", elapsed)
+	if got := abandoned.Load(); got != 0 {
+		t.Fatalf("abandoned %d requests GitHub had already counted", got)
 	}
 }
 
@@ -1047,7 +1002,7 @@ func TestRepoCursorLosslessAcrossColdRestart(t *testing.T) {
 	}
 	g, r := githubFor(srv), Ref{Owner: "acme", Repo: "app"}
 
-	_, cur, _, err := g.Repo(ctx, (*Cache)(nil).Next(), RepoCursor{}, r)
+	_, cur, _, err := g.Repo(ctx, (*Cache)(nil).Next(), RepoCursor{}, r, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1061,7 +1016,7 @@ func TestRepoCursorLosslessAcrossColdRestart(t *testing.T) {
 	if err := json.Unmarshal(encoded, &restored); err != nil {
 		t.Fatal(err)
 	}
-	obs, cur, _, err := g.Repo(ctx, (*Cache)(nil).Next(), restored, r)
+	obs, cur, _, err := g.Repo(ctx, (*Cache)(nil).Next(), restored, r, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1069,7 +1024,7 @@ func TestRepoCursorLosslessAcrossColdRestart(t *testing.T) {
 		t.Fatalf("quiet cold restart emitted %d stale reviews, want 0", len(got))
 	}
 
-	// Edit a review body on an in-window PR (#46) AND add a new review on #45
+	// Edit a review body on #46 AND add a new review on #45
 	// at the exact same timestamp as #45's newest existing review (4504).
 	srv.SetPR("acme/app#46", func(p *fakegithub.PR) {
 		p.Reviews[1].Body = "actually please fix the typo"
@@ -1085,7 +1040,7 @@ func TestRepoCursorLosslessAcrossColdRestart(t *testing.T) {
 	if err := json.Unmarshal(encoded, &restored); err != nil {
 		t.Fatal(err)
 	}
-	obs, _, _, err = g.Repo(ctx, (*Cache)(nil).Next(), restored, r)
+	obs, _, _, err = g.Repo(ctx, (*Cache)(nil).Next(), restored, r, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1121,7 +1076,7 @@ func TestRepoCancelledContextReturnsError(t *testing.T) {
 	t.Run("pre-cancelled", func(t *testing.T) {
 		cctx, cancel := context.WithCancel(ctx)
 		cancel()
-		obs, cur, changed, err := githubFor(gh).Repo(cctx, (*Cache)(nil).Next(), RepoCursor{}, r)
+		obs, cur, changed, err := githubFor(gh).Repo(cctx, (*Cache)(nil).Next(), RepoCursor{}, r, nil)
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("err = %v, want context.Canceled", err)
 		}
@@ -1154,7 +1109,7 @@ func TestRepoCancelledContextReturnsError(t *testing.T) {
 		defer proxy.Close()
 
 		g := &GitHub{BaseURL: proxy.URL, Fetcher: fetcher(), Token: &Token{token: "test"}}
-		obs, cur, changed, err := g.Repo(cctx, (*Cache)(nil).Next(), RepoCursor{}, r)
+		obs, cur, changed, err := g.Repo(cctx, (*Cache)(nil).Next(), RepoCursor{}, r, nil)
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("err = %v, want context.Canceled", err)
 		}
@@ -1195,7 +1150,7 @@ func TestTokenResetIfAndRefresh(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	t.Setenv("GH_TOKEN", "")
 	t.Setenv("GITHUB_TOKEN", "tok-1")
-	tok := &Token{Now: time.Now}
+	tok := &Token{}
 	if got := tok.Get(ctx); got != "tok-1" {
 		t.Fatalf("initial token = %q, want tok-1", got)
 	}
@@ -1292,8 +1247,8 @@ func TestPRParallelFetchBoundedConcurrencyAndDeterminism(t *testing.T) {
 	c1.Seal()
 
 	peak := maxInFlight.Load()
-	if peak < 2 || peak > repoConcurrency {
-		t.Fatalf("PR poll peak in-flight requests = %d, want in [2, %d]", peak, repoConcurrency)
+	if peak < 2 || peak > 6 {
+		t.Fatalf("PR poll peak in-flight requests = %d, want its 6 endpoints to overlap", peak)
 	}
 
 	// Comments must stay in deterministic order: issue comments, review comments, review bodies.
@@ -1392,7 +1347,7 @@ func TestRepoCommentNumberAndAuthorPreservation(t *testing.T) {
 	r := Ref{Owner: "acme", Repo: "app"}
 
 	c := (*Cache)(nil).Next()
-	obs, cur, changed, err := g.Repo(ctx, c, RepoCursor{}, r)
+	obs, cur, changed, err := g.Repo(ctx, c, RepoCursor{}, r, nil)
 	if err != nil || !changed {
 		t.Fatalf("first poll: changed=%v err=%v", changed, err)
 	}
@@ -1410,7 +1365,7 @@ func TestRepoCommentNumberAndAuthorPreservation(t *testing.T) {
 
 	// Verify no extra HTTP endpoints were added and warm poll hits 304 cleanly.
 	firstHits := hits.Load()
-	if _, _, changed, err := g.Repo(ctx, c.Next(), cur, r); err != nil || changed {
+	if _, _, changed, err := g.Repo(ctx, c.Next(), cur, r, nil); err != nil || changed {
 		t.Fatalf("second poll: changed=%v err=%v, want changed=false", changed, err)
 	}
 	if secondHits := hits.Load() - firstHits; secondHits != firstHits {

@@ -1,0 +1,30 @@
+name: setup-go
+description: Install Go and restore the module cache and one build cache per flavor
+
+# setup-go's own cache has one key for every job, so the first job to save it
+# decides its contents and the others recompile their dependencies on every run.
+
+inputs:
+  flavor:
+    description: Names the build cache. Jobs that compile with different flags, targets or packages need different flavors.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - id: go
+      uses: actions/setup-go@v7
+      with:
+        go-version-file: go.mod
+        cache: false
+    - uses: actions/cache@v6
+      with:
+        path: ${{ steps.go.outputs.GOMODCACHE }}
+        key: gomod-${{ runner.os }}-${{ hashFiles('go.sum') }}
+    # Nearly all compile time is in the dependencies and the standard library,
+    # so the key leaves out the commit and a hit has nothing to upload.
+    - uses: actions/cache@v6
+      with:
+        path: ${{ steps.go.outputs.GOCACHE }}
+        key: gobuild-${{ runner.os }}-${{ runner.arch }}-go${{ steps.go.outputs.go-version }}-${{ inputs.flavor }}-${{ hashFiles('go.sum') }}
+        restore-keys: gobuild-${{ runner.os }}-${{ runner.arch }}-go${{ steps.go.outputs.go-version }}-${{ inputs.flavor }}-

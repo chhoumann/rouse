@@ -195,7 +195,7 @@ func (r *watchTrace) open() {
 	r.store, err = store.Open(r.path)
 	must(r.t, err)
 	r.store.SetNow(r.now)
-	dest, err := target.New("bot", target.Config{Type: "webhook", URL: r.target.URL, Coalesce: r.coalesce, MaxAttempts: watchMaxAttempts})
+	dest, err := target.New("bot", target.Config{Type: "webhook", URL: r.target.URL, Coalesce: r.coalesce, DeliveryConfig: target.DeliveryConfig{MaxAttempts: watchMaxAttempts}})
 	must(r.t, err)
 	r.worker = &outbox.Worker{
 		Store: r.store, Targets: map[string]*target.Target{"bot": dest}, Now: r.now, Log: slog.New(slog.DiscardHandler),
@@ -393,9 +393,9 @@ func (r *watchTrace) recordByHand() {
 	case "accepted":
 		must(r.t, r.store.Delivered(r.t.Context(), r.byHand, r.now()))
 	case "rejected":
-		must(r.t, r.store.Failed(r.t.Context(), r.byHand, r.now(), 0, "rejected"))
+		must(r.t, r.store.Failed(r.t.Context(), r.byHand, r.now(), 0, time.Time{}, "rejected"))
 	default:
-		must(r.t, r.store.Failed(r.t.Context(), r.byHand, r.now(), watchMaxAttempts, "refused"))
+		must(r.t, r.store.Failed(r.t.Context(), r.byHand, r.now(), watchMaxAttempts, time.Time{}, "refused"))
 	}
 	r.byHand = nil
 	r.step("record")

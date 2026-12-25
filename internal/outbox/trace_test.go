@@ -147,7 +147,7 @@ func (r *spanRig) want(want ...string) {
 }
 
 func TestSpansOfRetriesAndDeath(t *testing.T) {
-	r := newSpanRig(t, target.Config{MaxAttempts: 3, Timeout: "1s"})
+	r := newSpanRig(t, target.Config{DeliveryConfig: target.DeliveryConfig{MaxAttempts: 3, Timeout: "1s"}})
 	r.enqueue(1, "bot")
 	r.now = r.now.Add(time.Second)
 	r.setAnswer(http.StatusServiceUnavailable)
@@ -177,7 +177,7 @@ func TestSpansOfRetriesAndDeath(t *testing.T) {
 // A coalesced delivery belongs to its newest wake. Each earlier one ends its own
 // trace in the queue once, however often the group was tried.
 func TestSpansOfACoalescedBacklog(t *testing.T) {
-	r := newSpanRig(t, target.Config{Coalesce: true, MaxAttempts: 2})
+	r := newSpanRig(t, target.Config{Coalesce: true, DeliveryConfig: target.DeliveryConfig{MaxAttempts: 2}})
 	r.enqueue(1, "bot")
 	r.now = r.now.Add(time.Second)
 	r.enqueue(2, "bot")
@@ -197,7 +197,7 @@ func TestSpansOfACoalescedBacklog(t *testing.T) {
 }
 
 func TestSpanOfADeliveryCutShort(t *testing.T) {
-	r := newSpanRig(t, target.Config{MaxAttempts: 1})
+	r := newSpanRig(t, target.Config{DeliveryConfig: target.DeliveryConfig{MaxAttempts: 1}})
 	r.enqueue(1, "bot")
 	r.setAnswer(0)
 	cctx, cancel := context.WithCancel(ctx)

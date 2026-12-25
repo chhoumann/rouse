@@ -90,7 +90,7 @@ func TestNoAnswerLeavesNoHTTPStatus(t *testing.T) {
 		<-r.Context().Done()
 	}))
 	defer srv.Close()
-	tg, err := New("bot", Config{Type: "webhook", URL: srv.URL, Timeout: "50ms"})
+	tg, err := New("bot", Config{Type: "webhook", URL: srv.URL, DeliveryConfig: DeliveryConfig{Timeout: "50ms"}})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"text/template"
 	"text/template/parse"
 	"time"
@@ -57,13 +58,10 @@ type Config struct {
 	Secret          string            `json:"secret"`
 	SecretEnv       string            `json:"secret_env"`
 	SignatureHeader string            `json:"signature_header"`
-	// Timeout bounds one delivery. Default 30s.
-	Timeout string `json:"timeout"`
+	DeliveryConfig
 	// Coalesce folds a backlog for one subject into a single delivery of the
 	// latest state.
 	Coalesce bool `json:"coalesce"`
-	// MaxAttempts before a wake is marked dead. Default 300.
-	MaxAttempts int `json:"max_attempts"`
 	// PermanentExitCodes are the exit codes with which an exec command says that
 	// no later attempt can succeed. The wake is marked dead at once.
 	PermanentExitCodes []int `json:"permanent_exit_codes"`
@@ -96,21 +94,6 @@ type WebhookSpec struct {
 	ExpireBody      json.RawMessage   `json:"expire_body,omitempty"`
 }
 
-const (
-	DefaultTimeout = 30 * time.Second
-	// DefaultMaxAttempts has to outlast a receiver that is off overnight, such as
-	// a sleeping laptop. At the outbox's 5 minute backoff cap, which jitter cuts
-	// to 3m45s on average, 300 attempts span about 18 hours.
-	DefaultMaxAttempts = 300
-	// maxSecretFileBytes matches standard HTTP header limits so a misconfigured
-	// file: secret ref cannot pull an unbounded file into memory.
-	maxSecretFileBytes = 64 << 10
-	// maxErrorBody bounds the error response a delivery reads to quote from:
-	// room for the longest secret a receiver can echo. A longer body is not
-	// quoted, since redaction cannot see a secret the limit cut in two.
-	maxErrorBody = maxSecretFileBytes
-)
-
 // Envelope is what a target receives: the latest transition plus any earlier
 // ones coalesced into this delivery.
 type Envelope struct {
@@ -135,6 +118,8 @@ type Hop struct {
 	Trace trace.Context
 	// HTTPStatus is set to the status a webhook answers with.
 	HTTPStatus int
+	// RetryAfter is set when a webhook refuses a wake and says when to try again.
+	RetryAfter *RetryAfter
 	// ExitCode is set to the code a command fails with, or -1 if a signal ended it.
 	ExitCode int
 }
@@ -173,13 +158,12 @@ type Earlier struct {
 }
 
 type Target struct {
-	Name        string
-	Coalesce    bool
-	MaxAttempts int
-	Timeout     time.Duration
-	argv        []*template.Template
-	webhook     *webhookTargetState
-	deliver     func(ctx context.Context, payload []byte, env Envelope) error
+	Name     string
+	Coalesce bool
+	Delivery
+	argv    []*template.Template
+	webhook *webhookTargetState
+	deliver func(ctx context.Context, payload []byte, env Envelope) error
 }
 
 // IsWebhook reports whether this target is a webhook target.
@@ -192,20 +176,11 @@ func (t *Target) HasURLPrefix() bool {
 }
 
 func New(name string, cfg Config) (*Target, error) {
-	t := &Target{Name: name, Coalesce: cfg.Coalesce, MaxAttempts: cfg.MaxAttempts, Timeout: DefaultTimeout}
-	if t.MaxAttempts == 0 {
-		t.MaxAttempts = DefaultMaxAttempts
+	delivery, err := NewDelivery(cfg.DeliveryConfig)
+	if err != nil {
+		return nil, err
 	}
-	if t.MaxAttempts < 0 {
-		return nil, errors.New("max_attempts must be positive")
-	}
-	if cfg.Timeout != "" {
-		d, err := time.ParseDuration(cfg.Timeout)
-		if err != nil || d <= 0 {
-			return nil, fmt.Errorf("timeout: want a positive duration, got %q", cfg.Timeout)
-		}
-		t.Timeout = d
-	}
+	t := &Target{Name: name, Coalesce: cfg.Coalesce, Delivery: delivery}
 	if cfg.Type != "exec" && len(cfg.PermanentExitCodes)+len(cfg.UnwatchExitCodes) > 0 {
 		return nil, errors.New("permanent_exit_codes and unwatch_exit_codes need type exec")
 	}
@@ -214,7 +189,6 @@ func New(name string, cfg Config) (*Target, error) {
 			return nil, fmt.Errorf("permanent_exit_codes and unwatch_exit_codes: want codes from 1 to 255, got %d", code)
 		}
 	}
-	var err error
 	switch cfg.Type {
 	case "exec":
 		t.deliver, t.argv, err = execTarget(name, cfg)
@@ -335,7 +309,7 @@ func (t *Target) Deliver(ctx context.Context, env Envelope) error {
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, t.Timeout)
+	ctx, cancel := t.WithTimeout(ctx)
 	defer cancel()
 	return t.deliver(ctx, payload, env)
 }
@@ -479,11 +453,11 @@ func execTarget(name string, cfg Config) (func(context.Context, []byte, Envelope
 		argv[i] = tmpl
 		errorArgv[i] = clone
 	}
-	deliver := func(ctx context.Context, payload []byte, env Envelope) error {
+	render := func(env Envelope) ([]string, error) {
 		lenientState := env.Kind == transition.Error || env.Kind == transition.Expired
 		if lenientState {
 			if err := validateArgs(name, argv, env.Args); err != nil {
-				return err
+				return nil, err
 			}
 		}
 		args := make([]string, len(argv))
@@ -491,16 +465,21 @@ func execTarget(name string, cfg Config) (func(context.Context, []byte, Envelope
 			var b strings.Builder
 			if lenientState {
 				if err := errorArgv[i].Execute(&b, errorRenderEnvelope(env, tmpl.Tree.Root)); err != nil {
-					return fmt.Errorf("command[%d]: %w", i, err)
+					return nil, fmt.Errorf("command[%d]: %w", i, err)
 				}
 			} else if err := tmpl.Execute(&b, env); err != nil {
-				return fmt.Errorf("command[%d]: %w", i, err)
+				return nil, fmt.Errorf("command[%d]: %w", i, err)
 			}
 			args[i] = noNUL(b.String())
 		}
+		return args, nil
+	}
+	deliver := func(ctx context.Context, payload []byte, env Envelope) error {
+		args, err := render(env)
+		if err != nil {
+			return &PermanentError{Err: err} // The same wake renders the same way each time.
+		}
 		cmd := exec.CommandContext(ctx, args[0], args[1:]...)
-		// One line per wake, so a command that appends stdin to a file writes JSONL.
-		cmd.Stdin = bytes.NewReader(append(payload[:len(payload):len(payload)], '\n'))
 		// A tracestate rouse inherited belongs to another trace.
 		cmd.Env = slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, "TRACESTATE=") })
 		cmd.Env = append(cmd.Env, envVars(env)...)
@@ -508,14 +487,16 @@ func execTarget(name string, cfg Config) (func(context.Context, []byte, Envelope
 			cmd.Env = append(cmd.Env, "TRACEPARENT="+tp)
 		}
 		var out tailWriter
-		cmd.Stdout, cmd.Stderr = &out, &out
-		// After a timeout kill, stop waiting on pipes a grandchild still holds.
-		cmd.WaitDelay = time.Second
-		err := cmd.Run()
+		// One line per wake, so a command that appends stdin to a file writes JSONL.
+		err = runCommand(cmd, append(payload[:len(payload):len(payload)], '\n'), &out)
 		if err == nil {
 			return nil
 		}
-		failed := fmt.Errorf("%s: %w: %s", args[0], err, out.String())
+		room := MaxDiagnostic - len(args[0]) - len(err.Error()) - len(": : ")
+		failed := fmt.Errorf("%s: %w: %s", args[0], err, out.tail(room))
+		if errors.Is(err, syscall.E2BIG) {
+			return &PermanentError{Err: failed} // So are its arguments.
+		}
 		exit, ok := errors.AsType[*exec.ExitError](err)
 		if !ok {
 			return failed
@@ -531,6 +512,8 @@ func execTarget(name string, cfg Config) (func(context.Context, []byte, Envelope
 	return deliver, argv, nil
 }
 
+// envVars are the ROUSE_ variables of a command. A value too long for the OS is
+// cut here only, since the command also gets the whole envelope on stdin.
 func envVars(env Envelope) []string {
 	vars := []string{
 		"ROUSE_EVENT_ID=" + strconv.FormatInt(env.EventID, 10),
@@ -546,10 +529,14 @@ func envVars(env Envelope) []string {
 	for k, v := range env.Args {
 		vars = append(vars, "ROUSE_ARG_"+envName(k)+"="+v)
 	}
-	for i, kv := range vars {
-		vars[i] = noNUL(kv)
+	limit := maxEnvString()
+	fit := vars[:0]
+	for _, kv := range vars {
+		if kv, ok := fitEnv(noNUL(kv), limit); ok {
+			fit = append(fit, kv)
+		}
 	}
-	return vars
+	return fit
 }
 
 // noNUL drops the NUL bytes the OS refuses in an argument or environment
@@ -620,8 +607,8 @@ func parseSecretRef(ref string) (kind, loc string, err error) {
 // resolveSecretRef resolves an "env:VAR_NAME" or "file:/abs/path" secret
 // reference from the process environment or filesystem. For file refs, it
 // opens the path once (following symlinks to regular files, such as secret
-// mounts) and validates regular-file mode and size on the opened descriptor to
-// avoid stat/open TOCTOU races.
+// mounts) and validates regular-file mode on the opened descriptor to avoid
+// stat/open TOCTOU races.
 func resolveSecretRef(ref string) (string, error) {
 	kind, loc, err := parseSecretRef(ref)
 	if err != nil {
@@ -647,15 +634,9 @@ func resolveSecretRef(ref string) (string, error) {
 		if !info.Mode().IsRegular() {
 			return "", fmt.Errorf("secret ref %q: not a regular file", ref)
 		}
-		if info.Size() > maxSecretFileBytes {
-			return "", fmt.Errorf("secret ref %q: exceeds %d bytes", ref, maxSecretFileBytes)
-		}
-		data, err := io.ReadAll(io.LimitReader(f, maxSecretFileBytes+1))
+		data, err := io.ReadAll(f)
 		if err != nil {
 			return "", fmt.Errorf("secret ref %q: %w", ref, err)
-		}
-		if len(data) > maxSecretFileBytes {
-			return "", fmt.Errorf("secret ref %q: exceeds %d bytes", ref, maxSecretFileBytes)
 		}
 		val := strings.TrimRight(string(data), "\r\n")
 		if val == "" {
@@ -1340,7 +1321,7 @@ func (t *Target) DeliverWithSpec(ctx context.Context, spec WebhookSpec, env Enve
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, t.Timeout)
+	ctx, cancel := t.WithTimeout(ctx)
 	defer cancel()
 	return sendWebhook(ctx, req, payload, env)
 }
@@ -1406,20 +1387,19 @@ func sendWebhook(ctx context.Context, cfg webhookRequest, payload []byte, env En
 		}
 		return fmt.Errorf("%s %s: %s", method, shown, redact.Secrets(err.Error(), cfg.secrets...))
 	}
+	// Closing drains a short rest of the body, so that the connection is reused,
+	// and drops the connection if there is more. Reading to the end here instead
+	// would let a receiver that has taken the wake hold up the next one.
 	defer resp.Body.Close()
 	hop.HTTPStatus = resp.StatusCode
 	if resp.StatusCode/100 == 2 {
-		io.CopyN(io.Discard, resp.Body, 512) // a drained connection is reused
 		return nil
 	}
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody+1))
-	if err != nil || len(respBody) > maxErrorBody {
-		respBody = []byte("(body too long or cut off)")
+	if after, ok := parseRetryAfter(resp.Header.Get("Retry-After")); ok {
+		hop.RetryAfter = &after
 	}
-	// Redact the whole body before cutting it, so no secret shows in part.
-	quoted := redact.Secrets(strings.TrimSpace(string(respBody)), cfg.secrets...)
-	err = fmt.Errorf("%s %s: %s: %s", method, shown, redact.Secrets(resp.Status, cfg.secrets...), quoted[:min(len(quoted), tailMax)])
-	if permanentStatus(resp.StatusCode) {
+	err = errors.New(Truncate(fmt.Sprintf("%s %s: %s: %s", method, shown, redact.Secrets(resp.Status, cfg.secrets...), readErrorBody(resp.Body, cfg.secrets))))
+	if permanentStatus(resp.StatusCode, hop.RetryAfter != nil) {
 		return &PermanentError{Err: err}
 	}
 	return err
@@ -1428,11 +1408,13 @@ func sendWebhook(ctx context.Context, cfg webhookRequest, payload []byte, env En
 // permanentStatus reports whether a webhook's answer rules out every later
 // attempt: it blames the request itself, or says that the resource is gone for
 // good. Any other status can pass. A token being rotated answers 401 or 403, and
-// a proxy whose backend restarts answers 404.
-func permanentStatus(code int) bool {
+// a proxy whose backend restarts answers 404. A 413 with a Retry-After is
+// temporary (RFC 9110, section 15.5.14).
+func permanentStatus(code int, retryAfter bool) bool {
 	switch code {
-	case http.StatusBadRequest, http.StatusGone, http.StatusRequestEntityTooLarge,
-		http.StatusRequestURITooLong, http.StatusUnsupportedMediaType, http.StatusUnprocessableEntity:
+	case http.StatusRequestEntityTooLarge:
+		return !retryAfter
+	case http.StatusBadRequest, http.StatusGone, http.StatusRequestURITooLong, http.StatusUnsupportedMediaType, http.StatusUnprocessableEntity:
 		return true
 	}
 	return false
@@ -1440,8 +1422,8 @@ func permanentStatus(code int) bool {
 
 // DeliverWebhook resolves secret references from a standalone inline
 // WebhookSpec at delivery time and sends the HTTP callback using rouse's
-// standard webhook transport, timeout, HMAC-SHA256 signing, deterministic
-// Idempotency-Key, and error redaction.
+// standard webhook transport, HMAC-SHA256 signing, deterministic
+// Idempotency-Key, and error redaction. Only ctx bounds how long it takes.
 func DeliverWebhook(ctx context.Context, spec WebhookSpec, env Envelope) error {
 	if err := NormalizeAndValidateWebhookSpec(&spec, false); err != nil {
 		return err
@@ -1457,8 +1439,6 @@ func DeliverWebhook(ctx context.Context, spec WebhookSpec, env Envelope) error {
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, DefaultTimeout)
-	defer cancel()
 	return sendWebhook(ctx, req, payload, env)
 }
 
@@ -1609,30 +1589,4 @@ func webhookTarget(cfg Config) (*webhookTargetState, func(context.Context, []byt
 		return sendWebhook(ctx, req, outPayload, env)
 	}
 	return st, deliver, nil
-}
-
-const tailMax = 500
-
-// tailWriter keeps the last tailMax bytes written to it, so a chatty command
-// cannot grow the daemon's memory.
-type tailWriter struct {
-	buf     []byte
-	dropped bool
-}
-
-func (w *tailWriter) Write(p []byte) (int, error) {
-	w.buf = append(w.buf, p...)
-	if over := len(w.buf) - tailMax; over > 0 {
-		w.buf = append(w.buf[:0], w.buf[over:]...)
-		w.dropped = true
-	}
-	return len(p), nil
-}
-
-func (w *tailWriter) String() string {
-	s := strings.TrimSpace(string(w.buf))
-	if w.dropped {
-		s = "..." + s
-	}
-	return s
 }

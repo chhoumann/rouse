@@ -162,18 +162,19 @@ func (s *Store) Delivered(ctx context.Context, c *Claim, now time.Time) error {
 }
 
 // Failed returns the claim's rows to the queue at retryAt, or marks a row dead
-// once it has used maxAttempts. A dead row keeps the time it died in
-// next_attempt_at.
-func (s *Store) Failed(ctx context.Context, c *Claim, retryAt time.Time, maxAttempts int, errMsg string) error {
+// once it has used maxAttempts or if it was queued before queuedBefore. A dead
+// row keeps the time it died in next_attempt_at. Bounding errMsg is up to the
+// caller.
+func (s *Store) Failed(ctx context.Context, c *Claim, retryAt time.Time, maxAttempts int, queuedBefore time.Time, errMsg string) error {
 	if c == nil || c.Stream == "" || c.Target == "" {
 		return errors.New("empty claim")
 	}
 	_, err := s.execWrite(ctx, `
 		UPDATE outbox INDEXED BY outbox_active_group
-		SET status = CASE WHEN attempts >= ? THEN ? ELSE ? END,
-			next_attempt_at = CASE WHEN attempts >= ? THEN ? ELSE ? END, last_error = ?
-		WHERE stream = ? AND target = ? AND `+activeOutbox+` AND status = '`+Delivering+`'`,
-		maxAttempts, Dead, Pending, maxAttempts, ms(s.now()), ms(retryAt), truncate(errMsg), c.Stream, c.Target)
+		SET status = CASE WHEN attempts >= ?1 OR created_at < ?2 THEN '`+Dead+`' ELSE '`+Pending+`' END,
+			next_attempt_at = CASE WHEN attempts >= ?1 OR created_at < ?2 THEN ?3 ELSE ?4 END, last_error = ?5
+		WHERE stream = ?6 AND target = ?7 AND `+activeOutbox+` AND status = '`+Delivering+`'`,
+		maxAttempts, ms(queuedBefore), ms(s.now()), ms(retryAt), errMsg, c.Stream, c.Target)
 	return err
 }
 

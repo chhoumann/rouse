@@ -214,6 +214,10 @@ func New(cfg Config, opts Options) (*Daemon, error) {
 		}
 		d.inlineWebhookPrefixes = append(d.inlineWebhookPrefixes, norm)
 	}
+	inline, err := target.NewDelivery(cfg.InlineWebhooks.DeliveryConfig)
+	if err != nil {
+		return nil, fmt.Errorf("inline_webhooks: %w", err)
+	}
 	for name, ps := range cfg.Defaults {
 		k, ok := d.kinds[name]
 		if !ok {
@@ -253,7 +257,7 @@ func New(cfg Config, opts Options) (*Daemon, error) {
 		return nil, err
 	}
 	d.outbox = &outbox.Worker{
-		Store: d.store, Targets: d.targets, CheckInline: d.checkInline, Unwatch: d.unwatchGone, Now: d.now, Log: d.log, Spans: d.spans,
+		Store: d.store, Targets: d.targets, Inline: inline, CheckInline: d.checkInline, Unwatch: d.unwatchGone, Now: d.now, Log: d.log, Spans: d.spans,
 		BackoffBase: d.opts.BackoffBase, BackoffMax: d.opts.BackoffMax,
 	}
 	return d, nil

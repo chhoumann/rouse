@@ -112,8 +112,10 @@ type Claim struct {
 }
 
 // Claim claims the head pending row for target that has been due longest. When
-// coalesce is true, every pending row of its (stream, target) joins the claim.
-// Claim returns nil when nothing is due for target.
+// coalesce is true, the pending rows of its (stream, target) behind it join the
+// claim, up to the first that is not due: a retried head must not take along a
+// row that its receiver asked to wait. Claim returns nil when nothing is due for
+// target, and on any error, also when only the commit fails.
 func (s *Store) Claim(ctx context.Context, target string, now time.Time, coalesce bool) (*Claim, error) {
 	var claim *Claim
 	err := s.tx(ctx, func(tx *sql.Tx) error {
@@ -128,7 +130,7 @@ func (s *Store) Claim(ctx context.Context, target string, now time.Time, coalesc
 		}
 		var rows []OutboxRow
 		if coalesce {
-			if _, err := tx.StmtContext(ctx, s.stmts.claimStream).ExecContext(ctx, Delivering, stream, target); err != nil {
+			if _, err := tx.StmtContext(ctx, s.stmts.claimStream).ExecContext(ctx, Delivering, stream, target, ms(now)); err != nil {
 				return err
 			}
 			rows, err = scanOutboxRows(tx.StmtContext(ctx, s.stmts.claimedStream).QueryContext(ctx, stream, target))
@@ -144,7 +146,10 @@ func (s *Store) Claim(ctx context.Context, target string, now time.Time, coalesc
 		claim = &Claim{Stream: stream, Target: target, Rows: rows}
 		return nil
 	})
-	return claim, err
+	if err != nil {
+		return nil, err
+	}
+	return claim, nil
 }
 
 // Delivered marks every row of the claim delivered.

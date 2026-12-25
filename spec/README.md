@@ -6,7 +6,7 @@ Two modules cover rouse. `RouseCore` checks what each observation does to the wa
 
 `RouseCore.tla` models one subject and multiple targets: the transition engine with its substantive-reset noisy-wake budget and completion, the lease-free transactional outbox with concurrent deliveries, and webhook dedupe. Polls read the live state. Webhook deliveries carry the state at send time and may arrive any number of times. A delivery has an ID or none. A remembered ID is evaluated once, and IDs expire after the dedupe TTL. A delivery without an ID is evaluated every time, against the stored snapshot. Each evaluation commits snapshot, seen delivery ID, audit event and per-target outbox rows in one step, the way `store.Apply` does in one SQLite transaction. An emit gate (`emit_when`, `suppress_when`) may close on any evaluation. A substantive change resets the noisy budget even when the gate keeps it silent. One subject to one target is one `(stream, target)` pair, the unit the store hands out claims for. Pairs deliver concurrently and share no rows, so two targets stand in for any set of pairs, and `concurrency` only delays a claim. Within a pair, coalescing targets claim every pending row at once, while non-coalescing targets claim only the oldest pending row (FIFO). Single-process ownership (`flock`) eliminates leases: a delivery can fail and retry or go dead, and a daemon crash/restart resets all `delivering` rows across all targets back to `pending` before workers resume.
 
-A row that dies of its `retry_deadline` is a `Fail` to `dead`, and `Retry-After` only delays a claim, since neither model has a clock.
+A row that dies of its `retry_deadline` is a `Fail` to `dead`, and this model leaves out when a row is due. `RouseWatch` has that, and the operator's retry that can make an older row due before a later one.
 
 The trace columns on events and folds, and the `fold_traces` table, are outside both models. No step reads them to decide anything.
 
@@ -32,7 +32,7 @@ Checked properties:
 
 ## RouseWatch
 
-A poll is claimed and answered in one step and committed in a later one. A delivery is claimed, answered by the target, and recorded in three. An answer may be lost: the target took the wake, but the worker saw an error. A target may also reject a wake for good. When it does so because the recipient is gone, rouse unwatches, which is the `Unwatch` step. A graceful shutdown refunds the attempt it cut short, and a crash does not. An operator may retry a dead or pending row. `MaxAttempts` stands in for `retry_deadline` too: both end a refused row by itself, the oldest of a claim first. `RouseWatch.cfg` checks a coalescing target and `RouseWatchFifo.cfg` one that is not.
+A poll is claimed and answered in one step and committed in a later one. A delivery is claimed, answered by the target, and recorded in three. An answer may be lost: the target took the wake, but the worker saw an error. A target may also reject a wake for good. When it does so because the recipient is gone, rouse unwatches, which is the `Unwatch` step. A graceful shutdown refunds the attempt it cut short, and a crash does not. A refused row waits, for its backoff or a `Retry-After`. The model has no clock, so `Elapse` lets any of the waiting rows come due. A coalescing claim takes the pending rows up to the first that waits. An operator may retry a dead or pending row, which ends its wait. `MaxAttempts` stands in for `retry_deadline` too: both end a refused row by itself, the oldest of a claim first. `RouseWatch.cfg` checks a coalescing target and `RouseWatchFifo.cfg` one that is not.
 
 | Property | Kind | Meaning |
 |---|---|---|
@@ -47,7 +47,8 @@ A poll is claimed and answered in one step and committed in a later one. A deliv
 | `DeadlineOnlyExpires` | action property | past `expires_at` the only new wake is the expiry, with the last stored state |
 | `ChangesWake` | action property | every change of the snapshot wakes |
 | `WakesAreKept` | action property | the event log only grows, one wake at a time |
-| `ClaimsInOrder` | action property | a claim takes the oldest pending row, or all of them |
+| `ClaimsInOrder` | action property | a claim takes the oldest pending row, or also those behind it without a gap |
+| `WaitsAreKept` | action property | no claim takes a row that still waits, not even one that a retry of an older row starts |
 | `DeadHasACause` | action property | a row dies exactly when its delivery ends in a rejection for good or in a refusal that uses up `max_attempts`, so never while pending |
 | `SettledIsFinal` | action property | only an operator's retry reopens a dead row, and nothing reopens a delivered one |
 | `EventuallySettled` | liveness | every wake is delivered or dead in the end |
@@ -62,14 +63,14 @@ for run in RouseCore:RouseCore RouseCore:RouseBudget RouseWatch:RouseWatch Rouse
 done
 ```
 
-Last run of each module (TLC 1.7.4; `RouseCore` with 3 workers per run, `RouseWatch` with 4 on a faster machine), with no error found and 0 states left on the queue in each:
+Last run of each module (TLC 1.7.4; `RouseCore` with 3 workers per run, `RouseWatch` with 4 on a faster but busy machine), with no error found and 0 states left on the queue in each:
 
 | Config | Spock model | Distinct states | Depth | Time |
 |---|---|---|---|---|
 | `RouseCore.cfg` | `rouse_core` | 1,466,140 | 22 | 15min 05s |
 | `RouseBudget.cfg` | `budget` | 585,188 | 17 | 5min 08s |
-| `RouseWatch.cfg` | `coalesce` | 457,575 | 34 | 13s |
-| `RouseWatchFifo.cfg` | `fifo` | 357,697 | 34 | 10s |
+| `RouseWatch.cfg` | `coalesce` | 590,026 | 35 | 44s |
+| `RouseWatchFifo.cfg` | `fifo` | 404,522 | 37 | 35s |
 
 Each `RouseCore` property was also checked against a mutant that breaks it. TLC reported the violation, or Spock where marked:
 
@@ -101,6 +102,8 @@ The `RouseWatch` mutants ran on Spock:
 | only a permanent error wakes | `OneErrorWakePerOutage` |
 | a change that does not complete stays silent | `ChangesWake` |
 | a claim takes the newest row | `ClaimsInOrder` |
+| a coalescing claim takes every pending row behind a due one | `WaitsAreKept` |
+| drop fairness for `Elapse` | `EventuallySettled` |
 | a retry reopens a delivered row | `SettledIsFinal` |
 | a refusal counts as a delivery | `DeliveredWasAccepted` |
 | a row dies on its first refusal | `DeadHasACause` |

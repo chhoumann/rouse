@@ -150,20 +150,41 @@ func TestAcceptedWakeDoesNotWaitForTheBody(t *testing.T) {
 	}
 }
 
+// An answer without end is not read to its end.
+func TestAcceptedWakeDropsAnEndlessBody(t *testing.T) {
+	hungUp := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(hungUp)
+		for chunk := make([]byte, 32<<10); ; {
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+	tg, _ := New("bot", Config{Type: "webhook", URL: srv.URL})
+	if err := tg.Deliver(context.Background(), env); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-hungUp:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the connection is still open")
+	}
+}
+
 func TestWebhookReusesItsConnection(t *testing.T) {
 	for _, status := range []int{http.StatusOK, http.StatusServiceUnavailable} {
 		var opened atomic.Int32
-		idle := make(chan struct{}, 100)
 		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(status)
-			io.WriteString(w, strings.Repeat("x", 3000))
+			w.(http.Flusher).Flush()
+			time.Sleep(time.Millisecond) // The body comes after the status.
+			io.WriteString(w, strings.Repeat("x", 100<<10))
 		}))
 		srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
-			switch s {
-			case http.StateNew:
+			if s == http.StateNew {
 				opened.Add(1)
-			case http.StateIdle:
-				idle <- struct{}{}
 			}
 		}
 		srv.Start()
@@ -172,10 +193,9 @@ func TestWebhookReusesItsConnection(t *testing.T) {
 			if err := tg.Deliver(context.Background(), env); (err == nil) != (status == http.StatusOK) {
 				t.Fatal(err)
 			}
-			<-idle
-			time.Sleep(20 * time.Millisecond) // The client drains the rest on its own.
 		}
-		if n := opened.Load(); n != 1 {
+		// A stalled machine can use up the time to drain once, but not each time.
+		if n := opened.Load(); n > 2 {
 			t.Errorf("5 deliveries answered %d took %d connections, want 1", status, n)
 		}
 		srv.Close()
@@ -252,7 +272,9 @@ func TestExecStopKillsTheWholeProcessGroup(t *testing.T) {
 // stdin and stdout.
 func TestExecDoesNotWaitForABackgroundChild(t *testing.T) {
 	big := env
-	big.Subject = strings.Repeat("s", 1<<20) // More than a pipe holds, and nobody reads it.
+	// More than a pipe holds, and nobody reads it. State is on stdin only: in the
+	// environment it would pass what macOS allows in total.
+	big.State = map[string]any{"blob": strings.Repeat("s", 1<<20)}
 	for _, code := range []int{0, 3} {
 		pidFile := filepath.Join(t.TempDir(), "pid")
 		tg, err := New("agent", Config{Type: "exec", Command: []string{"sh", "-c", `exec 3<&0; sleep 300 <&3 & echo $! > "$1"; echo last words; exit "$2"`, "sh", pidFile, strconv.Itoa(code)}})

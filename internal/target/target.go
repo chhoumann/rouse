@@ -1344,6 +1344,8 @@ func sendWebhook(ctx context.Context, cfg webhookRequest, payload []byte, env En
 		body = cfg.customBody
 	}
 	shown := redact.URL(cfg.rawURL)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, method, cfg.rawURL, bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("%s %s: bad request", method, shown)
@@ -1387,10 +1389,8 @@ func sendWebhook(ctx context.Context, cfg webhookRequest, payload []byte, env En
 		}
 		return fmt.Errorf("%s %s: %s", method, shown, redact.Secrets(err.Error(), cfg.secrets...))
 	}
-	// Closing drains a short rest of the body, so that the connection is reused,
-	// and drops the connection if there is more. Reading to the end here instead
-	// would let a receiver that has taken the wake hold up the next one.
 	defer resp.Body.Close()
+	defer drain(resp.Body, cancel)
 	hop.HTTPStatus = resp.StatusCode
 	if resp.StatusCode/100 == 2 {
 		return nil
@@ -1403,6 +1403,21 @@ func sendWebhook(ctx context.Context, cfg webhookRequest, payload []byte, env En
 		return &PermanentError{Err: err}
 	}
 	return err
+}
+
+const (
+	drainBytes = 256 << 10
+	drainTime  = 50 * time.Millisecond
+)
+
+// drain reads the rest of an answer, since only a body read to its end leaves
+// the connection to the next delivery. The answer is in by then, so a receiver
+// that sends too much or stalls must not hold that delivery up: past the limits,
+// which are those net/http has for a closed body since Go 1.27, a new connection
+// is cheaper. cancel ends the request of body.
+func drain(body io.Reader, cancel context.CancelFunc) {
+	defer time.AfterFunc(drainTime, cancel).Stop()
+	io.CopyN(io.Discard, body, drainBytes+1)
 }
 
 // permanentStatus reports whether a webhook's answer rules out every later

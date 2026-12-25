@@ -176,7 +176,7 @@ A failed delivery is retried until it succeeds, fails permanently, or reaches a 
 
 Each wait is cut by a random amount of up to half, so that wakes which failed together do not all return together. When a webhook refuses a wake with a `Retry-After` header, in seconds or as a date, the next attempt waits at least that long, however long it is. With a `retry_deadline` that ends sooner, the wake is dead at once.
 
-Every wake gets at least one attempt, also when it waited past its `retry_deadline` behind an earlier one. The deadline still counts from when the wake was queued after `rouse outbox retry`, so a wake retried past it gets one more attempt.
+Every wake gets at least one attempt, also when it waited past its `retry_deadline` behind an earlier one. The same goes for one that `rouse outbox retry` makes due after its deadline.
 
 A wake that is being retried holds back the later ones of the same watch or route subject to the same target, unless the target sets `coalesce`. So does an attempt that never ends. Set a `timeout` if a receiver can accept a connection and then hang, or a command can.
 
@@ -193,7 +193,7 @@ Some failures cannot get better. rouse marks these wakes dead after one attempt 
 
 An exit code from `unwatch_exit_codes` also says that the recipient is gone for good, such as a closed chat session. rouse then removes the watch as `rouse unwatch` does, so that it stops polling and queues no more wakes. It keeps a watch that also delivers to a second target or webhook, one that has already completed or expired, and one that the config declares. Wakes the watch had already queued are still tried, and die the same way.
 
-`rouse outbox --status dead` lists dead wakes, and `rouse outbox retry <id>` gives one a fresh set of attempts. Dead wakes are otherwise kept for `retention`.
+`rouse outbox --status dead` lists dead wakes, and `rouse outbox retry <id>` makes a dead or waiting one due now and counts its attempts from zero. It does not move its `retry_deadline`, which still counts from when the wake was queued: past it, the wake gets one attempt and is dead again if that fails. Later wakes for the same subject keep their own wait, also with `coalesce`. Dead wakes are otherwise kept for `retention`.
 
 ### Health
 

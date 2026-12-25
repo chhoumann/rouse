@@ -10,6 +10,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"regexp"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -234,6 +237,19 @@ func TestRetryDeadline(t *testing.T) {
 			r.attempt()
 			if got := r.row(0).Status; got != want {
 				t.Errorf("Retry-After: %s leaves the wake %s, want %s", after, got, want)
+			}
+		}
+	})
+	t.Run("below a millisecond", func(t *testing.T) {
+		for deadline, want := range map[string]string{"1s": store.Pending, "999999999ns": store.Dead} {
+			r := newPolicyRig(t, target.Config{DeliveryConfig: target.DeliveryConfig{RetryDeadline: deadline, BackoffMax: "1ms"}}, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Retry-After", "1")
+				w.WriteHeader(http.StatusTooManyRequests)
+			})
+			r.enqueue("s", 1, "")
+			r.attempt()
+			if got := r.row(0).Status; got != want {
+				t.Errorf("a deadline of %s and a Retry-After of 1s leave the wake %s, want %s", deadline, got, want)
 			}
 		}
 	})
@@ -478,4 +494,133 @@ func TestClaimIsRetriedAfterAStoreError(t *testing.T) {
 		t.Fatal(err)
 	}
 	within(t, "the wake", func() bool { return r.row(0).Status == store.Delivered })
+}
+
+// A claim whose commit fails was never made, so its wake may not go out.
+func TestFailedClaimCommitSendsNothing(t *testing.T) {
+	t.Parallel()
+	var sent, refused atomic.Int32
+	r := newPolicyRig(t, target.Config{}, func(http.ResponseWriter, *http.Request) { sent.Add(1) })
+	r.w.BackoffBase, r.w.BackoffMax = 20*time.Millisecond, 20*time.Millisecond
+	r.w.Log = slog.New(slog.NewTextHandler(writerFunc(func(p []byte) (int, error) {
+		refused.Add(1)
+		return len(p), nil
+	}), &slog.HandlerOptions{Level: slog.LevelError}))
+	db, err := sql.Open("sqlite", r.path+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	// The violation is deferred, so the claim's statements succeed.
+	if _, err := db.Exec(`CREATE TABLE parent (id INTEGER PRIMARY KEY);
+		CREATE TABLE child (parent INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);
+		CREATE TRIGGER refuse AFTER UPDATE OF status ON outbox WHEN NEW.status = 'delivering'
+		BEGIN INSERT INTO child VALUES (1); END`); err != nil {
+		t.Fatal(err)
+	}
+	r.enqueue("s", 1, "")
+	if claim, err := r.s.Claim(ctx, "bot", r.now, false); err == nil || claim != nil {
+		t.Fatalf("Claim = %+v, %v, want no claim and an error", claim, err)
+	}
+	stop := r.run()
+	within(t, "some refusals", func() bool { return refused.Load() >= 3 })
+	if n, row := sent.Load(), r.row(0); n != 0 || row.Status != store.Pending || row.Attempts != 0 {
+		t.Fatalf("sent %d times while the wake is %s after %d attempts", n, row.Status, row.Attempts)
+	}
+	if _, err := db.Exec(`DROP TRIGGER refuse`); err != nil {
+		t.Fatal(err)
+	}
+	within(t, "the wake", func() bool { return r.row(0).Status == store.Delivered })
+	stop()
+	if n, row := sent.Load(), r.row(0); n != 1 || row.Attempts != 1 {
+		t.Fatalf("sent %d times in %d attempts, want once", n, row.Attempts)
+	}
+}
+
+// An operator who retries a dead wake makes that one due, and not a later one
+// whose receiver asked to wait.
+func TestRetryDoesNotPullInADeferredWake(t *testing.T) {
+	t.Parallel()
+	for _, coalesce := range []bool{true, false} {
+		t.Run(fmt.Sprintf("coalesce=%v", coalesce), func(t *testing.T) {
+			t.Parallel()
+			var got [][]int64
+			status := http.StatusGone
+			r := newPolicyRig(t, target.Config{Coalesce: coalesce}, func(w http.ResponseWriter, req *http.Request) {
+				var env target.Envelope
+				json.NewDecoder(req.Body).Decode(&env)
+				var ids []int64
+				for _, e := range env.Coalesced {
+					ids = append(ids, e.EventID)
+				}
+				got = append(got, append(ids, env.EventID))
+				w.Header().Set("Retry-After", "3600")
+				w.WriteHeader(status)
+			})
+			r.enqueue("s", 1, "")
+			r.attempt() // Event 1 is dead.
+			status = http.StatusTooManyRequests
+			r.enqueue("s", 2, "")
+			r.attempt() // Event 2 waits an hour.
+			waits := r.row(1).NextAttemptAt
+			status = http.StatusOK
+			r.enqueue("s", 3, "")
+			if err := r.s.Retry(ctx, r.row(0).ID, r.now); err != nil {
+				t.Fatal(err)
+			}
+			got = nil
+			drain := func() {
+				for {
+					if ok, err := r.w.DeliverOne(ctx, "bot"); err != nil {
+						t.Fatal(err)
+					} else if !ok {
+						return
+					}
+				}
+			}
+			drain()
+			r.now = waits.Add(-time.Millisecond)
+			drain()
+			if want := [][]int64{{1}}; !slices.EqualFunc(got, want, slices.Equal[[]int64]) {
+				t.Fatalf("before event 2 is due the target got %v, want %v", got, want)
+			}
+			if at, ok, err := r.s.NextAttemptAt(ctx, "bot"); err != nil || !ok || !at.Equal(waits) {
+				t.Fatalf("next attempt at %v, %v, %v, want %v", at, ok, err, waits)
+			}
+			r.now = waits
+			drain()
+			want := [][]int64{{1}, {2, 3}}
+			if !coalesce {
+				want = [][]int64{{1}, {2}, {3}}
+			}
+			if !slices.EqualFunc(got, want, slices.Equal[[]int64]) {
+				t.Fatalf("the target got %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// A delivery that is over must end, however long the worker keeps claiming. Not
+// parallel, since it looks at the goroutines of the whole process.
+func TestFinishedDeliveriesDoNotPileUp(t *testing.T) {
+	const streams, wakes = 40, 3
+	blocked := regexp.MustCompile(`goroutine \d+[^\[]*\[chan send[^\n]*\n(?:[^\n]+\n)*?[^\n]*\(\*Worker\)\.runTarget`)
+	var most, requests atomic.Int32
+	r := newPolicyRig(t, target.Config{}, func(http.ResponseWriter, *http.Request) {
+		requests.Add(1)
+		buf := make([]byte, 4<<20)
+		n := int32(len(blocked.FindAll(buf[:runtime.Stack(buf, true)], -1)))
+		for m := most.Load(); n > m && !most.CompareAndSwap(m, n); m = most.Load() {
+		}
+	})
+	for n := range wakes {
+		for s := range streams {
+			r.enqueue(fmt.Sprint("s", s), n, "")
+		}
+	}
+	r.run()
+	within(t, "the backlog", func() bool { return requests.Load() == streams*wakes })
+	if n := most.Load(); n > 0 {
+		t.Errorf("%d finished deliveries wait for the worker", n)
+	}
 }

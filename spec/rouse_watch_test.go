@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
@@ -58,7 +59,7 @@ func TestSpockRandomWatchLives(t *testing.T) {
 			}
 		}
 		t.Logf("%s walks took %v", model, taken)
-		for _, want := range []string{"fetch", "commit", "deadline", "expire", "unwatch", "cancel_ref", "claim", "accepted", "refused", "rejected", "lost", "record", "shutdown", "crash", "retry"} {
+		for _, want := range []string{"fetch", "commit", "deadline", "expire", "unwatch", "cancel_ref", "elapse", "claim", "accepted", "refused", "rejected", "lost", "record", "shutdown", "crash", "retry"} {
 			if taken[want] == 0 {
 				t.Errorf("no %s walk took %s", model, want)
 			}
@@ -107,13 +108,64 @@ func TestSpockPollLandsAfterDeadline(t *testing.T) {
 	tamper("rejectLateCompletion", late, func(s map[string]any) { s["status"], s["snap"] = "completed", 2 })
 	tamper("rejectSilentExpiry", late+1, func(s map[string]any) { s["log"], s["outbox"], s["accepted"] = []any{}, []any{}, []any{} })
 	tamper("rejectAnsweredRowLeftInFlight", len(r.lines)-2, func(s map[string]any) {
-		s["outbox"] = []map[string]any{{"status": store.Delivering, "attempts": 1}}
+		s["outbox"] = []map[string]any{{"status": store.Delivering, "attempts": 1, "waiting": false}}
+	})
+}
+
+// An operator retries a dead wake while a later one waits, with a third behind
+// it. The claim takes the first alone, and the other two once they are due.
+func TestSpockRetryLeavesAWaitingWake(t *testing.T) {
+	spock(t) // Skips without the binary.
+	t.Parallel()
+	watch := spec{file: "RouseWatch.spock", model: "coalesce", consts: map[string]string{"VALS": "{0, 1, 2, 3}"}}
+	r := newWatchTrace(t, true)
+	change := func(v int) {
+		r.tick(time.Millisecond) // Past the poll interval.
+		r.fetch("ok", v)
+		r.commit()
+	}
+	deliver := func(outcome string) {
+		r.claimByWorker()
+		r.answer(outcome)
+	}
+	change(0) // The baseline.
+	change(1)
+	deliver("rejected")
+	change(3)
+	deliver("refused")
+	change(0)
+	must(t, r.store.Retry(t.Context(), r.rows()[0].ID, r.now()))
+	r.step("retry", 0)
+	early := len(r.lines)
+	deliver("accepted")
+	r.tick(watchBackoff)
+	deliver("accepted")
+	var took []string
+	for _, l := range r.lines[early-1:] {
+		took = append(took, l.Action)
+	}
+	if want := strings.Fields("retry claim answer record elapse claim answer record"); !slices.Equal(took, want) {
+		t.Fatalf("took %v, want %v", took, want)
+	}
+	checkTrace(t, watch, r.lines, 0)
+
+	t.Run("rejectEarlyClaim", func(t *testing.T) {
+		lines := slices.Clone(r.lines)
+		state := maps.Clone(lines[early].State)
+		state["outbox"] = []map[string]any{
+			{"status": store.Delivering, "attempts": 1, "waiting": false},
+			{"status": store.Delivering, "attempts": 2, "waiting": false},
+			{"status": store.Delivering, "attempts": 1, "waiting": false},
+		}
+		lines[early].State = state
+		checkTrace(t, watch, lines, early+1)
 	})
 }
 
 const (
 	watchThreshold   = 2 // THRESHOLD
 	watchMaxAttempts = 2 // MAX_ATTEMPTS
+	watchBackoff     = 4 * time.Second
 )
 
 type watchTrace struct {
@@ -199,13 +251,34 @@ func (r *watchTrace) open() {
 	must(r.t, err)
 	r.worker = &outbox.Worker{
 		Store: r.store, Targets: map[string]*target.Target{"bot": dest}, Now: r.now, Log: slog.New(slog.DiscardHandler),
-		BackoffBase: time.Millisecond, BackoffMax: time.Millisecond,
+		BackoffBase: watchBackoff, BackoffMax: watchBackoff,
 	}
+}
+
+// tick moves the clock, and logs a step if that lets waiting rows come due.
+func (r *watchTrace) tick(d time.Duration) {
+	waiting := func() (n int) {
+		for _, row := range r.rows() {
+			if r.waits(row) {
+				n++
+			}
+		}
+		return n
+	}
+	before := waiting()
+	r.clock.Add(int64(d))
+	if waiting() != before {
+		r.step("elapse")
+	}
+}
+
+func (r *watchTrace) waits(row store.OutboxRow) bool {
+	return row.Status == store.Pending && row.NextAttemptAt.After(r.now())
 }
 
 func (r *watchTrace) walk(rng *rand.Rand, ops int) {
 	for i := range ops {
-		r.clock.Add(int64(time.Second)) // Past every poll interval and backoff.
+		r.tick(time.Second) // Past every poll interval, and part of a backoff.
 		switch op := rng.IntN(100); {
 		case op < 20:
 			switch rng.IntN(8) {
@@ -291,6 +364,7 @@ func (r *watchTrace) deadline() {
 	if !r.now().Before(r.expires) {
 		return
 	}
+	r.tick(r.expires.Add(-time.Second).Sub(r.now())) // Rows come due before the deadline, not with it.
 	r.clock.Store(r.expires.UnixNano())
 	r.step("deadline")
 }
@@ -395,7 +469,7 @@ func (r *watchTrace) recordByHand() {
 	case "rejected":
 		must(r.t, r.store.Failed(r.t.Context(), r.byHand, r.now(), 0, time.Time{}, "rejected"))
 	default:
-		must(r.t, r.store.Failed(r.t.Context(), r.byHand, r.now(), watchMaxAttempts, time.Time{}, "refused"))
+		must(r.t, r.store.Failed(r.t.Context(), r.byHand, r.now().Add(watchBackoff), watchMaxAttempts, time.Time{}, "refused"))
 	}
 	r.byHand = nil
 	r.step("record")
@@ -497,7 +571,7 @@ func (r *watchTrace) step(action string, args ...any) {
 		if i >= len(events) || row.EventID != events[i].ID {
 			t.Fatalf("outbox row %d is for event %d, out of step with the events", i, row.EventID)
 		}
-		outbox = append(outbox, map[string]any{"status": row.Status, "attempts": row.Attempts})
+		outbox = append(outbox, map[string]any{"status": row.Status, "attempts": row.Attempts, "waiting": r.waits(row)})
 	}
 	state["log"], state["accepted"], state["outbox"] = log, accepted, outbox
 	r.lines = append(r.lines, line{action, args, state})

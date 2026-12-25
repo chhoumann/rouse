@@ -14,6 +14,7 @@ import (
 	"math/rand/v2"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/chhoumann/rouse/internal/store"
@@ -173,29 +174,37 @@ func (w *Worker) delivery(targetName string) target.Delivery {
 // the first is recorded, so each stream stays in order.
 func (w *Worker) runTarget(ctx context.Context, name string, wake <-chan struct{}) {
 	limit := w.delivery(name).Concurrency
-	done := make(chan struct{})
-	inFlight, failures := 0, 0
+	var deliveries sync.WaitGroup
+	defer deliveries.Wait()
+	var inFlight atomic.Int64
+	// One signal stands for any number of deliveries that finished since the last,
+	// so that none of them waits for this loop, which may be busy claiming.
+	done := make(chan struct{}, 1)
+	failures := 0
 	for ctx.Err() == nil {
 		var due <-chan time.Time
-		if limit == 0 || inFlight < limit {
+		if limit == 0 || inFlight.Load() < int64(limit) {
 			claim, wait, err := w.next(ctx, name)
-			if claim != nil {
-				inFlight++
-				failures = 0
-				go func() {
-					if err := w.deliver(ctx, claim); err != nil && ctx.Err() == nil {
-						w.log().Error("outbox", "target", name, "err", err)
-					}
-					done <- struct{}{}
-				}()
-				continue
-			}
 			if err != nil && ctx.Err() == nil {
 				w.log().Error("outbox", "target", name, "err", err)
 				failures++
 				wait = w.backoff(target.Delivery{}, failures)
 			} else {
 				failures = 0
+			}
+			if claim != nil {
+				inFlight.Add(1)
+				deliveries.Go(func() {
+					if err := w.deliver(ctx, claim); err != nil && ctx.Err() == nil {
+						w.log().Error("outbox", "target", name, "err", err)
+					}
+					inFlight.Add(-1)
+					select {
+					case done <- struct{}{}:
+					default:
+					}
+				})
+				continue
 			}
 			if wait >= 0 {
 				due = time.After(wait)
@@ -205,19 +214,15 @@ func (w *Worker) runTarget(ctx context.Context, name string, wake <-chan struct{
 		case <-ctx.Done():
 		case <-wake:
 		case <-done:
-			inFlight--
 		case <-due:
 		}
-	}
-	for ; inFlight > 0; inFlight-- {
-		<-done
 	}
 }
 
 // next claims a wake that is due for the target. Without one, wait is how long
 // until one is, or negative if only a new wake or a finished delivery can bring it.
 func (w *Worker) next(ctx context.Context, name string) (claim *store.Claim, wait time.Duration, err error) {
-	if claim, err = w.claim(ctx, name); claim != nil || err != nil {
+	if claim, err = w.claim(ctx, name); err != nil || claim != nil {
 		return claim, 0, err
 	}
 	at, ok, err := w.Store.NextAttemptAt(ctx, name)
@@ -318,7 +323,7 @@ func (w *Worker) deliver(ctx context.Context, claim *store.Claim) error {
 	if err != nil {
 		retryAt = w.retryAt(policy, attempts, hop.RetryAfter)
 		if policy.RetryDeadline > 0 {
-			queuedBefore = retryAt.Add(-policy.RetryDeadline).Truncate(time.Millisecond)
+			queuedBefore = ceilMS(retryAt.Add(-policy.RetryDeadline))
 		}
 	}
 	dies := func(r store.OutboxRow) bool { return r.Attempts >= maxAttempts || r.CreatedAt.Before(queuedBefore) }
@@ -404,8 +409,12 @@ func (w *Worker) retryAt(policy target.Delivery, attempts int, after *target.Ret
 			at = asked
 		}
 	}
-	// The store keeps milliseconds and drops the rest, which must not make it early.
-	return at.Add(time.Millisecond - 1).Truncate(time.Millisecond)
+	return ceilMS(at) // Not early.
+}
+
+// ceilMS rounds up to the milliseconds the store keeps, which drops the rest.
+func ceilMS(t time.Time) time.Time {
+	return t.Add(time.Millisecond - 1).Truncate(time.Millisecond)
 }
 
 // backoff is the wait after the nth failure: base * 2^(n-1) up to a cap, less up

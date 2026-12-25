@@ -13,6 +13,7 @@ import (
 	"html"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -190,6 +191,8 @@ func startIn(t *testing.T, dir, cfgYAML string, opts Options) *harness {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Tests poll every 20ms, which spends a minute of GitHub's budget in seconds.
+	d.github.PointsPerMinute = math.MaxInt
 	if err := d.Listen(); err != nil {
 		t.Fatal(err)
 	}
@@ -1663,8 +1666,7 @@ func TestRepoWatchWakesOnIssuesAndPullRequests(t *testing.T) {
 
 // An agent that ignores its own login never wakes on what it does itself:
 // its comments, even 110 of them that push every other comment off GitHub's
-// newest page, and its reviews, even when they change which pull requests
-// rouse reads reviews on. The window still holds the others' newest 20.
+// newest page, and its reviews. The state still holds the others' comments.
 func TestRepoWatchNeverWakesOnAnIgnoredActor(t *testing.T) {
 	t.Parallel()
 	gh := fakegithub.New()
@@ -1676,8 +1678,7 @@ func TestRepoWatchNeverWakesOnAnIgnoredActor(t *testing.T) {
 			i.Comments = append(i.Comments, fakegithub.Comment{ID: id + 1, User: "alice", Body: "note"})
 		}
 	})
-	// Thirty open pull requests, #2 the least recently updated, so reviews
-	// are read on #7 to #31. Only #10 has a review from someone else.
+	// Thirty open pull requests. Only #10 has a review from someone else.
 	for n := 2; n <= 31; n++ {
 		gh.SetPR(fmt.Sprintf("acme/app#%d", n), func(p *fakegithub.PR) {
 			p.Title, p.User, p.HeadSHA = fmt.Sprintf("change %d", n), "alice", "s"
@@ -1729,7 +1730,7 @@ func TestRepoWatchNeverWakesOnAnIgnoredActor(t *testing.T) {
 		ids = append(ids, c.Author+":"+c.ID.String())
 	}
 	want := []string{fmt.Sprintf("carol:%d", id+1)}
-	for n := 100; n > 81; n-- {
+	for n := 100; n > 0; n-- {
 		want = append(want, fmt.Sprintf("alice:%d", n))
 	}
 	if strings.Join(ids, " ") != strings.Join(want, " ") {
@@ -1941,10 +1942,9 @@ func TestRepoSkippedWorkflowNeverHidesAFailureOfTheSameName(t *testing.T) {
 	}
 }
 
-// A review dismissed while its pull request was out of the 25 whose reviews
-// are read shows as dismissed when the pull request comes back, never as the
-// approval it was.
-func TestRepoReviewDismissedOutsideTheWindowShowsDismissed(t *testing.T) {
+// A review dismissed on the least recently updated of many pull requests shows
+// as dismissed, never as the approval it was.
+func TestRepoReviewDismissedOnAnOldPullRequestShowsDismissed(t *testing.T) {
 	t.Parallel()
 	gh := fakegithub.New()
 	defer gh.Close()
@@ -1962,7 +1962,7 @@ func TestRepoReviewDismissedOutsideTheWindowShowsDismissed(t *testing.T) {
 		p.Reviews = []fakegithub.Comment{{ID: 1000, User: "bob", State: "APPROVED"}}
 	})
 	h.polled(w.ID)
-	// Twenty-five other pull requests change, so #2 leaves the window.
+	// Twenty-five other pull requests change in between.
 	for n := 3; n <= 27; n++ {
 		gh.SetPR(fmt.Sprintf("acme/app#%d", n), func(*fakegithub.PR) {})
 	}
@@ -2075,15 +2075,15 @@ func TestRepoCommentBeforeABurstOfIgnoredOnesWakes(t *testing.T) {
 	}
 }
 
-// Any comment, even an ignored one, brings an older pull request into the 25
-// whose reviews are read. The reviews it had are no news, but a new one is.
-func TestRepoReviewWindowReportsOnlyNewReviews(t *testing.T) {
+// Any comment, even an ignored one, has rouse read a pull request's reviews
+// again. The reviews it had are no news, but a new one is.
+func TestRepoReportsOnlyNewReviews(t *testing.T) {
 	t.Parallel()
 	gh := fakegithub.New()
 	defer gh.Close()
 	gh.SetRepo("acme/app", func(*fakegithub.Repo) {})
-	// Thirty open pull requests, #2 the least recently updated, so reviews
-	// are read on #7 to #31. #2 has an old review.
+	// Thirty open pull requests, #2 the least recently updated, with an old
+	// review.
 	for n := 2; n <= 31; n++ {
 		gh.SetPR(fmt.Sprintf("acme/app#%d", n), func(p *fakegithub.PR) {
 			p.Title, p.User, p.HeadSHA = fmt.Sprintf("change %d", n), "alice", "s"
@@ -2104,7 +2104,7 @@ func TestRepoReviewWindowReportsOnlyNewReviews(t *testing.T) {
 	})
 	h.polled(w.ID)
 	if ev := h.events(w.Subject); len(ev) != 0 {
-		t.Fatalf("an ignored comment brought #2 into the review window, and its old review woke: %v", summaries(ev))
+		t.Fatalf("an ignored comment on #2 made its old review wake: %v", summaries(ev))
 	}
 	gh.SetPR("acme/app#3", func(p *fakegithub.PR) {
 		p.Reviews = append(p.Reviews, fakegithub.Comment{ID: 200, User: "bob", State: "APPROVED"})
@@ -2112,8 +2112,8 @@ func TestRepoReviewWindowReportsOnlyNewReviews(t *testing.T) {
 	h.polled(w.ID)
 	events := h.events(w.Subject)
 	wantEvents(t, events, "noisy: github.repo:acme/app: reviews changed (noisy wake 1)")
-	if r := repoEvent(t, events[0]).State.Reviews; len(r) != 1 || r[0].ID.String() != "200" {
-		t.Fatalf("reviews = %+v, want bob's new review on #3", r)
+	if r := repoEvent(t, events[0]).State.Reviews; len(r) != 2 || r[0].ID.String() != "200" {
+		t.Fatalf("reviews = %+v, want bob's new review on #3, then the old one on #2", r)
 	}
 }
 
@@ -2209,8 +2209,8 @@ func TestRepoCommentSummaryNamesTargetAndAuthorWithPRUpdateAndBursts(t *testing.
 	})
 	poll()
 
-	// (c) Bursty comment storm across 25 issues: stored state stays bounded at
-	// recentItems (20) and summary stays bounded with +N more.
+	// (c) Bursty comment storm across 25 issues: the state keeps every comment,
+	// and the summary stays bounded with +N more.
 	for n := 1; n <= 25; n++ {
 		n := n
 		gh.SetIssue(fmt.Sprintf("acme/app#%d", n), func(i *fakegithub.Issue) {
@@ -2243,11 +2243,11 @@ func TestRepoCommentSummaryNamesTargetAndAuthorWithPRUpdateAndBursts(t *testing.
 		t.Fatalf("first event structured comments = %+v", first)
 	}
 	storm := events[2]
-	if !strings.Contains(storm.Summary, "comments changed (#6 by user06, #7 by user07, #8 by user08, #9 by user09, +16 more)") {
-		t.Fatalf("storm summary = %q, want bounded +16 more comment hints", storm.Summary)
+	if !strings.Contains(storm.Summary, "comments changed (#1 by user01, #2 by user02, #3 by user03, #4 by user04, +21 more)") {
+		t.Fatalf("storm summary = %q, want bounded +21 more comment hints", storm.Summary)
 	}
-	if got := len(repoEvent(t, storm).State.Comments); got != recentItems {
-		t.Fatalf("storm stored %d comments, want bounded %d", got, recentItems)
+	if got := len(repoEvent(t, storm).State.Comments); got != 6+25 {
+		t.Fatalf("storm stored %d comments, want the 6 before it and all its 25", got)
 	}
 }
 
@@ -2537,9 +2537,8 @@ func TestRestartKeepsPersistedAPIWatchPolicy(t *testing.T) {
 }
 
 // Restarting rouse serve on a quiet github.repo watch must produce zero false
-// review wakes: both for PRs already inside the 25-PR review window (even with
-// old reviews absent from snapshot.reviews) and for PRs that enter the window
-// after restart. A genuinely new review after restart still wakes.
+// review wakes, also for PRs updated since without a review. A genuinely new
+// review after restart still wakes.
 func TestRepoWatchRestartQuietProducesZeroFalseReviewWakes(t *testing.T) {
 	t.Parallel()
 	gh := fakegithub.New()
@@ -2578,9 +2577,7 @@ watches:
 	subject := "github.repo:acme/app"
 	h.polled("repo")
 
-	// Bring #2 into the 25-PR window via an ignored comment before restart.
-	// Its old review #1 is suppressed (not stored in snapshot.reviews), while
-	// the persisted cursor records #2 in window_reviews with review #1's hash.
+	// An ignored comment updates #2 before the restart.
 	gh.SetPR("acme/app#2", func(p *fakegithub.PR) {
 		p.Comments = append(p.Comments, fakegithub.Comment{ID: 100, User: "me", Body: "rebased"})
 	})
@@ -2598,18 +2595,17 @@ watches:
 		t.Fatalf("quiet restart emitted false review wakes: %v", summaries(ev))
 	}
 
-	// Bring #3 (outside the 25-PR window before restart) into the window after
-	// restart; its persisted pr_updated_at still suppresses old review #2.
+	// One updates #3 after it; the persisted cursor still knows its old review.
 	gh.SetPR("acme/app#3", func(p *fakegithub.PR) {
 		p.Comments = append(p.Comments, fakegithub.Comment{ID: 101, User: "me", Body: "ping"})
 	})
 	h.polled("repo")
 	if ev := h.events(subject); len(ev) != 0 {
-		t.Fatalf("PR entering window after restart woke on old review: %v", summaries(ev))
+		t.Fatalf("a PR updated after restart woke on its old review: %v", summaries(ev))
 	}
 
 	// A genuinely new review after restart still wakes with only the new review
-	// added alongside the baseline review #3.
+	// added alongside the baseline reviews.
 	gh.SetPR("acme/app#2", func(p *fakegithub.PR) {
 		p.Reviews = append(p.Reviews, fakegithub.Comment{ID: 500, User: "carol", State: "APPROVED", Body: "looks great"})
 	})
@@ -2620,8 +2616,8 @@ watches:
 	for _, r := range repoEvent(t, events[0]).State.Reviews {
 		ids = append(ids, r.Author+":"+r.ID.String())
 	}
-	if got := strings.Join(ids, " "); got != "carol:500 alice:3" {
-		t.Fatalf("reviews = %q, want %q", got, "carol:500 alice:3")
+	if got := strings.Join(ids, " "); got != "carol:500 alice:3 dave:2 bob:1" {
+		t.Fatalf("reviews = %q, want %q", got, "carol:500 alice:3 dave:2 bob:1")
 	}
 }
 

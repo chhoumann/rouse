@@ -26,7 +26,7 @@ type Kind interface {
 	ResetKey(spec api.WatchSpec) string
 	Defaults() api.PolicySpec
 	OnceDone() transition.Match
-	Poll(ctx context.Context, cache *source.Cache, cursor json.RawMessage, spec api.WatchSpec) (obs transition.Observation, nextCursor json.RawMessage, changed bool, err error)
+	Poll(ctx context.Context, cache *source.Cache, cursor json.RawMessage, spec api.WatchSpec, policy transition.Policy) (obs transition.Observation, nextCursor json.RawMessage, changed bool, err error)
 	Prepare(prev map[string]any, raw transition.Observation) transition.Observation
 	Derive(prev map[string]any, filtered transition.Observation) transition.Observation
 }
@@ -102,7 +102,7 @@ func (k githubPRKind) Subject(spec api.WatchSpec) (string, error) {
 	return githubSubject("github.pr", source.ParseRef, spec)
 }
 
-func (k githubPRKind) Poll(ctx context.Context, cache *source.Cache, _ json.RawMessage, spec api.WatchSpec) (transition.Observation, json.RawMessage, bool, error) {
+func (k githubPRKind) Poll(ctx context.Context, cache *source.Cache, _ json.RawMessage, spec api.WatchSpec, _ transition.Policy) (transition.Observation, json.RawMessage, bool, error) {
 	ref, err := source.ParseRef(spec.Ref)
 	if err != nil {
 		return nil, nil, false, err
@@ -134,7 +134,7 @@ func (k githubIssueKind) Subject(spec api.WatchSpec) (string, error) {
 	return githubSubject("github.issue", source.ParseRef, spec)
 }
 
-func (k githubIssueKind) Poll(ctx context.Context, cache *source.Cache, _ json.RawMessage, spec api.WatchSpec) (transition.Observation, json.RawMessage, bool, error) {
+func (k githubIssueKind) Poll(ctx context.Context, cache *source.Cache, _ json.RawMessage, spec api.WatchSpec, _ transition.Policy) (transition.Observation, json.RawMessage, bool, error) {
 	ref, err := source.ParseRef(spec.Ref)
 	if err != nil {
 		return nil, nil, false, err
@@ -152,7 +152,7 @@ func (k githubRunKind) Subject(spec api.WatchSpec) (string, error) {
 	return githubSubject("github.run", source.ParseRef, spec)
 }
 
-func (k githubRunKind) Poll(ctx context.Context, cache *source.Cache, _ json.RawMessage, spec api.WatchSpec) (transition.Observation, json.RawMessage, bool, error) {
+func (k githubRunKind) Poll(ctx context.Context, cache *source.Cache, _ json.RawMessage, spec api.WatchSpec, _ transition.Policy) (transition.Observation, json.RawMessage, bool, error) {
 	ref, err := source.ParseRef(spec.Ref)
 	if err != nil {
 		return nil, nil, false, err
@@ -160,11 +160,6 @@ func (k githubRunKind) Poll(ctx context.Context, cache *source.Cache, _ json.Raw
 	obs, changed, err := k.gh.Run(ctx, cache, ref)
 	return obs, nil, changed, err
 }
-
-// recentItems bounds the comments and reviews a repository watch keeps, and
-// so the state every wake carries, to the latest exchange an agent reads on
-// waking.
-const recentItems = 20
 
 type githubRepoKind struct {
 	baseKind
@@ -175,7 +170,7 @@ func (k githubRepoKind) Subject(spec api.WatchSpec) (string, error) {
 	return githubSubject("github.repo", source.ParseRepo, spec)
 }
 
-func (k githubRepoKind) Poll(ctx context.Context, cache *source.Cache, cursor json.RawMessage, spec api.WatchSpec) (transition.Observation, json.RawMessage, bool, error) {
+func (k githubRepoKind) Poll(ctx context.Context, cache *source.Cache, cursor json.RawMessage, spec api.WatchSpec, policy transition.Policy) (transition.Observation, json.RawMessage, bool, error) {
 	ref, err := source.ParseRepo(spec.Ref)
 	if err != nil {
 		return nil, nil, false, err
@@ -186,7 +181,11 @@ func (k githubRepoKind) Poll(ctx context.Context, cache *source.Cache, cursor js
 			return nil, nil, false, err
 		}
 	}
-	obs, next, changed, err := k.gh.Repo(ctx, cache, cur, ref)
+	keeps := func(comments []any) bool {
+		kept := policy.Filter(transition.Observation{"comments": comments})
+		return len(list(kept["comments"])) > 0
+	}
+	obs, next, changed, err := k.gh.Repo(ctx, cache, cur, ref, keeps)
 	if err != nil || !changed {
 		return obs, nil, changed, err
 	}
@@ -220,15 +219,39 @@ func (k githubRepoKind) Prepare(prev map[string]any, raw transition.Observation)
 	return out
 }
 
-// Derive bounds filtered comments and reviews to the newest recentItems and
-// rolls workflows_state up from the workflows left after ignore filters.
-func (k githubRepoKind) Derive(_ map[string]any, filtered transition.Observation) transition.Observation {
+// Derive orders the comments and reviews left after the ignore filters and
+// rolls workflows_state up from the workflows left.
+func (k githubRepoKind) Derive(prev map[string]any, filtered transition.Observation) transition.Observation {
 	out := maps.Clone(filtered)
-	out["comments"] = topRecent(filtered["comments"], "created_at")
-	out["reviews"] = topRecent(filtered["reviews"], "submitted_at")
+	open := func(number string) bool {
+		for _, name := range []string{"issues", "prs"} {
+			if items, _ := filtered[name].(map[string]any); items["#"+number] != nil {
+				return true
+			}
+		}
+		return false
+	}
+	out["comments"] = newestFirst(retireClosed(prev["comments"], filtered["comments"], "number", open), "created_at")
+	out["reviews"] = newestFirst(retireClosed(prev["reviews"], filtered["reviews"], "pr", open), "submitted_at")
 	kept, _ := out["workflows"].(map[string]any)
 	out["workflows_state"] = source.ChecksState(kept)
 	return out
+}
+
+// retireClosed keeps a watch's state from growing for good. Once an item is
+// new, the ones already stored go if their issue or pull request, numbered at
+// path, is no longer open. A new item always stays, and without one nothing
+// goes, so retiring items never makes a change of its own.
+func retireClosed(prev, items any, path string, open func(number string) bool) []any {
+	stored := map[string]bool{}
+	for _, item := range list(prev) {
+		stored[itemID(item)] = true
+	}
+	isNew := func(item any) bool { return !stored[itemID(item)] }
+	if !slices.ContainsFunc(list(items), isNew) {
+		return list(items)
+	}
+	return slices.DeleteFunc(slices.Clone(list(items)), func(item any) bool { return !isNew(item) && !open(field(item, path)) })
 }
 
 type httpJSONKind struct {
@@ -255,7 +278,7 @@ func (k httpJSONKind) Subject(spec api.WatchSpec) (string, error) {
 	return "http.json:" + redact.URL(spec.Ref), nil
 }
 
-func (k httpJSONKind) Poll(ctx context.Context, cache *source.Cache, _ json.RawMessage, spec api.WatchSpec) (transition.Observation, json.RawMessage, bool, error) {
+func (k httpJSONKind) Poll(ctx context.Context, cache *source.Cache, _ json.RawMessage, spec api.WatchSpec, _ transition.Policy) (transition.Observation, json.RawMessage, bool, error) {
 	h := http.Header{}
 	for name, v := range spec.Headers {
 		h.Set(name, v)
@@ -300,20 +323,16 @@ func mergeItems(prev, raw any) []any {
 	return slices.AppendSeq(make([]any, 0, len(byID)), maps.Values(byID))
 }
 
-// topRecent returns the newest recentItems of v, newest first by the timestamp
-// at path (tie-broken by itemID).
-func topRecent(v any, path string) []any {
-	out := slices.Clone(list(v))
-	if out == nil {
-		out = []any{}
-	}
+// newestFirst sorts items by the timestamp at path (tie-broken by itemID).
+func newestFirst(items []any, path string) []any {
+	out := append([]any{}, items...)
 	slices.SortFunc(out, func(a, b any) int {
 		if c := strings.Compare(field(b, path), field(a, path)); c != 0 {
 			return c
 		}
 		return strings.Compare(itemID(b), itemID(a))
 	})
-	return out[:min(len(out), recentItems)]
+	return out
 }
 
 func list(v any) []any {

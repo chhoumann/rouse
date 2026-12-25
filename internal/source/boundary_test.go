@@ -5,37 +5,52 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
 
-// An endpoint that dates its reset in epoch milliseconds, or lies, must not
-// silence its watch for millennia.
-func TestRateLimitWaitIsBounded(t *testing.T) {
+// A poll waits as long as the upstream asks. A time no timestamp can hold, as
+// from a reset in epoch milliseconds, is no time, so it does not silence the
+// watch for millennia.
+func TestRateLimitHonorsEveryValidWait(t *testing.T) {
 	now := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
-	for name, header := range map[string]map[string]string{
-		"reset in milliseconds":  {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1797897600000"},
-		"reset past int64 range": {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "9223372036854775807"},
-		"retry-after seconds":    {"Retry-After": "9000000000"},
-		"retry-after date":       {"Retry-After": "Fri, 31 Dec 9999 23:59:59 GMT"},
+	twoDays := now.Add(48 * time.Hour)
+	for name, tc := range map[string]struct {
+		status int
+		header map[string]string
+		want   time.Time
+	}{
+		"retry-after 48h":         {429, map[string]string{"Retry-After": "172800"}, twoDays},
+		"retry-after 48h date":    {429, map[string]string{"Retry-After": "Thu, 24 Dec 2026 00:00:00 GMT"}, twoDays},
+		"reset in 48h":            {403, map[string]string{"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": strconv.FormatInt(twoDays.Unix(), 10)}, twoDays},
+		"past a time.Duration":    {429, map[string]string{"Retry-After": "10000000000"}, time.Unix(now.Unix()+10000000000, 0)},
+		"last date":               {429, map[string]string{"Retry-After": "Fri, 31 Dec 9999 23:59:59 GMT"}, time.Unix(maxUnix, 0)},
+		"seconds past year 9999":  {429, map[string]string{"Retry-After": "253402300799"}, time.Time{}},
+		"seconds of max int64":    {429, map[string]string{"Retry-After": "9223372036854775807"}, time.Time{}},
+		"seconds past int64":      {429, map[string]string{"Retry-After": "99999999999999999999"}, time.Time{}},
+		"negative seconds":        {429, map[string]string{"Retry-After": "-5"}, time.Time{}},
+		"reset in milliseconds":   {403, map[string]string{"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1797897600000"}, time.Time{}},
+		"reset at max int64":      {403, map[string]string{"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "9223372036854775807"}, time.Time{}},
+		"invalid wait then reset": {429, map[string]string{"Retry-After": "soon", "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": strconv.FormatInt(twoDays.Unix(), 10)}, twoDays},
 	} {
 		t.Run(name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				for k, v := range header {
+				for k, v := range tc.header {
 					w.Header().Set(k, v)
 				}
-				w.WriteHeader(http.StatusTooManyRequests)
+				w.WriteHeader(tc.status)
 			}))
 			defer srv.Close()
-			f := NewFetcher(10*time.Second, func() time.Time { return now })
+			f := NewFetcher(func() time.Time { return now })
 			_, _, err := PollJSON(ctx, f, &Cache{}, srv.URL, nil, map[string]string{"a": "a"})
 			var rl *RateLimitError
 			if !errors.As(err, &rl) {
 				t.Fatalf("err = %v, want a rate limit", err)
 			}
-			if wait := rl.Until.Sub(now); wait != 24*time.Hour {
-				t.Errorf("the watch waits until %v, want it to ask again a day later", rl.Until)
+			if !rl.Until.Equal(tc.want) {
+				t.Errorf("the watch waits until %v, want %v", rl.Until, tc.want)
 			}
 		})
 	}

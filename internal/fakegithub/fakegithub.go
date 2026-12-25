@@ -516,7 +516,11 @@ func (s *Server) workflows(w http.ResponseWriter, r *http.Request) {
 	for _, c := range slices.Backward(repo.Runs) {
 		if id := workflowID(c); !listed[id] {
 			listed[id] = true
-			out = append(out, map[string]any{"id": id, "name": c.Name, "state": cmp.Or(repo.WorkflowStates[id], "active")})
+			path := fmt.Sprintf(".github/workflows/%d.yml", id)
+			if c.Event == "dynamic" {
+				path = fmt.Sprintf("dynamic/%d", id)
+			}
+			out = append(out, map[string]any{"id": id, "name": c.Name, "path": path, "state": cmp.Or(repo.WorkflowStates[id], "active")})
 		}
 	}
 	s.writePage(w, r, out, "workflows")
@@ -598,12 +602,40 @@ func (s *Server) writePage(w http.ResponseWriter, r *http.Request, items []any, 
 	if page <= 0 {
 		page = 1
 	}
+	s.setLink(w, r, page, (len(items)+per-1)/per)
 	lo, hi := min((page-1)*per, len(items)), min(page*per, len(items))
 	if key == "" {
 		s.write(w, r, items[lo:hi])
 		return
 	}
 	s.write(w, r, map[string]any{"total_count": len(items), key: items[lo:hi]})
+}
+
+// setLink adds the RFC 8288 Link header GitHub pages its lists with. A list of
+// one page has none.
+func (s *Server) setLink(w http.ResponseWriter, r *http.Request, page, last int) {
+	var links []string
+	add := func(rel string, page int) {
+		u := *r.URL
+		u.Scheme, u.Host = "http", r.Host
+		q := u.Query()
+		q.Set("page", strconv.Itoa(page))
+		u.RawQuery = q.Encode()
+		links = append(links, fmt.Sprintf(`<%s>; rel="%s"`, &u, rel))
+	}
+	if page > 1 {
+		add("prev", page-1)
+	}
+	if page < last {
+		add("next", page+1)
+		add("last", last)
+	}
+	if page > 1 {
+		add("first", 1)
+	}
+	if len(links) > 0 {
+		w.Header().Set("Link", strings.Join(links, ", "))
+	}
 }
 
 // write serves v as JSON with an ETag. It answers 304, and reports false,
@@ -613,6 +645,8 @@ func (s *Server) write(w http.ResponseWriter, r *http.Request, v any) bool {
 	sum := sha256.Sum256(body)
 	etag := `"` + hex.EncodeToString(sum[:8]) + `"`
 	if r.Header.Get("If-None-Match") == etag {
+		// A 304 need not repeat the Link header (RFC 9110, section 15.4.5).
+		w.Header().Del("Link")
 		s.notModified++
 		w.WriteHeader(http.StatusNotModified)
 		return false

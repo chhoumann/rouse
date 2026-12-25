@@ -138,17 +138,18 @@ func TestWritesWaitForALockUntilTheirContextEnds(t *testing.T) {
 	}
 	unlock := lock(t, path)
 
-	short, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
-	defer cancel()
-	for name, write := range map[string]func() error{
-		"transaction":      func() error { _, err := s.Claim(short, "bot", t0, false); return err },
-		"statement":        func() error { _, err := s.PruneDeliveries(short, t0); return err },
-		"delivery outcome": func() error { return s.Delivered(short, claim, t0) },
+	for name, write := range map[string]func(context.Context) error{
+		"transaction":      func(ctx context.Context) error { _, err := s.Claim(ctx, "bot", t0, false); return err },
+		"statement":        func(ctx context.Context) error { return s.Retry(ctx, claim.Rows[0].ID, t0) },
+		"delivery outcome": func(ctx context.Context) error { return s.Delivered(ctx, claim, t0) },
 	} {
+		// Each has a context of its own, since one that has ended already waits for nothing.
+		short, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
 		began := time.Now()
-		if err := write(); err == nil || time.Since(began) > 3*time.Second {
-			t.Errorf("%s: ended %s after its context did: %v", name, time.Since(began), err)
+		if err := write(short); err == nil || time.Since(began) > 3*time.Second {
+			t.Errorf("%s: returned %v after %s, want an error soon after 100ms", name, err, time.Since(began))
 		}
+		cancel()
 	}
 
 	done := make(chan error, 1)
@@ -166,7 +167,9 @@ func TestWritesWaitForALockUntilTheirContextEnds(t *testing.T) {
 		t.Fatalf("the write failed after the lock was gone: %v", err)
 	}
 	// With nothing in the way, an outcome lands though its context has ended.
-	if err := s.Delivered(short, claim, t0); err != nil {
+	ended, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := s.Delivered(ended, claim, t0); err != nil {
 		t.Fatal(err)
 	}
 	if rows, _ := s.Outbox(ctx, Delivered, 0); len(rows) != 1 {

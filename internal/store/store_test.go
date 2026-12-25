@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"maps"
 	"os"
@@ -24,13 +23,6 @@ var (
 	ctx = context.Background()
 	t0  = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 )
-
-// Tests mostly wait for commits to reach the disk, so more of them run at once
-// than there are CPUs. A -parallel flag still wins.
-func TestMain(m *testing.M) {
-	flag.Set("test.parallel", "16")
-	os.Exit(m.Run())
-}
 
 func open(t *testing.T, path string) *Store {
 	t.Helper()

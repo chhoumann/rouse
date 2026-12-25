@@ -9,7 +9,38 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      go: ${{ steps.filter.outputs.go }}
+      spock: ${{ steps.filter.outputs.spock }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: filter
+        env:
+          # A pull request is checked out as a merge commit, whose first parent is the base.
+          BASE: ${{ github.event_name == 'push' && github.event.before || 'HEAD^' }}
+        run: |
+          go=false spock=false
+          if git diff --name-only --no-renames -z "$BASE" HEAD >"$RUNNER_TEMP/changed"; then
+            while IFS= read -r -d '' path; do
+              case $path in
+                *.go | go.mod | go.sum | go.work | go.work.sum | cmd/* | internal/* | spec/* | .github/workflows/*) go=true spock=true ;;
+                examples/*) go=true ;; # The Go tests load the example configs.
+              esac
+            done <"$RUNNER_TEMP/changed"
+          else
+            # A new branch or a force push has no base to compare with, so run everything.
+            go=true spock=true
+          fi
+          printf '%s\n' "go=$go" "spock=$spock" | tee -a "$GITHUB_OUTPUT"
+
+  # A job skipped by its `if` still satisfies a required check.
   test:
+    needs: changes
+    if: needs.changes.outputs.go == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -21,6 +52,8 @@ jobs:
       - run: go test -race ./...
 
   spock:
+    needs: changes
+    if: needs.changes.outputs.spock == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -30,6 +63,8 @@ jobs:
       - run: ./spec/check-spock.sh
 
   cross-build:
+    needs: changes
+    if: needs.changes.outputs.go == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

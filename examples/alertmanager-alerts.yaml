@@ -22,7 +22,6 @@ targets:
   oncall-agent:
     type: exec
     command: [/usr/local/bin/triage, --, "{{.Subject}}"]
-    timeout: 2m
 
 routes:
   - name: alertmanager

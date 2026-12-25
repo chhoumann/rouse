@@ -129,26 +129,40 @@ func TestWritesWaitForALockUntilTheirContextEnds(t *testing.T) {
 	t.Parallel()
 	path := tempDB(t)
 	s := open(t, path)
-	if _, err := s.Apply(ctx, t0, Batch{Updates: []Update{observe("s", map[string]any{"v": 1}, "bot")}}); err != nil {
+	var updates []Update
+	for _, stream := range []string{"a", "b", "c"} {
+		updates = append(updates, observe(stream, map[string]any{"v": 1}, "bot"))
+	}
+	if _, err := s.Apply(ctx, t0, Batch{Updates: updates}); err != nil {
 		t.Fatal(err)
 	}
-	claim, err := s.Claim(ctx, "bot", t0, false)
-	if err != nil || claim == nil {
-		t.Fatal(claim, err)
+	var claims []*Claim
+	for range 2 {
+		claim, err := s.Claim(ctx, "bot", t0, false)
+		if err != nil || claim == nil {
+			t.Fatal(claim, err)
+		}
+		claims = append(claims, claim)
+	}
+	pending, err := s.Outbox(ctx, Pending, 0)
+	if err != nil || len(pending) != 1 {
+		t.Fatal(pending, err)
 	}
 	unlock := lock(t, path)
 
-	short, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
-	defer cancel()
-	for name, write := range map[string]func() error{
-		"transaction":      func() error { _, err := s.Claim(short, "bot", t0, false); return err },
-		"statement":        func() error { _, err := s.PruneDeliveries(short, t0); return err },
-		"delivery outcome": func() error { return s.Delivered(short, claim, t0) },
+	for name, write := range map[string]func(context.Context) error{
+		"transaction":      func(ctx context.Context) error { _, err := s.Claim(ctx, "bot", t0, false); return err },
+		"statement":        func(ctx context.Context) error { return s.Retry(ctx, pending[0].ID, t0) },
+		"delivery outcome": func(ctx context.Context) error { return s.Delivered(ctx, claims[0], t0) },
 	} {
+		// Each has a context of its own, since one that has ended already waits for
+		// nothing. It outlasts a busyRound, so the write has to try again.
+		short, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 		began := time.Now()
-		if err := write(); err == nil || time.Since(began) > 3*time.Second {
-			t.Errorf("%s: ended %s after its context did: %v", name, time.Since(began), err)
+		if err := write(short); err == nil || short.Err() == nil || time.Since(began) > 3*time.Second {
+			t.Errorf("%s: returned %v after %s, want an error soon after 500ms", name, err, time.Since(began))
 		}
+		cancel()
 	}
 
 	done := make(chan error, 1)
@@ -166,11 +180,17 @@ func TestWritesWaitForALockUntilTheirContextEnds(t *testing.T) {
 		t.Fatalf("the write failed after the lock was gone: %v", err)
 	}
 	// With nothing in the way, an outcome lands though its context has ended.
-	if err := s.Delivered(short, claim, t0); err != nil {
-		t.Fatal(err)
+	expired, cancel := context.WithTimeout(ctx, 0)
+	defer cancel()
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	for i, ended := range []context.Context{expired, canceled} {
+		if err := s.Delivered(ended, claims[i], t0); err != nil {
+			t.Errorf("%v: %v", ended.Err(), err)
+		}
 	}
-	if rows, _ := s.Outbox(ctx, Delivered, 0); len(rows) != 1 {
-		t.Fatalf("%d delivered rows, want 1", len(rows))
+	if rows, _ := s.Outbox(ctx, Delivered, 0); len(rows) != 2 {
+		t.Fatalf("%d delivered rows, want 2", len(rows))
 	}
 }
 

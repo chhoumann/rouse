@@ -18,6 +18,7 @@ func PollJSON(ctx context.Context, f *Fetcher, cache *Cache, url string, header 
 	}
 	var doc any
 	if err := transition.Decode(body, &doc); err != nil {
+		cache.drop(url)
 		return nil, false, fmt.Errorf("GET %s: %w", redact.URL(url), err)
 	}
 	return Extract(doc, fields), true, nil

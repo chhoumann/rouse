@@ -41,6 +41,5 @@ targets:
   orca:
     type: exec
     command: [orca, agent, send, "--id={{.Args.session}}", "--text=rouse: {{.Summary}}"]
-    timeout: 30s
     # A session that was offline gets one message with the latest state.
     coalesce: true

@@ -3,7 +3,8 @@ set -euo pipefail
 
 version=0.18.0
 bin=${SPOCK_BIN:-$(command -v spock || true)}
-if [[ -z "$bin" ]]; then
+# Another version on PATH is fine: the pinned one is used instead.
+if [[ -z "${SPOCK_BIN:-}" && ( -z "$bin" || "$("$bin" --version 2>/dev/null)" != "spock $version" ) ]]; then
     cache=${XDG_CACHE_HOME:-$HOME/.cache}/spock/$version
     bin=$cache/spock
     if [[ ! -x "$bin" ]]; then

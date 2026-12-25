@@ -111,7 +111,7 @@ func TestClaimUpdatesDoNotTouchNewlyArrivedPendingRows(t *testing.T) {
 			case "delivered":
 				err = s.Delivered(ctx, c, later)
 			case "failed":
-				err = s.Failed(ctx, c, retryAt, 1, "boom")
+				err = s.Failed(ctx, c, retryAt, 1, time.Time{}, "boom")
 			case "release":
 				err = s.Release(ctx, c, retryAt)
 			}
@@ -161,7 +161,7 @@ func TestCrashRecoveryAndDeadLetter(t *testing.T) {
 	if c == nil || c.Rows[0].Attempts != 2 {
 		t.Fatalf("after orphan reset: %+v, want the row on attempt 2", c)
 	}
-	if err := s.Failed(ctx, c, t0.Add(2*time.Minute), 2, "boom"); err != nil {
+	if err := s.Failed(ctx, c, t0.Add(2*time.Minute), 2, time.Time{}, "boom"); err != nil {
 		t.Fatal(err)
 	}
 	dead, _ := s.Outbox(ctx, Dead, 10)
@@ -248,7 +248,7 @@ func TestOutboxSurvivesCrashes(t *testing.T) {
 						deliveredEventTargets[eventTarget{r.EventID, tgt}] = true
 					}
 				case outcomeFailed:
-					if err := s.Failed(ctx, c, now.Add(time.Duration(rng.IntN(3))*time.Second), 1000, "down"); err != nil {
+					if err := s.Failed(ctx, c, now.Add(time.Duration(rng.IntN(3))*time.Second), 1000, time.Time{}, "down"); err != nil {
 						t.Fatal(err)
 					}
 				case outcomeCrash:
@@ -325,7 +325,7 @@ func TestNextAttemptAtWaitsForTheBlockedHead(t *testing.T) {
 	enqueue(t, s, "a", 1, t0)
 	c, _ := s.Claim(ctx, "bot", t0, false)
 	retry := t0.Add(5 * time.Minute)
-	if err := s.Failed(ctx, c, retry, 10, "down"); err != nil {
+	if err := s.Failed(ctx, c, retry, 10, time.Time{}, "down"); err != nil {
 		t.Fatal(err)
 	}
 	enqueue(t, s, "a", 2, t0.Add(time.Second))
@@ -381,7 +381,7 @@ func TestDeliveredFailedReleaseRejectEmptyClaim(t *testing.T) {
 	if err != nil || c == nil {
 		t.Fatalf("claim: %+v %v", c, err)
 	}
-	if err := s.Failed(ctx, c, t0.Add(time.Minute), 1, "boom"); err != nil {
+	if err := s.Failed(ctx, c, t0.Add(time.Minute), 1, time.Time{}, "boom"); err != nil {
 		t.Fatal(err)
 	}
 	// Also keep one row actively delivering to ensure empty claims cannot mutate it.
@@ -394,7 +394,7 @@ func TestDeliveredFailedReleaseRejectEmptyClaim(t *testing.T) {
 		if err := s.Delivered(ctx, bad, t0); err == nil {
 			t.Errorf("Delivered(%#v) succeeded, want error", bad)
 		}
-		if err := s.Failed(ctx, bad, t0.Add(time.Minute), 1, "bad"); err == nil {
+		if err := s.Failed(ctx, bad, t0.Add(time.Minute), 1, time.Time{}, "bad"); err == nil {
 			t.Errorf("Failed(%#v) succeeded, want error", bad)
 		}
 		if err := s.Release(ctx, bad, t0); err == nil {
@@ -426,7 +426,7 @@ func TestRetryWhileNewerRowDeliveringDoesNotSpinOrSteal(t *testing.T) {
 				t.Fatalf("claim row 1: %+v %v", c1, err)
 			}
 			row1ID := c1.Rows[0].ID
-			if err := s.Failed(ctx, c1, t0.Add(time.Minute), 1, "boom"); err != nil {
+			if err := s.Failed(ctx, c1, t0.Add(time.Minute), 1, time.Time{}, "boom"); err != nil {
 				t.Fatal(err)
 			}
 
@@ -858,7 +858,7 @@ func TestDeliveryHealth(t *testing.T) {
 	}
 	fail := func(c *Claim, maxAttempts int) {
 		t.Helper()
-		if err := s.Failed(ctx, c, now.Add(5*time.Minute), maxAttempts, "down"); err != nil {
+		if err := s.Failed(ctx, c, now.Add(5*time.Minute), maxAttempts, time.Time{}, "down"); err != nil {
 			t.Fatal(err)
 		}
 	}

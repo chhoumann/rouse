@@ -1,17 +1,20 @@
-// Package outbox delivers queued wakes to targets with per-target workers,
-// retries and per-subject coalescing.
+// Package outbox delivers queued wakes to targets: in order for each stream and
+// target, at the same time across streams, with retries and coalescing.
 package outbox
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
+	"math"
 	"math/rand/v2"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/chhoumann/rouse/internal/store"
@@ -20,10 +23,12 @@ import (
 	"github.com/chhoumann/rouse/internal/transition"
 )
 
-// Worker drains the outbox with one goroutine per target. Run one per database.
+// Worker drains the outbox. Run one per database.
 type Worker struct {
 	Store   *store.Store
 	Targets map[string]*target.Target
+	// Inline applies to inline webhooks, which have no target to configure it.
+	Inline target.Delivery
 	// CheckInline, when set, vets an inline webhook's URL before each delivery,
 	// given the origin of the watch that queued it.
 	CheckInline func(watchOrigin, url string) error
@@ -31,8 +36,8 @@ type Worker struct {
 	// gone, once that wake is recorded as dead.
 	Unwatch func(ctx context.Context, watchID string)
 	Now     func() time.Time
-	// Backoff after the nth failure is BackoffBase * 2^(n-1), capped at
-	// BackoffMax, with jitter down to half.
+	// BackoffBase and BackoffMax are for targets that do not set their own. Zero
+	// means DefaultBackoffBase and DefaultBackoffMax.
 	BackoffBase, BackoffMax time.Duration
 	Log                     *slog.Logger
 	// Spans logs the queue wait and delivery of each wake. Nil drops them.
@@ -130,12 +135,19 @@ func (w *Worker) Run(ctx context.Context) {
 }
 
 func (w *Worker) reapUnknownLoop(ctx context.Context, known []string, wake <-chan struct{}) {
+	failures := 0
 	for {
 		now := w.now()
+		var retry <-chan time.Time
 		if dead, err := w.Store.FailUnknownTargets(ctx, known, now); err != nil && ctx.Err() == nil {
 			w.log().Error("outbox fail unknown targets", "err", err)
-		} else if len(dead) > 0 {
-			w.log().Warn("dead-lettered rows for unknown targets", "count", len(dead))
+			failures++
+			retry = time.After(w.backoff(target.Delivery{}, failures))
+		} else {
+			failures = 0
+			if len(dead) > 0 {
+				w.log().Warn("dead-lettered rows for unknown targets", "count", len(dead))
+			}
 			for _, r := range dead {
 				w.logQueued(r, now, outcomeDead)
 			}
@@ -144,38 +156,88 @@ func (w *Worker) reapUnknownLoop(ctx context.Context, known []string, wake <-cha
 		case <-ctx.Done():
 			return
 		case <-wake:
+		case <-retry:
 		}
 	}
 }
 
+// delivery is the policy of a target, or of inline webhooks.
+func (w *Worker) delivery(targetName string) target.Delivery {
+	if t := w.Targets[targetName]; t != nil {
+		return t.Delivery
+	}
+	return w.Inline
+}
+
+// runTarget starts a delivery for every stream with a wake due for the target,
+// up to its concurrency. The store hands out no second claim for a stream before
+// the first is recorded, so each stream stays in order.
 func (w *Worker) runTarget(ctx context.Context, name string, wake <-chan struct{}) {
-	for {
-		for {
-			delivered, err := w.DeliverOne(ctx, name)
+	limit := w.delivery(name).Concurrency
+	var deliveries sync.WaitGroup
+	defer deliveries.Wait()
+	var inFlight atomic.Int64
+	// One signal stands for any number of deliveries that finished since the last,
+	// so that none of them waits for this loop, which may be busy claiming.
+	done := make(chan struct{}, 1)
+	failures := 0
+	for ctx.Err() == nil {
+		var due <-chan time.Time
+		if limit == 0 || inFlight.Load() < int64(limit) {
+			claim, wait, err := w.next(ctx, name)
 			if err != nil && ctx.Err() == nil {
 				w.log().Error("outbox", "target", name, "err", err)
+				failures++
+				wait = w.backoff(target.Delivery{}, failures)
+			} else {
+				failures = 0
 			}
-			if !delivered || ctx.Err() != nil {
-				break
+			if claim != nil {
+				inFlight.Add(1)
+				deliveries.Go(func() {
+					if err := w.deliver(ctx, claim); err != nil && ctx.Err() == nil {
+						w.log().Error("outbox", "target", name, "err", err)
+					}
+					inFlight.Add(-1)
+					select {
+					case done <- struct{}{}:
+					default:
+					}
+				})
+				continue
+			}
+			if wait >= 0 {
+				due = time.After(wait)
 			}
 		}
-		if ctx.Err() != nil {
-			return
-		}
-		wait := time.Hour
-		if at, ok, err := w.Store.NextAttemptAt(ctx, name); err == nil && ok {
-			wait = max(at.Sub(w.now()), 0) + time.Millisecond
-		}
-		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
-			timer.Stop()
-			return
 		case <-wake:
-		case <-timer.C:
+		case <-done:
+		case <-due:
 		}
-		timer.Stop()
 	}
+}
+
+// next claims a wake that is due for the target. Without one, wait is how long
+// until one is, or negative if only a new wake or a finished delivery can bring it.
+func (w *Worker) next(ctx context.Context, name string) (claim *store.Claim, wait time.Duration, err error) {
+	if claim, err = w.claim(ctx, name); err != nil || claim != nil {
+		return claim, 0, err
+	}
+	at, ok, err := w.Store.NextAttemptAt(ctx, name)
+	if err != nil || !ok {
+		return nil, -1, err
+	}
+	return nil, max(at.Sub(w.now()), 0), nil
+}
+
+func (w *Worker) claim(ctx context.Context, name string) (*store.Claim, error) {
+	t := w.Targets[name]
+	if t == nil && name != target.InlineWebhookName {
+		return nil, nil
+	}
+	return w.Store.Claim(ctx, name, w.now(), t != nil && t.Coalesce)
 }
 
 // What became of a hop, beyond the ok or error of its status.
@@ -201,21 +263,42 @@ func (w *Worker) logQueued(r store.OutboxRow, start time.Time, outcome string) t
 // DeliverOne claims and delivers one group of rows for targetName. It reports
 // whether anything was claimed.
 func (w *Worker) DeliverOne(ctx context.Context, targetName string) (bool, error) {
-	isInline := targetName == target.InlineWebhookName
-	t := w.Targets[targetName]
-	if t == nil && !isInline {
-		return false, nil
-	}
-	coalesce := false
-	maxAttempts := target.DefaultMaxAttempts
-	if t != nil {
-		coalesce = t.Coalesce
-		maxAttempts = t.MaxAttempts
-	}
-	claim, err := w.Store.Claim(ctx, targetName, w.now(), coalesce)
+	claim, err := w.claim(ctx, targetName)
 	if err != nil || claim == nil {
 		return false, err
 	}
+	return true, w.deliver(ctx, claim)
+}
+
+// send makes one attempt at the wake env, which last is the newest row of.
+func (w *Worker) send(ctx context.Context, last store.OutboxRow, env target.Envelope) error {
+	t := w.Targets[last.Target]
+	if t != nil && len(last.Webhook) == 0 {
+		return t.Deliver(ctx, env)
+	}
+	if len(last.Webhook) == 0 {
+		return errors.New("inline webhook row missing webhook spec")
+	}
+	var spec target.WebhookSpec
+	if err := json.Unmarshal(last.Webhook, &spec); err != nil {
+		return err
+	}
+	if t != nil {
+		return t.DeliverWithSpec(ctx, spec, env)
+	}
+	if w.CheckInline != nil {
+		if err := w.CheckInline(last.WatchOrigin, spec.URL); err != nil {
+			return err
+		}
+	}
+	ctx, cancel := w.Inline.WithTimeout(ctx)
+	defer cancel()
+	return target.DeliverWebhook(ctx, spec, env)
+}
+
+// deliver makes one attempt at a claim and records what came of it.
+func (w *Worker) deliver(ctx context.Context, claim *store.Claim) error {
+	policy := w.delivery(claim.Target)
 	claimed, started := w.now(), time.Now()
 	earlier, last := claim.Rows[:len(claim.Rows)-1], claim.Rows[len(claim.Rows)-1]
 	// The delivery belongs to the trace of the wake it carries, the newest.
@@ -223,40 +306,33 @@ func (w *Worker) DeliverOne(ctx context.Context, targetName string) (bool, error
 	span := trace.Span{Context: queued.Child(), Parent: queued.SpanID, Op: trace.OpDeliver}
 	env, err := envelope(claim.Rows)
 	hop := &target.Hop{Trace: span.Context}
-	hopCtx := target.WithHop(ctx, hop)
 	if err == nil {
-		if isInline {
-			if len(last.Webhook) == 0 {
-				err = errors.New("inline webhook row missing webhook spec")
-			} else {
-				var spec target.WebhookSpec
-				err = json.Unmarshal(last.Webhook, &spec)
-				if err == nil && w.CheckInline != nil {
-					err = w.CheckInline(last.WatchOrigin, spec.URL)
-				}
-				if err == nil {
-					err = target.DeliverWebhook(hopCtx, spec, env)
-				}
-			}
-		} else if len(last.Webhook) > 0 {
-			var spec target.WebhookSpec
-			if err = json.Unmarshal(last.Webhook, &spec); err == nil {
-				err = t.DeliverWithSpec(hopCtx, spec, env)
-			}
-		} else {
-			err = t.Deliver(hopCtx, env)
-		}
+		err = w.send(target.WithHop(ctx, hop), last, env)
 	}
 	permanent, isPermanent := errors.AsType[*target.PermanentError](err)
+	// A row coalesced into a retrying backlog must not reset its backoff.
+	attempts := 0
+	for _, r := range claim.Rows {
+		attempts = max(attempts, r.Attempts)
+	}
+	maxAttempts := cmp.Or(policy.MaxAttempts, math.MaxInt)
 	if isPermanent {
 		maxAttempts = 0 // Every row has used up its attempts.
 	}
+	var retryAt, queuedBefore time.Time
+	if err != nil {
+		retryAt = w.retryAt(policy, attempts, hop.RetryAfter)
+		if policy.RetryDeadline > 0 {
+			queuedBefore = ceilMS(retryAt.Add(-policy.RetryDeadline))
+		}
+	}
+	dies := func(r store.OutboxRow) bool { return r.Attempts >= maxAttempts || r.CreatedAt.Before(queuedBefore) }
 	span.Duration, span.Failed, span.HTTPStatus = time.Since(started), err != nil, hop.HTTPStatus
 	switch {
 	case err == nil:
 	case ctx.Err() != nil:
 		span.Outcome = outcomeReleased
-	case last.Attempts >= maxAttempts:
+	case dies(last):
 		span.Outcome = outcomeDead
 	default:
 		span.Outcome = outcomeRetry
@@ -267,44 +343,40 @@ func (w *Worker) DeliverOne(ctx context.Context, targetName string) (bool, error
 	for _, r := range earlier {
 		if err == nil {
 			w.logQueued(r, claimed, outcomeCoalesced)
-		} else if ctx.Err() == nil && r.Attempts >= maxAttempts {
+		} else if ctx.Err() == nil && dies(r) {
 			w.logQueued(r, claimed, outcomeDead)
 		}
 	}
 	if err != nil {
 		if ctx.Err() != nil {
-			return true, w.record(ctx, func(ctx context.Context) error {
+			return w.record(ctx, func(ctx context.Context) error {
 				return w.Store.Release(ctx, claim, w.now())
 			})
-		}
-		// A row coalesced into a retrying backlog must not reset its backoff.
-		attempts := 0
-		for _, r := range claim.Rows {
-			attempts = max(attempts, r.Attempts)
 		}
 		level := slog.LevelWarn
 		if isPermanent {
 			level = slog.LevelError
 		}
-		attrs := []any{"target", targetName, "subject", last.Subject, "event", last.EventID, "watch_id", last.WatchID, "attempt", attempts, "permanent", isPermanent}
+		attrs := []any{"target", claim.Target, "subject", last.Subject, "event", last.EventID, "watch_id", last.WatchID, "attempt", attempts, "permanent", isPermanent}
 		if hop.ExitCode != 0 {
 			attrs = append(attrs, "exit_code", hop.ExitCode)
 		}
 		if hop.HTTPStatus != 0 {
 			attrs = append(attrs, "http_status", hop.HTTPStatus)
 		}
-		w.log().Log(ctx, level, "delivery failed", append(attrs, "err", err)...)
+		msg := target.Truncate(err.Error())
+		w.log().Log(ctx, level, "delivery failed", append(attrs, "err", msg)...)
 		recordErr := w.record(ctx, func(ctx context.Context) error {
-			return w.Store.Failed(ctx, claim, w.now().Add(w.backoff(attempts)), maxAttempts, err.Error())
+			return w.Store.Failed(ctx, claim, retryAt, maxAttempts, queuedBefore, msg)
 		})
 		// A stop before this leaves the watch to its next wake, which fails the same way.
 		if recordErr == nil && isPermanent && permanent.Unwatch && last.WatchID != "" && w.Unwatch != nil {
 			w.Unwatch(ctx, last.WatchID)
 		}
-		return true, recordErr
+		return recordErr
 	}
-	w.log().Info("delivered", "target", targetName, "subject", last.Subject, "event", last.EventID, "count", len(claim.Rows))
-	return true, w.record(ctx, func(ctx context.Context) error {
+	w.log().Info("delivered", "target", claim.Target, "subject", last.Subject, "event", last.EventID, "count", len(claim.Rows))
+	return w.record(ctx, func(ctx context.Context) error {
 		return w.Store.Delivered(ctx, claim, w.now())
 	})
 }
@@ -322,28 +394,45 @@ func (w *Worker) record(ctx context.Context, write func(context.Context) error) 
 		w.log().Error("record delivery outcome", "err", err)
 		select {
 		case <-ctx.Done():
-		case <-time.After(w.backoff(attempt)):
+		case <-time.After(w.backoff(target.Delivery{}, attempt)):
 		}
 	}
 }
 
-func (w *Worker) backoff(attempt int) time.Duration {
-	base := w.BackoffBase
-	if base <= 0 {
-		base = DefaultBackoffBase
+// retryAt is when to try again after the given number of attempts: once the
+// backoff is over, and not before the receiver asked.
+func (w *Worker) retryAt(policy target.Delivery, attempts int, after *target.RetryAfter) time.Time {
+	now := w.now()
+	at := now.Add(w.backoff(policy, attempts))
+	if after != nil {
+		if asked := after.Time(now); asked.After(at) {
+			at = asked
+		}
 	}
-	capDur := w.BackoffMax
-	if capDur <= 0 {
-		capDur = DefaultBackoffMax
+	return ceilMS(at) // Not early.
+}
+
+// ceilMS rounds up to the milliseconds the store keeps, which drops the rest.
+func ceilMS(t time.Time) time.Time {
+	return t.Add(time.Millisecond - 1).Truncate(time.Millisecond)
+}
+
+// backoff is the wait after the nth failure: base * 2^(n-1) up to a cap, less up
+// to half of it, so that wakes which failed together do not all return together.
+func (w *Worker) backoff(policy target.Delivery, attempt int) time.Duration {
+	base := cmp.Or(policy.BackoffBase, w.BackoffBase, DefaultBackoffBase)
+	limit := cmp.Or(policy.BackoffMax, w.BackoffMax, DefaultBackoffMax)
+	if policy.BackoffBase > 0 && policy.BackoffMax == 0 {
+		limit = max(limit, base)
 	}
-	if base > capDur {
-		base = capDur
+	d := min(base, limit)
+	for i := 1; i < attempt && d < limit; i++ {
+		if d > limit/2 {
+			d = limit
+		} else {
+			d *= 2
+		}
 	}
-	d := base
-	for i := 1; i < attempt && d < capDur; i++ {
-		d *= 2
-	}
-	d = min(d, capDur)
 	return d/2 + rand.N(d/2+1)
 }
 

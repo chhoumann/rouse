@@ -112,8 +112,10 @@ type Claim struct {
 }
 
 // Claim claims the head pending row for target that has been due longest. When
-// coalesce is true, every pending row of its (stream, target) joins the claim.
-// Claim returns nil when nothing is due for target.
+// coalesce is true, the pending rows of its (stream, target) behind it join the
+// claim, up to the first that is not due: a retried head must not take along a
+// row that its receiver asked to wait. Claim returns nil when nothing is due for
+// target, and on any error, also when only the commit fails.
 func (s *Store) Claim(ctx context.Context, target string, now time.Time, coalesce bool) (*Claim, error) {
 	var claim *Claim
 	err := s.tx(ctx, func(tx *sql.Tx) error {
@@ -128,7 +130,7 @@ func (s *Store) Claim(ctx context.Context, target string, now time.Time, coalesc
 		}
 		var rows []OutboxRow
 		if coalesce {
-			if _, err := tx.StmtContext(ctx, s.stmts.claimStream).ExecContext(ctx, Delivering, stream, target); err != nil {
+			if _, err := tx.StmtContext(ctx, s.stmts.claimStream).ExecContext(ctx, Delivering, stream, target, ms(now)); err != nil {
 				return err
 			}
 			rows, err = scanOutboxRows(tx.StmtContext(ctx, s.stmts.claimedStream).QueryContext(ctx, stream, target))
@@ -144,7 +146,10 @@ func (s *Store) Claim(ctx context.Context, target string, now time.Time, coalesc
 		claim = &Claim{Stream: stream, Target: target, Rows: rows}
 		return nil
 	})
-	return claim, err
+	if err != nil {
+		return nil, err
+	}
+	return claim, nil
 }
 
 // Delivered marks every row of the claim delivered.
@@ -162,18 +167,19 @@ func (s *Store) Delivered(ctx context.Context, c *Claim, now time.Time) error {
 }
 
 // Failed returns the claim's rows to the queue at retryAt, or marks a row dead
-// once it has used maxAttempts. A dead row keeps the time it died in
-// next_attempt_at.
-func (s *Store) Failed(ctx context.Context, c *Claim, retryAt time.Time, maxAttempts int, errMsg string) error {
+// once it has used maxAttempts or if it was queued before queuedBefore. A dead
+// row keeps the time it died in next_attempt_at. Bounding errMsg is up to the
+// caller.
+func (s *Store) Failed(ctx context.Context, c *Claim, retryAt time.Time, maxAttempts int, queuedBefore time.Time, errMsg string) error {
 	if c == nil || c.Stream == "" || c.Target == "" {
 		return errors.New("empty claim")
 	}
 	_, err := s.execWrite(ctx, `
 		UPDATE outbox INDEXED BY outbox_active_group
-		SET status = CASE WHEN attempts >= ? THEN ? ELSE ? END,
-			next_attempt_at = CASE WHEN attempts >= ? THEN ? ELSE ? END, last_error = ?
-		WHERE stream = ? AND target = ? AND `+activeOutbox+` AND status = '`+Delivering+`'`,
-		maxAttempts, Dead, Pending, maxAttempts, ms(s.now()), ms(retryAt), truncate(errMsg), c.Stream, c.Target)
+		SET status = CASE WHEN attempts >= ?1 OR created_at < ?2 THEN '`+Dead+`' ELSE '`+Pending+`' END,
+			next_attempt_at = CASE WHEN attempts >= ?1 OR created_at < ?2 THEN ?3 ELSE ?4 END, last_error = ?5
+		WHERE stream = ?6 AND target = ?7 AND `+activeOutbox+` AND status = '`+Delivering+`'`,
+		maxAttempts, ms(queuedBefore), ms(s.now()), ms(retryAt), errMsg, c.Stream, c.Target)
 	return err
 }
 

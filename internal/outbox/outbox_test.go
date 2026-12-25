@@ -163,13 +163,13 @@ func TestBackoffIsCappedWithJitter(t *testing.T) {
 	w := &Worker{BackoffBase: time.Second, BackoffMax: time.Minute}
 	for attempt, want := range map[int]time.Duration{1: time.Second, 3: 4 * time.Second, 10: time.Minute, 500: time.Minute} {
 		for range 50 {
-			if d := w.backoff(attempt); d < want/2 || d > want {
+			if d := w.backoff(target.Delivery{}, attempt); d < want/2 || d > want {
 				t.Fatalf("backoff(%d) = %s, want within [%s, %s]", attempt, d, want/2, want)
 			}
 		}
 	}
 	long := &Worker{BackoffBase: 10 * time.Second, BackoffMax: time.Hour}
-	if d := long.backoff(31); d < 30*time.Minute || d > time.Hour {
+	if d := long.backoff(target.Delivery{}, 31); d < 30*time.Minute || d > time.Hour {
 		t.Fatalf("backoff(31) with a 10s base = %s, want within [30m, 1h]", d)
 	}
 }
@@ -363,7 +363,7 @@ func TestDeliverOneReleasesClaimOnCancel(t *testing.T) {
 	}}}); err != nil {
 		t.Fatal(err)
 	}
-	slow, err := target.New("slow", target.Config{Type: "webhook", URL: srv.URL, MaxAttempts: 1})
+	slow, err := target.New("slow", target.Config{Type: "webhook", URL: srv.URL, DeliveryConfig: target.DeliveryConfig{MaxAttempts: 1}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -424,7 +424,7 @@ func TestZeroValueWorkerIsSafe(t *testing.T) {
 	// Notify on zero-value Worker before Run must not panic or block.
 	w.Notify()
 	w.Notify()
-	if d := w.backoff(1); d <= 0 {
+	if d := w.backoff(target.Delivery{}, 1); d <= 0 {
 		t.Fatalf("zero-value worker backoff = %s, want > 0", d)
 	}
 	if ok, err := w.DeliverOne(ctx, "bot"); !ok || err != nil {

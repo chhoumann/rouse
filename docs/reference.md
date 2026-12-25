@@ -17,7 +17,7 @@ rouse has four parts. None of them knows about a particular agent or chat tool. 
 1. **Sources** turn the world into observations, which are maps of named JSON fields. Pollers send conditional requests (`ETag`, `Last-Modified`). A `304 Not Modified` response does no work. A poll's validators are kept only once its result is stored, so a poll that fails part way never hides a change from the next one. Webhook routes authenticate each delivery, dedupe it by its delivery ID when it has one, and extract fields from the payload.
 2. **The transition engine** (`internal/transition`) is a pure function, `Evaluate(prev, next, policy, now)`. It drops ignored list items and map entries, fingerprints the result as canonical JSON with SHA-256 (numbers compare by value, so `1` and `1.0` match), and compares it with the stored snapshot. A change to a substantive field always wakes and resets the noisy budget. A change to noisy fields only wakes while the budget lasts (`max_noisy_wakes`, `cooldown`). A change to quiet fields alone never wakes. Predicates can gate wakes (`emit_when`, `suppress_when`) and complete a subject (`auto_complete`). The change that completes a subject wakes unless a predicate gates it, even on its first observation or when it touched only quiet fields or noisy ones past the budget.
 3. **The store** (`internal/store`) is SQLite in WAL mode. One transaction records the webhook delivery ID, the new snapshot, the audit event, and the outbox rows. A crash leaves either all of them or none.
-4. **The outbox and targets** deliver wakes with one worker per target, so a slow or failing target never stalls the others. Each worker retries failures with capped exponential backoff and jitter, and marks a row dead after `max_attempts`, or at once on a [permanent failure](#failed-deliveries). Each subject delivers to each target in order. With `coalesce: true`, a backlog (a laptop asleep, a target down) arrives as one wake with the latest state and a list of the earlier transitions. There are two targets: `exec` runs a command with no shell, and `webhook` posts JSON.
+4. **The outbox and targets** deliver wakes. Each watch, and each subject of a route, has its own queue per target. A queue delivers in order and one at a time, and different queues deliver at the same time, so a slow or failing receiver holds up only its own. A failure is retried with capped exponential backoff and jitter until the wake is delivered, reaches a limit you set, or fails [permanently](#failed-deliveries). With `coalesce: true`, a backlog (a laptop asleep, a target down) arrives as one wake with the latest state and a list of the earlier transitions. There are two targets: `exec` runs a command with no shell, and `webhook` posts JSON.
 
 ## Watch kinds
 
@@ -104,9 +104,13 @@ targets:
   agent:
     type: exec                # or webhook
     command: [notify, --to, "{{.Args.to}}", --, "{{.Summary}}"]
-    timeout: 30s
+    timeout: 30s              # per attempt (default none)
     coalesce: true
-    max_attempts: 300         # about 18 hours, see "Failed deliveries"
+    max_attempts: 100         # then mark the wake dead (default no limit)
+    retry_deadline: 24h       # the same, by time since the wake was queued (default none)
+    backoff_base: 1s          # wait after the first failure, doubling with each one (default 1s)
+    backoff_max: 5m           # up to this (default 5m)
+    concurrency: 4            # deliveries in flight at once (default no limit)
     permanent_exit_codes: [65] # exec only: mark the wake dead at once (default none)
     unwatch_exit_codes: [67]   # exec only: the same, and unwatch (default none)
   bot:
@@ -122,6 +126,7 @@ targets:
 
 inline_webhooks:
   allowed_url_prefixes: []    # fail-closed by default for API inline webhooks without --webhook-target
+  timeout: 30s                # this and the retry and concurrency keys of a target apply to all inline webhooks
 
 routes:                       # POST /hooks/<name>
   - name: alerts
@@ -158,16 +163,37 @@ Delivered and dead outbox rows, unreferenced events, retired API watches (comple
 
 ### Failed deliveries
 
-A failed delivery is retried with a backoff that doubles from 1 second to 5 minutes, less up to half as jitter. The default `max_attempts` of 300 spans about 18 hours, so a wake outlasts a receiver that is off overnight, such as a sleeping laptop. Set it per target if yours is away for longer, or if a late wake is worthless.
+A failed delivery is retried until it succeeds, fails permanently, or reaches a limit. No limit is set by default. These keys work on every target, and under `inline_webhooks` for all inline webhooks together:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `timeout` | none | how long one attempt may take |
+| `max_attempts` | no limit | the wake is dead after this many failed attempts |
+| `retry_deadline` | none | the wake is dead once its next attempt would come longer than this after it was queued |
+| `backoff_base` | `1s` | the wait after the first failure, which doubles with each further one |
+| `backoff_max` | `5m` | the longest wait |
+| `concurrency` | no limit | how many deliveries may be in flight at once |
+
+Each wait is cut by a random amount of up to half, so that wakes which failed together do not all return together. When a webhook refuses a wake with a `Retry-After` header, in seconds or as a date, the next attempt waits at least that long, however long it is. With a `retry_deadline` that ends sooner, the wake is dead at once.
+
+Every wake gets at least one attempt, also when it waited past its `retry_deadline` behind an earlier one. The same goes for one that `rouse outbox retry` makes due after its deadline.
+
+A wake that is being retried holds back the later ones of the same watch or route subject to the same target, unless the target sets `coalesce`. So does an attempt that never ends. Set a `timeout` if a receiver can accept a connection and then hang, or a command can.
+
+With no `concurrency`, a target gets as many deliveries at once as it has watches and route subjects with a wake due. Set `concurrency: 1` for a command that must not run twice at the same time. With a limit, that many hanging receivers hold up all others on the target, so give it a `timeout` too.
+
+A command runs in its own process group. A timeout or a shutdown kills the whole group, so processes the command started end with it. When the command exits by itself, its exit code decides at once, and a process it left in the background keeps running, but can no longer write to the command's stdout and stderr.
+
+rouse keeps up to 4 KiB of the error of the last attempt: the start of a webhook's answer, or the end of a command's output. `... [truncated]` marks where it cut.
 
 Some failures cannot get better. rouse marks these wakes dead after one attempt and logs `level=ERROR msg="delivery failed" permanent=true` with `target`, `subject`, `event`, `watch_id`, and `exit_code` or `http_status`:
 
-- **`exec`**: the command exits with a code from `permanent_exit_codes` or `unwatch_exit_codes`, each from 1 to 255. Both lists are empty by default, since rouse cannot know what a command means by its codes. Every other code, a signal and a timeout are retried. Give a wrapper script codes of its own, such as `65` (`EX_DATAERR`) and `67` (`EX_NOUSER`) from `sysexits.h`, and do not list `1`, which most programs use for any error. `ssh` passes on the remote command's code and exits with `255` when it cannot connect, so do not list `255` for an `ssh` command.
-- **`webhook`**: the receiver answers `400`, `410`, `413`, `414`, `415` or `422`, which blame the request itself or say that the resource is gone for good. Every other status and a failed connection are retried. That includes `401`, `403` and `404`, which a receiver may answer while a token is rotated or a backend behind a proxy restarts.
+- **`exec`**: the command exits with a code from `permanent_exit_codes` or `unwatch_exit_codes`, each from 1 to 255. Both lists are empty by default, since rouse cannot know what a command means by its codes. Every other code, a signal and a timeout are retried. A wake is also dead at once if its command cannot be built: a template reads a field the wake lacks, or the OS refuses the arguments as too long. Give a wrapper script codes of its own, such as `65` (`EX_DATAERR`) and `67` (`EX_NOUSER`) from `sysexits.h`, and do not list `1`, which most programs use for any error. `ssh` passes on the remote command's code and exits with `255` when it cannot connect, so do not list `255` for an `ssh` command.
+- **`webhook`**: the receiver answers `400`, `410`, `413`, `414`, `415` or `422`, which blame the request itself or say that the resource is gone for good. A `413` with a valid `Retry-After` is temporary and is retried. Every other status and a failed connection are retried. That includes `401`, `403` and `404`, which a receiver may answer while a token is rotated or a backend behind a proxy restarts.
 
 An exit code from `unwatch_exit_codes` also says that the recipient is gone for good, such as a closed chat session. rouse then removes the watch as `rouse unwatch` does, so that it stops polling and queues no more wakes. It keeps a watch that also delivers to a second target or webhook, one that has already completed or expired, and one that the config declares. Wakes the watch had already queued are still tried, and die the same way.
 
-`rouse outbox --status dead` lists dead wakes, and `rouse outbox retry <id>` gives one a fresh set of attempts. Dead wakes are otherwise kept for `retention`.
+`rouse outbox --status dead` lists dead wakes, and `rouse outbox retry <id>` makes a dead or waiting one due now and counts its attempts from zero. It does not move its `retry_deadline`, which still counts from when the wake was queued: past it, the wake gets one attempt and is dead again if that fails. Later wakes for the same subject keep their own wait, also with `coalesce`. Dead wakes are otherwise kept for `retention`.
 
 ### Health
 
@@ -219,7 +245,7 @@ Clients can migrate one by one without rotating every client at once. Config upd
 
 The summary names up to four keys of a changed map: `+` added, `-` removed, `~` changed, as in `prs changed (+#45, ~#12)` or `checks changed (~lint)`. For `github.repo` comments, it names up to four affected issue or pull request targets and authors, as in `comments changed (#2351 by alice, #2352 by bot[bot])`, appending `+N more` when more changed. The full maps and lists ride in `state` and `before`.
 
-`exec` targets get the envelope on stdin as one JSON line, and `ROUSE_EVENT_ID`, `ROUSE_SUBJECT`, `ROUSE_WATCH_ID`, `ROUSE_REF`, `ROUSE_ROUTE`, `ROUSE_TARGET`, `ROUSE_KIND`, `ROUSE_SUMMARY`, `ROUSE_COUNT`, and `ROUSE_ARG_<KEY>` in the environment, plus [`TRACEPARENT`](#tracing). The program, `command[0]`, is literal. Other argv elements are Go templates over the envelope, such as `{{.Args.to}}` or `{{.Subject}}`. Adding a watch or route runs them on its args, and fails if they read an arg it lacks on the path those args take. Read an optional arg with `index`, as in `{{with index .Args "quiet"}}-q{{end}}`. Put `--` before an operand that comes from the outside, so it cannot read as a flag. `webhook` targets and per-watch webhook callbacks send a deterministic `Idempotency-Key` header (`rouse:<watch_id|route>:<event_id>:<target>`), `X-Rouse-Event`, `X-Rouse-Kind`, plus `X-Rouse-Watch-ID` and `X-Rouse-Ref` when non-empty, and [`traceparent`](#tracing), alongside the JSON body (the canonical envelope by default, or the rendered `--webhook-body` / `--webhook-expire-body`). A redirect counts as a failed delivery, and errors never quote the target's URL query or credentials. A summary longer than 64 KiB is cut, so it always fits in an argument.
+`exec` targets get the envelope on stdin as one JSON line, and `ROUSE_EVENT_ID`, `ROUSE_SUBJECT`, `ROUSE_WATCH_ID`, `ROUSE_REF`, `ROUSE_ROUTE`, `ROUSE_TARGET`, `ROUSE_KIND`, `ROUSE_SUMMARY`, `ROUSE_COUNT`, and `ROUSE_ARG_<KEY>` in the environment, plus [`TRACEPARENT`](#tracing). Linux limits one variable to 128 KiB with 4 KiB pages. A longer value ends in `... [truncated]` in the environment, and is whole on stdin. The program, `command[0]`, is literal. Other argv elements are Go templates over the envelope, such as `{{.Args.to}}` or `{{.Subject}}`. Adding a watch or route runs them on its args, and fails if they read an arg it lacks on the path those args take. Read an optional arg with `index`, as in `{{with index .Args "quiet"}}-q{{end}}`. Put `--` before an operand that comes from the outside, so it cannot read as a flag. `webhook` targets and per-watch webhook callbacks send a deterministic `Idempotency-Key` header (`rouse:<watch_id|route>:<event_id>:<target>`), `X-Rouse-Event`, `X-Rouse-Kind`, plus `X-Rouse-Watch-ID` and `X-Rouse-Ref` when non-empty, and [`traceparent`](#tracing), alongside the JSON body (the canonical envelope by default, or the rendered `--webhook-body` / `--webhook-expire-body`). A redirect counts as a failed delivery, and errors never quote the target's URL query or credentials. A summary longer than 64 KiB is cut, so it always fits in an argument.
 
 ```json
 {

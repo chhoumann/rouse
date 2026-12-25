@@ -142,7 +142,7 @@ func TestExecFailuresAndTimeouts(t *testing.T) {
 
 	t.Setenv("HELPER_FAIL", "")
 	t.Setenv("HELPER_SLEEP", "1")
-	tg, _ = New("agent", Config{Type: "exec", Command: []string{os.Args[0]}, Timeout: "200ms"})
+	tg, _ = New("agent", Config{Type: "exec", Command: []string{os.Args[0]}, DeliveryConfig: DeliveryConfig{Timeout: "200ms"}})
 	start := time.Now()
 	if err := tg.Deliver(context.Background(), env); err == nil || time.Since(start) > 10*time.Second {
 		t.Fatalf("hung command: err = %v after %s", err, time.Since(start))
@@ -251,7 +251,7 @@ func TestNewRejectsBadConfig(t *testing.T) {
 		"no command":     {Type: "exec"},
 		"bad template":   {Type: "exec", Command: []string{"{{.Nope"}},
 		"bad url":        {Type: "webhook", URL: "ftp://x"},
-		"bad timeout":    {Type: "exec", Command: []string{"true"}, Timeout: "soon"},
+		"bad timeout":    {Type: "exec", Command: []string{"true"}, DeliveryConfig: DeliveryConfig{Timeout: "soon"}},
 		"missing secret": {Type: "webhook", URL: "http://x", SecretEnv: "UNSET_SECRET_ENV"},
 		"unset url env":  {Type: "webhook", URL: "${UNSET_TARGET_URL}"},
 		"unset hdr env":  {Type: "webhook", URL: "http://x", Headers: map[string]string{"Authorization": "Bearer ${UNSET_TARGET_HDR}"}},
@@ -363,13 +363,13 @@ func TestValidateArgsCatchesTyposAndArgsAfterState(t *testing.T) {
 func TestExecOutputIsBounded(t *testing.T) {
 	const spew = 64 << 20
 	t.Setenv("HELPER_SPEW", strconv.Itoa(spew))
-	tg, _ := New("agent", Config{Type: "exec", Command: []string{os.Args[0]}, Timeout: "1m"})
+	tg, _ := New("agent", Config{Type: "exec", Command: []string{os.Args[0]}, DeliveryConfig: DeliveryConfig{Timeout: "1m"}})
 	var before, after runtime.MemStats
 	runtime.GC()
 	runtime.ReadMemStats(&before)
 	err := tg.Deliver(context.Background(), env)
 	runtime.ReadMemStats(&after)
-	if err == nil || !strings.HasSuffix(err.Error(), "target exploded") || len(err.Error()) > 2*tailMax {
+	if err == nil || !strings.HasSuffix(err.Error(), "target exploded") || len(err.Error()) > MaxDiagnostic || !strings.Contains(err.Error(), truncated) {
 		t.Fatalf("err = %.200q", err)
 	}
 	if grew := after.TotalAlloc - before.TotalAlloc; grew > spew/4 {

@@ -1359,7 +1359,7 @@ func TestPruneHistory(t *testing.T) {
 		t.Fatalf("claim old-dead: %+v %v", c, err)
 	}
 	s.SetNow(func() time.Time { return oldTime.Add(time.Minute) })
-	if err := s.Failed(ctx, c, newTime.Add(time.Hour), 1, "boom"); err != nil {
+	if err := s.Failed(ctx, c, newTime.Add(time.Hour), 1, time.Time{}, "boom"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1370,7 +1370,7 @@ func TestPruneHistory(t *testing.T) {
 		t.Fatalf("claim recently-dead: %+v %v", c, err)
 	}
 	s.SetNow(func() time.Time { return newTime })
-	if err := s.Failed(ctx, c, newTime.Add(time.Hour), 1, "boom"); err != nil {
+	if err := s.Failed(ctx, c, newTime.Add(time.Hour), 1, time.Time{}, "boom"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1381,7 +1381,7 @@ func TestPruneHistory(t *testing.T) {
 		t.Fatalf("claim at-cutoff-dead: %+v %v", c, err)
 	}
 	s.SetNow(func() time.Time { return cutoff })
-	if err := s.Failed(ctx, c, newTime.Add(time.Hour), 1, "boom"); err != nil {
+	if err := s.Failed(ctx, c, newTime.Add(time.Hour), 1, time.Time{}, "boom"); err != nil {
 		t.Fatal(err)
 	}
 	s.SetNow(nil)

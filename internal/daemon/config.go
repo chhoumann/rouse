@@ -57,6 +57,8 @@ type APITokenConfig struct {
 // the API are rejected.
 type InlineWebhooksConfig struct {
 	AllowedURLPrefixes []string `json:"allowed_url_prefixes"`
+	// The delivery policy of every inline webhook, as on a target.
+	target.DeliveryConfig
 }
 
 // RouteConfig is a webhook route served at POST /hooks/{name}.

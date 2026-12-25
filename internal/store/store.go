@@ -188,8 +188,11 @@ func (s *Store) prepare(ctx context.Context) error {
 		{&s.stmts.claimHead, claimQuery},
 		{&s.stmts.claimRow, `UPDATE outbox SET status = ?, attempts = attempts + 1 WHERE id = ? AND status = ?`},
 		{&s.stmts.claimStream, `UPDATE outbox INDEXED BY outbox_active_group
-			SET status = ?, attempts = attempts + 1
-			WHERE stream = ? AND target = ? AND ` + activeOutbox + ` AND status = '` + Pending + `'`},
+			SET status = ?1, attempts = attempts + 1
+			WHERE stream = ?2 AND target = ?3 AND ` + activeOutbox + ` AND status = '` + Pending + `'
+			  AND id < COALESCE((SELECT d.id FROM outbox d INDEXED BY outbox_active_group
+			                     WHERE d.stream = ?2 AND d.target = ?3 AND d.` + activeOutbox + ` AND d.status = '` + Pending + `'
+			                       AND d.next_attempt_at > ?4 ORDER BY d.id LIMIT 1), 9223372036854775807)`},
 		{&s.stmts.claimedRow, `SELECT ` + outboxColumns + ` FROM outbox o JOIN events e ON e.id = o.event_id WHERE o.id = ? AND o.status = ?`},
 		{&s.stmts.claimedStream, `SELECT ` + outboxColumns + ` FROM outbox o INDEXED BY outbox_active_group JOIN events e ON e.id = o.event_id
 			WHERE o.stream = ? AND o.target = ? AND o.` + activeOutbox + ` AND o.status = '` + Delivering + `' ORDER BY o.id`},

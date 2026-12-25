@@ -18,6 +18,7 @@ struct Event {
 struct Row {
     status: String,
     attempts: Int,
+    waiting: Bool,
 }
 
 struct Poll {
@@ -41,14 +42,17 @@ fn is_delivering(r: Row) -> Bool {
     r.status == "delivering"
 }
 
-fn claim_all(rows: Seq<Row>) -> Seq<Row> {
-    if rows.is_empty() {
-        []
+fn claimed(r: Row) -> Row {
+    Row { status: "delivering", attempts: r.attempts + 1, waiting: false }
+}
+
+// The pending rows up to the first that waits.
+fn claim_due(rows: Seq<Row>) -> Seq<Row> {
+    if rows.is_empty() || rows.head().waiting {
+        rows
     } else {
         let r = rows.head();
-        [
-            if is_pending(r) { Row { status: "delivering", attempts: r.attempts + 1 } } else { r },
-        ] ++ claim_all(rows.tail())
+        [if is_pending(r) { claimed(r) } else { r }] ++ claim_due(rows.tail())
     }
 }
 
@@ -56,7 +60,7 @@ fn claim_head(rows: Seq<Row>) -> Seq<Row> {
     if rows.is_empty() {
         []
     } else if is_pending(rows.head()) {
-        [Row { status: "delivering", attempts: rows.head().attempts + 1 }] ++ rows.tail()
+        [claimed(rows.head())] ++ rows.tail()
     } else {
         [rows.head()] ++ claim_head(rows.tail())
     }
@@ -92,6 +96,7 @@ fn fail_rows(rows: Seq<Row>, rejected: Bool) -> Seq<Row> {
                 Row {
                     ..r,
                     status,
+                    waiting: status == "pending",
                 }
             } else {
                 r
@@ -107,11 +112,30 @@ fn reset_rows(rows: Seq<Row>, refund: Int) -> Seq<Row> {
         let r = rows.head();
         [
             if is_delivering(r) {
-                Row { status: "pending", attempts: r.attempts - refund }
+                Row { status: "pending", attempts: r.attempts - refund, waiting: false }
             } else {
                 r
             },
         ] ++ reset_rows(rows.tail(), refund)
+    }
+}
+
+// Row i of the outbox is rows[i - first].
+fn come_due(rows: Seq<Row>, due_rows: Set<Int>, first: Int) -> Seq<Row> {
+    if rows.is_empty() {
+        []
+    } else {
+        let r = rows.head();
+        [
+            if first in due_rows {
+                Row {
+                    ..r,
+                    waiting: false,
+                }
+            } else {
+                r
+            },
+        ] ++ come_due(rows.tail(), due_rows, first + 1)
     }
 }
 
@@ -167,7 +191,7 @@ impl State {
         Self {
             ..self,
             log: self.log.push(Event { kind, st }),
-            outbox: self.outbox.push(Row { status: "pending", attempts: 0 }),
+            outbox: self.outbox.push(Row { status: "pending", attempts: 0, waiting: false }),
             accepted: self.accepted.push(0),
         }
     }
@@ -274,15 +298,30 @@ impl State {
         if self.status == "active" { self.deleted() } else { self }
     }
 
+    // next_attempt_at passes for some of the waiting rows.
+    action elapse(self) -> State {
+        any due_rows in {i for i in 0..self.outbox.len() if self.outbox[i].waiting}.subsets() {
+            require !due_rows.is_empty();
+            Self {
+                ..self,
+                outbox: come_due(self.outbox, due_rows, 0),
+            }
+        }
+    }
+
     action claim(self) -> State {
         require self.worker == "idle";
         require !self.in_flight();
         require exists i in 0..self.outbox.len() {
             is_pending(self.outbox[i])
+            && !self.outbox[i].waiting
+            && all j in 0..i {
+                !is_pending(self.outbox[j])
+            }
         };
         Self {
             ..self,
-            outbox: if COALESCE { claim_all(self.outbox) } else { claim_head(self.outbox) },
+            outbox: if COALESCE { claim_due(self.outbox) } else { claim_head(self.outbox) },
             worker: "claimed",
         }
     }
@@ -346,7 +385,7 @@ impl State {
         require self.outbox[i].status in {"dead", "pending"};
         Self {
             ..self,
-            outbox: self.outbox.update(i, Row { status: "pending", attempts: 0 }),
+            outbox: self.outbox.update(i, Row { status: "pending", attempts: 0, waiting: false }),
             retries: self.retries + 1,
         }
     }
@@ -364,6 +403,7 @@ impl State {
             self.expire(),
             self.unwatch(),
             self.cancel_ref(),
+            self.elapse(),
             self.claim(),
             any outcome in {"accepted", "refused", "rejected", "lost"} {
                 self.answer(outcome)
@@ -383,6 +423,7 @@ impl State {
         && all i in 0..self.outbox.len() {
             self.outbox[i].status in {"pending", "delivering", "delivered", "dead"}
             && self.outbox[i].attempts in 0..=MAX_ATTEMPTS + self.faults
+            && (self.outbox[i].waiting ==> is_pending(self.outbox[i]))
         }
     }
 
@@ -474,6 +515,12 @@ impl State {
         }
     }
 
+    fn waits_are_kept(self, next: State) -> Bool {
+        all i in 0..self.outbox.len() {
+            self.outbox[i].waiting ==> !is_delivering(next.outbox[i])
+        }
+    }
+
     fn dead_has_a_cause(self, next: State) -> Bool {
         all i in 0..next.outbox.len() {
             let was = if i < self.outbox.len() { self.outbox[i].status } else { "new" };
@@ -493,7 +540,7 @@ impl State {
             ==> next.outbox[i] == self.outbox[i]
             || (
                 self.outbox[i].status == "dead" && next.retries == self.retries + 1
-                && next.outbox[i] == Row { status: "pending", attempts: 0 }
+                && next.outbox[i] == Row { status: "pending", attempts: 0, waiting: false }
             )
         }
     }
@@ -543,11 +590,13 @@ model coalesce {
         State::changes_wake,
         State::wakes_are_kept,
         State::claims_in_order,
+        State::waits_are_kept,
         State::dead_has_a_cause,
         State::settled_is_final,
     ];
     fairness = [
         weakly_fair(fn(s: State) { s.expire() }),
+        weakly_fair(fn(s: State) { s.elapse() }),
         weakly_fair(fn(s: State) { s.claim() }),
         weakly_fair(
             fn(s: State) {

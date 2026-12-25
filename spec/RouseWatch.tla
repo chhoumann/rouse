@@ -11,8 +11,9 @@
 (*             store.Delivered or store.Failed (Record)                    *)
 (*                                                                         *)
 (* A poll answers a value, a transient error or a permanent one. The model *)
-(* tracks one target. Coalesce picks how it claims. Backoff is left out: a *)
-(* pending row may be claimed at any time.                                 *)
+(* tracks one target. Coalesce picks how it claims. There is no clock: a   *)
+(* refused row waits, for its backoff or a Retry-After, until Elapse lets  *)
+(* any of the waiting rows come due.                                       *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -37,7 +38,7 @@ VARIABLES
     woken,       \* watches.error_woken
     poll,        \* the answer of the poll in flight, not yet committed
     log,         \* audit events: [kind, st]
-    outbox,      \* outbox[i] is the row for log[i]: [status, attempts]
+    outbox,      \* outbox[i] is the row for log[i]: [status, attempts, waiting]
     worker,      \* the target worker: idle, claimed, accepted, refused, rejected
     accepted,    \* accepted[i] is how often the target took row i (history)
     outageWakes, \* error wakes since the last good poll (history)
@@ -70,7 +71,7 @@ InFlight == \E i \in DOMAIN outbox : outbox[i].status = "delivering"
 (* insertEvent: the event and its outbox row, in the caller's transaction. *)
 Emit(kind, st) ==
     /\ log' = Append(log, [kind |-> kind, st |-> st])
-    /\ outbox' = Append(outbox, [status |-> "pending", attempts |-> 0])
+    /\ outbox' = Append(outbox, [status |-> "pending", attempts |-> 0, waiting |-> FALSE])
     /\ accepted' = Append(accepted, 0)
 
 Quiet == UNCHANGED <<log, outbox, accepted>>
@@ -143,16 +144,29 @@ Unwatch == status # "deleted" /\ Delete
 (* unwatch --ref deletes active watches only. *)
 CancelRef == IF status = "active" THEN Delete ELSE UNCHANGED vars
 
-Claimed(r) == [status |-> "delivering", attempts |-> r.attempts + 1]
+(* next_attempt_at passes for some of the waiting rows. *)
+Elapse ==
+    /\ \E due_rows \in SUBSET {i \in DOMAIN outbox : outbox[i].waiting} :
+           /\ due_rows # {}
+           /\ outbox' = [i \in DOMAIN outbox |->
+                  IF i \in due_rows THEN [outbox[i] EXCEPT !.waiting = FALSE] ELSE outbox[i]]
+    /\ UNCHANGED <<status, due, snap, failures, woken, poll, log, worker, accepted, outageWakes, polls, faults, retries>>
+
+Claimed(r) == [status |-> "delivering", attempts |-> r.attempts + 1, waiting |-> FALSE]
+
+(* Pending, and neither it nor a pending row before it waits. *)
+Claimable(i) ==
+    /\ outbox[i].status = "pending"
+    /\ \A j \in 1..i : outbox[j].status = "pending" => ~outbox[j].waiting
 
 Claim ==
     /\ worker = "idle"
     /\ ~InFlight
-    /\ \E i \in DOMAIN outbox : outbox[i].status = "pending"
+    /\ \E i \in DOMAIN outbox : Claimable(i)
     /\ LET head == CHOOSE i \in DOMAIN outbox :
                outbox[i].status = "pending" /\ \A j \in 1..(i - 1) : outbox[j].status # "pending"
        IN outbox' = [i \in DOMAIN outbox |->
-              IF outbox[i].status = "pending" /\ (Coalesce \/ i = head) THEN Claimed(outbox[i]) ELSE outbox[i]]
+              IF Claimable(i) /\ (Coalesce \/ i = head) THEN Claimed(outbox[i]) ELSE outbox[i]]
     /\ worker' = "claimed"
     /\ UNCHANGED <<status, due, snap, failures, woken, poll, log, accepted, outageWakes, polls, faults, retries>>
 
@@ -176,9 +190,9 @@ Record ==
     /\ worker \in {"accepted", "refused", "rejected"}
     /\ outbox' = [i \in DOMAIN outbox |->
            IF outbox[i].status # "delivering" THEN outbox[i]
-           ELSE [outbox[i] EXCEPT !.status =
-                    IF worker = "accepted" THEN "delivered"
-                    ELSE IF worker = "rejected" \/ outbox[i].attempts >= MaxAttempts THEN "dead" ELSE "pending"]]
+           ELSE IF worker = "accepted" THEN [outbox[i] EXCEPT !.status = "delivered"]
+           ELSE IF worker = "rejected" \/ outbox[i].attempts >= MaxAttempts THEN [outbox[i] EXCEPT !.status = "dead"]
+           ELSE [outbox[i] EXCEPT !.status = "pending", !.waiting = TRUE]]
     /\ worker' = "idle"
     /\ UNCHANGED <<status, due, snap, failures, woken, poll, log, accepted, outageWakes, polls, faults, retries>>
 
@@ -186,7 +200,7 @@ Stop(refund) ==
     /\ faults < MaxFaults
     /\ outbox' = [i \in DOMAIN outbox |->
            IF outbox[i].status = "delivering"
-           THEN [status |-> "pending", attempts |-> outbox[i].attempts - refund] ELSE outbox[i]]
+           THEN [status |-> "pending", attempts |-> outbox[i].attempts - refund, waiting |-> FALSE] ELSE outbox[i]]
     /\ worker' = "idle"
     /\ poll' = NoPoll
     /\ faults' = faults + 1
@@ -202,7 +216,7 @@ Crash == (worker # "idle" \/ poll # NoPoll) /\ Stop(0)
 Retry(i) ==
     /\ retries < MaxRetries
     /\ outbox[i].status \in {"dead", "pending"}
-    /\ outbox' = [outbox EXCEPT ![i] = [status |-> "pending", attempts |-> 0]]
+    /\ outbox' = [outbox EXCEPT ![i] = [status |-> "pending", attempts |-> 0, waiting |-> FALSE]]
     /\ retries' = retries + 1
     /\ UNCHANGED <<status, due, snap, failures, woken, poll, log, worker, accepted, outageWakes, polls, faults>>
 
@@ -210,7 +224,7 @@ Next ==
     \/ \E obs \in Vals : Fetch("ok", obs)
     \/ \E answer \in {"transient", "permanent"} : Fetch(answer, None)
     \/ Commit \/ Deadline \/ Expire \/ Unwatch \/ CancelRef
-    \/ Claim \/ Record \/ Shutdown \/ Crash
+    \/ Elapse \/ Claim \/ Record \/ Shutdown \/ Crash
     \/ \E outcome \in {"accepted", "refused", "rejected", "lost"} : Answer(outcome)
     \/ \E i \in DOMAIN outbox : Retry(i)
 
@@ -218,6 +232,7 @@ Spec ==
     /\ Init
     /\ [][Next]_vars
     /\ WF_vars(Expire)
+    /\ WF_vars(Elapse)
     /\ WF_vars(Claim)
     /\ WF_vars(\E outcome \in {"accepted", "refused"} : Answer(outcome))
     /\ WF_vars(Record)
@@ -232,6 +247,7 @@ TypeOK ==
     /\ \A i \in DOMAIN outbox :
            /\ outbox[i].status \in {"pending", "delivering", "delivered", "dead"}
            /\ outbox[i].attempts \in 0..(MaxAttempts + faults)
+           /\ outbox[i].waiting => outbox[i].status = "pending"
 
 RowPerEvent == Len(outbox) = Len(log) /\ Len(accepted) = Len(log)
 
@@ -279,11 +295,18 @@ WakesAreKept ==
     [][\/ log' = log
        \/ Len(log') = Len(log) + 1 /\ SubSeq(log', 1, Len(log)) = log]_vars
 
-(* A claim takes the oldest pending row, and all of them if it coalesces. *)
+(* A claim takes the oldest pending row, and those behind it if it         *)
+(* coalesces, without a gap.                                               *)
 ClaimsInOrder ==
     [][LET claimed == {i \in DOMAIN outbox : outbox[i].status = "pending" /\ outbox'[i].status = "delivering"}
        IN  /\ Coalesce \/ Cardinality(claimed) <= 1
            /\ \A j \in claimed : \A i \in 1..(j - 1) : outbox'[i].status # "pending"]_vars
+
+(* No claim takes a row that waits, not even one that an operator's retry  *)
+(* of an older row starts.                                                 *)
+WaitsAreKept ==
+    [][\A i \in DOMAIN outbox :
+        outbox[i].waiting => outbox'[i].status # "delivering"]_vars
 
 (* A row dies exactly when a delivery of it ends in a rejection, or in a   *)
 (* refusal that uses up its attempts. A new row, a pending one and a       *)
@@ -303,7 +326,7 @@ SettledIsFinal ==
         \/ outbox'[i] = outbox[i]
         \/ /\ outbox[i].status = "dead"
            /\ retries' = retries + 1
-           /\ outbox'[i] = [status |-> "pending", attempts |-> 0]]_vars
+           /\ outbox'[i] = [status |-> "pending", attempts |-> 0, waiting |-> FALSE]]_vars
 
 EventuallySettled ==
     <>[](\A i \in DOMAIN outbox : outbox[i].status \in {"delivered", "dead"})

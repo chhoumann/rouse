@@ -33,10 +33,11 @@ import (
 	"github.com/chhoumann/rouse/internal/transition"
 )
 
-// TestMain sets the GitHub token for the whole package: a test that sets it
-// itself cannot run in parallel.
+// TestMain sets the tokens for the whole package: a test that sets one itself
+// cannot run in parallel. The shell of a rouse user has its own ROUSE_TOKEN.
 func TestMain(m *testing.M) {
 	os.Setenv("GITHUB_TOKEN", "test-token")
+	os.Unsetenv("ROUSE_TOKEN")
 	os.Exit(m.Run())
 }
 

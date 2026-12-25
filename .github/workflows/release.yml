@@ -5,41 +5,70 @@ on:
     tags: ['v*']
 
 permissions:
-  contents: write
+  contents: read
 
 defaults:
   run:
     shell: bash
 
 jobs:
-  release:
+  test:
+    uses: ./.github/workflows/test.yml
+
+  build:
+    name: build (${{ matrix.os }}/${{ matrix.arch }})
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        os: [linux, darwin]
+        arch: [amd64, arm64]
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      # Same flavor as cross-build in ci.yml, so a release starts from main's build cache.
+      - uses: ./.github/actions/setup-go
         with:
-          go-version-file: go.mod
-      - run: go vet ./...
-      - run: go test -race ./...
+          flavor: build-${{ matrix.os }}-${{ matrix.arch }}
       - name: build and package
+        env:
+          CGO_ENABLED: 0
+          GOOS: ${{ matrix.os }}
+          GOARCH: ${{ matrix.arch }}
         run: |
           mkdir dist
-          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
-            os=${target%/*}
-            arch=${target#*/}
-            stage=$(mktemp -d)
-            CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -ldflags "-s -w -X main.version=${GITHUB_REF_NAME}" -o "$stage/rouse" ./cmd/rouse
-            cp README.md LICENSE "$stage/"
-            tar -czf "dist/rouse_${GITHUB_REF_NAME}_${os}_${arch}.tar.gz" -C "$stage" rouse README.md LICENSE
-          done
-          (cd dist && shasum -a 256 -- *.tar.gz > SHA256SUMS)
+          stage=$(mktemp -d)
+          go build -trimpath -ldflags "-s -w -X main.version=${GITHUB_REF_NAME}" -o "$stage/rouse" ./cmd/rouse
+          cp README.md LICENSE "$stage/"
+          tar -czf "dist/rouse_${GITHUB_REF_NAME}_${GOOS}_${GOARCH}.tar.gz" -C "$stage" rouse README.md LICENSE
       - name: smoke-check linux/amd64
+        if: matrix.os == 'linux' && matrix.arch == 'amd64'
         run: |
           tar -xzf "dist/rouse_${GITHUB_REF_NAME}_linux_amd64.tar.gz" -C "$RUNNER_TEMP" rouse
           out=$("$RUNNER_TEMP/rouse" version)
           echo "$out"
           [[ $out == "rouse ${GITHUB_REF_NAME} ("* ]]
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.os }}-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  publish:
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          pattern: dist-*
+          merge-multiple: true
+      - name: checksum
+        run: (cd dist && shasum -a 256 -- *.tar.gz > SHA256SUMS)
       - name: create release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: gh release create "$GITHUB_REF_NAME" --generate-notes --title "$GITHUB_REF_NAME" dist/*

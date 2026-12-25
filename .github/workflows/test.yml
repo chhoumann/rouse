@@ -1,0 +1,57 @@
+name: test
+
+# Shared by ci and release, so a release passes the same checks as main.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-go
+        with:
+          flavor: vet
+      - run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+      - run: go vet ./...
+
+  race:
+    name: race (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { shard: daemon, cache: daemon }
+          - { shard: store, cache: store }
+          - { shard: store-slow, cache: store }
+          - { shard: rest, cache: rest }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-go
+        with:
+          flavor: race-${{ matrix.cache }}
+      # A new package runs in rest and a new store test in store. The store shards
+      # select and skip with one pattern, so together they always run every test.
+      # -count=1 because the restored build cache also holds test results.
+      - name: go test -race
+        env:
+          SHARD: ${{ matrix.shard }}
+          SLOW: ^Test(MixedInterval|PruneHistory|ConcurrentClaims)
+        run: |
+          case $SHARD in
+            daemon) args=(./internal/daemon) ;;
+            store) args=(-skip "$SLOW" ./internal/store) ;;
+            store-slow) args=(-run "$SLOW" ./internal/store) ;;
+            rest)
+              packages=$(go list ./... | grep -vE '/internal/(daemon|store)$')
+              mapfile -t args <<< "$packages" ;;
+          esac
+          go test -race -count=1 "${args[@]}"

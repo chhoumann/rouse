@@ -243,7 +243,7 @@ All `api_tokens` entries are validated fail-closed at startup before the databas
 3. Legacy token from `api_token_env` (when set): accepted and attributed to `principal=legacy`.
 4. Missing, malformed, duplicate `Authorization` headers, or unrecognized token: rejected with a uniform `401 Unauthorized` response (`bad or missing bearer token`) and logged with `reason=missing_token` or `reason=invalid_token`.
 
-Authenticated HTTP API requests log `api request` with `principal`, `method`, `path`, and `status`, and attach the principal to the request context.
+Authenticated HTTP API requests log `api request` with `principal`, `method`, `path`, and `status`.
 
 **Phased migration from a single shared token:**
 

@@ -2,7 +2,6 @@ package daemon
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
@@ -27,19 +26,6 @@ const (
 	authReasonInvalid     = "invalid_token"
 	authReasonRevoked     = "revoked_token"
 )
-
-type principalContextKey struct{}
-
-// PrincipalFromContext returns the authenticated HTTP API client principal
-// attached to ctx, or "" when none is present (such as Unix socket requests).
-func PrincipalFromContext(ctx context.Context) string {
-	p, _ := ctx.Value(principalContextKey{}).(string)
-	return p
-}
-
-func withPrincipal(ctx context.Context, principal string) context.Context {
-	return context.WithValue(ctx, principalContextKey{}, principal)
-}
 
 type tokenEntry struct {
 	principal string

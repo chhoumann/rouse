@@ -225,37 +225,6 @@ api_tokens:
 	}
 }
 
-func TestPrincipalAttachedToRequestContext(t *testing.T) {
-	t.Setenv("ROUSE_TOKEN", "")
-	t.Setenv("CTX_CLIENT_TOKEN", "ctx-client-secret-value")
-
-	cfg := testConfig(t)
-	cfg.APITokens = []APITokenConfig{{Name: "ops-client", TokenEnv: "CTX_CLIENT_TOKEN"}}
-	d, err := New(cfg, quiet())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer d.Close()
-
-	var gotPrincipal string
-	protected := d.requireToken(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotPrincipal = PrincipalFromContext(r.Context())
-		w.WriteHeader(http.StatusNoContent)
-	}))
-
-	req, _ := http.NewRequest(http.MethodGet, "/api/v1/status", nil)
-	req.Header.Set("Authorization", "Bearer ctx-client-secret-value")
-	rec := httptest.NewRecorder()
-	protected.ServeHTTP(rec, req)
-	if rec.Code != http.StatusNoContent || gotPrincipal != "ops-client" {
-		t.Fatalf("got code=%d principal=%q, want 204 ops-client", rec.Code, gotPrincipal)
-	}
-
-	if p := PrincipalFromContext(context.Background()); p != "" {
-		t.Fatalf("PrincipalFromContext(Background) = %q, want empty", p)
-	}
-}
-
 func TestRevokeSinglePrincipalViaFlagAndRemoval(t *testing.T) {
 	t.Setenv("ROUSE_TOKEN", "")
 	dir := t.TempDir()

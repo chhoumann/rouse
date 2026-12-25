@@ -187,11 +187,10 @@ func (d *Daemon) requireToken(next http.Handler) http.Handler {
 			return
 		}
 		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
-		req := r.WithContext(withPrincipal(r.Context(), res.principal))
 		defer func() {
 			d.log.Info("api request", "principal", res.principal, "method", r.Method, "path", r.URL.Path, "status", sw.status)
 		}()
-		next.ServeHTTP(sw, req)
+		next.ServeHTTP(sw, r)
 	})
 }
 

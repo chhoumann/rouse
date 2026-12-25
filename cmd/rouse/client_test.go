@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -388,5 +389,75 @@ func TestShowOmitsInheritedWebhookTargetMethod(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "webhook     POST https://cb.example.com/1\n") {
 		t.Fatalf("show w_standalone:\n%s", out.String())
+	}
+}
+
+// The pages a user walks with the hints of the CLI cover every event once.
+func TestEventsPagesFollowTheHints(t *testing.T) {
+	const n = 45
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		atoi := func(name string, fallback int) int {
+			if v, err := strconv.Atoi(q.Get(name)); err == nil {
+				return v
+			}
+			return fallback
+		}
+		limit, before, after := atoi("limit", -1), atoi("before_id", n+1), atoi("after_id", -1)
+		if limit == 0 {
+			limit = n
+		}
+		out := []api.Event{}
+		header, id, step, end := api.HeaderNextBeforeID, before-1, -1, 0
+		if after >= 0 {
+			header, id, step, end = api.HeaderNextAfterID, after+1, 1, n+1
+		}
+		for ; id != end && len(out) < limit; id += step {
+			out = append(out, api.Event{ID: int64(id), Kind: "noisy"})
+		}
+		if id != end {
+			w.Header().Set(api.HeaderHasMore, "true")
+			w.Header().Set(header, strconv.FormatInt(out[len(out)-1].ID, 10))
+		}
+		json.NewEncoder(w).Encode(out)
+	}))
+	defer srv.Close()
+	c := api.NewClient(srv.URL, "", "")
+	for _, first := range [][]string{{}, {"--after", "0"}, {"--all"}} {
+		seen := map[string]int{}
+		args, pages := first, 0
+		for {
+			var out bytes.Buffer
+			if err := events(context.Background(), c, args, &out); err != nil {
+				t.Fatal(err)
+			}
+			pages++
+			var hint []string
+			for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n")[1:] {
+				fields := strings.Fields(line)
+				if fields[0] == "more" {
+					hint = []string{fields[2], strings.TrimSuffix(fields[3], ",")}
+				} else {
+					seen[fields[0]]++
+				}
+			}
+			if hint == nil {
+				break
+			}
+			args = hint
+		}
+		if len(seen) != n || pages != map[bool]int{true: 1, false: 3}[len(first) == 1] {
+			t.Errorf("%v: %d events in %d pages", first, len(seen), pages)
+		}
+		for id, times := range seen {
+			if times != 1 {
+				t.Errorf("%v: event %s came %d times", first, id, times)
+			}
+		}
+	}
+	for _, args := range [][]string{{"--limit", "0"}, {"--limit", "5", "--all"}, {"--before", "0"}, {"--after", "-1"}} {
+		if err := events(context.Background(), c, args, io.Discard); err == nil {
+			t.Errorf("events accepted %v", args)
+		}
 	}
 }

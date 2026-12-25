@@ -32,13 +32,15 @@ type PolicySpec struct {
 	Noisy []string `json:"noisy"`
 	Quiet []string `json:"quiet"`
 	// Ignore adds to the inherited filters.
-	Ignore        []transition.Filter `json:"ignore,omitempty"`
-	EmitInitial   *bool               `json:"emit_initial,omitempty"`
-	MaxNoisyWakes *int                `json:"max_noisy_wakes,omitempty"`
-	Cooldown      string              `json:"cooldown,omitempty"`
-	EmitWhen      transition.Match    `json:"emit_when,omitempty"`
-	SuppressWhen  transition.Match    `json:"suppress_when,omitempty"`
-	AutoComplete  transition.Match    `json:"auto_complete,omitempty"`
+	Ignore      []transition.Filter `json:"ignore,omitempty"`
+	EmitInitial *bool               `json:"emit_initial,omitempty"`
+	// MaxNoisyWakes caps the noisy wakes between substantive changes. Omitted
+	// means no cap, and 0 that noisy changes never wake.
+	MaxNoisyWakes *int             `json:"max_noisy_wakes,omitempty"`
+	Cooldown      string           `json:"cooldown,omitempty"`
+	EmitWhen      transition.Match `json:"emit_when,omitempty"`
+	SuppressWhen  transition.Match `json:"suppress_when,omitempty"`
+	AutoComplete  transition.Match `json:"auto_complete,omitempty"`
 }
 
 func (p PolicySpec) Over(base PolicySpec) PolicySpec {
@@ -78,11 +80,6 @@ func without(list, drop []string) []string {
 	return slices.DeleteFunc(slices.Clone(list), func(name string) bool { return slices.Contains(drop, name) })
 }
 
-// DefaultMaxNoisyWakes is the default cap on noisy-only wakes between
-// substantive changes. Three noisy wakes show the start of a comment burst
-// without pinning an agent to a storm.
-const DefaultMaxNoisyWakes = 3
-
 // RouteDefaults returns the built-in policy overrides for webhook routes.
 // A route wakes on a subject's first delivery, since a delivery is news.
 func RouteDefaults() PolicySpec {
@@ -91,15 +88,11 @@ func RouteDefaults() PolicySpec {
 }
 
 // Resolve layers policy specs from lowest to highest precedence over rouse's
-// built-in defaults (max_noisy_wakes=3, emit_initial=false) and compiles the
+// built-in defaults (emit_initial=false, no cap on noisy wakes) and compiles the
 // result into a transition.Policy.
 func Resolve(layers ...PolicySpec) (transition.Policy, error) {
 	emitInitial := false
-	maxNoisy := DefaultMaxNoisyWakes
-	spec := PolicySpec{
-		EmitInitial:   &emitInitial,
-		MaxNoisyWakes: &maxNoisy,
-	}
+	spec := PolicySpec{EmitInitial: &emitInitial}
 	for _, layer := range layers {
 		spec = layer.Over(spec)
 	}
@@ -108,7 +101,7 @@ func Resolve(layers ...PolicySpec) (transition.Policy, error) {
 		Quiet:         spec.Quiet,
 		Ignore:        spec.Ignore,
 		EmitInitial:   *spec.EmitInitial,
-		MaxNoisyWakes: *spec.MaxNoisyWakes,
+		MaxNoisyWakes: spec.MaxNoisyWakes,
 		EmitWhen:      spec.EmitWhen,
 		SuppressWhen:  spec.SuppressWhen,
 		AutoComplete:  spec.AutoComplete,
@@ -157,8 +150,47 @@ type WatchSpec struct {
 	// OnceDone completes the watch at the kind's terminal state (merged or
 	// closed PR, closed issue, completed run) unless the policy sets
 	// auto_complete. github.repo and http.json have none, so they need it.
-	OnceDone bool       `json:"once_done,omitempty"`
-	Policy   PolicySpec `json:"policy"`
+	OnceDone bool `json:"once_done,omitempty"`
+	// OutageAfter and PollBackoffMax replace the config's for this watch.
+	OutageAfter    *OutageAfter `json:"outage_after,omitempty"`
+	PollBackoffMax string       `json:"poll_backoff_max,omitempty"`
+	Policy         PolicySpec   `json:"policy"`
+}
+
+// OutageAfter says when failing polls are an outage, which wakes once: after a
+// number of failures in a row, written as a number, or once they have gone on for
+// some time, written as a duration. One of the two is set.
+type OutageAfter struct {
+	Failures int
+	For      time.Duration
+}
+
+func ParseOutageAfter(s string) (OutageAfter, error) {
+	if n, err := strconv.Atoi(s); err == nil && n > 0 {
+		return OutageAfter{Failures: n}, nil
+	}
+	if d, err := time.ParseDuration(s); err == nil && d > 0 {
+		return OutageAfter{For: d}, nil
+	}
+	return OutageAfter{}, fmt.Errorf("outage_after: want a positive number of failures or a positive duration, got %q", s)
+}
+
+func (o OutageAfter) MarshalJSON() ([]byte, error) {
+	if o.For > 0 {
+		return json.Marshal(o.For.String())
+	}
+	return json.Marshal(o.Failures)
+}
+
+func (o *OutageAfter) UnmarshalJSON(b []byte) (err error) {
+	s := string(b)
+	if b[0] == '"' {
+		if err := json.Unmarshal(b, &s); err != nil {
+			return err
+		}
+	}
+	*o, err = ParseOutageAfter(s)
+	return err
 }
 
 type Watch struct {
@@ -277,31 +309,42 @@ type Client struct {
 }
 
 // NewClient talks to baseURL with token when baseURL is set, else to the
-// daemon's Unix socket.
+// daemon's Unix socket. Only the context of a call bounds how long it takes: the
+// daemon may have to poll a slow source, or read a long history, to answer.
 func NewClient(baseURL, token, socket string) *Client {
 	if baseURL != "" {
 		base := strings.TrimRight(baseURL, "/")
-		return &Client{base: base, token: token, endpoint: base, http: &http.Client{Timeout: 30 * time.Second, CheckRedirect: sameHost}}
+		return &Client{base: base, token: token, endpoint: base, http: &http.Client{CheckRedirect: checkRedirect}}
 	}
 	tr := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		var d net.Dialer
 		return d.DialContext(ctx, "unix", socket)
 	}}
-	return &Client{base: "http://rouse", endpoint: socket, http: &http.Client{Transport: tr, Timeout: 30 * time.Second}}
+	return &Client{base: "http://rouse", endpoint: socket, http: &http.Client{Transport: tr}}
 }
 
-// sameHost follows a redirect only on the same host and port, or from http to
-// https there. net/http itself would carry the token to another port, a
-// subdomain or plain http, and the request body anywhere.
-func sameHost(req *http.Request, via []*http.Request) error {
-	if len(via) >= 10 { // net/http's own limit
-		return errors.New("stopped after 10 redirects")
-	}
+// checkRedirect follows a redirect only on the same host and port, or from http
+// to https there. net/http itself would carry the token to another port, a
+// subdomain or plain http, and the request body anywhere. It refuses one back to
+// a request already made. A longer chain ends with the request's context.
+func checkRedirect(req *http.Request, via []*http.Request) error {
 	from, to := via[len(via)-1].URL, req.URL
 	if to.Host != from.Host || (to.Scheme != from.Scheme && to.Scheme != "https") {
 		return fmt.Errorf("refusing a redirect to another origin: %s", redact.URL(to.String()))
 	}
+	for _, r := range via {
+		if r.Method == req.Method && withoutFragment(r.URL) == withoutFragment(to) {
+			return fmt.Errorf("refusing a redirect loop back to %s", redact.URL(to.String()))
+		}
+	}
 	return nil
+}
+
+// withoutFragment is the URL as a server sees it.
+func withoutFragment(u *url.URL) string {
+	c := *u
+	c.Fragment, c.RawFragment = "", ""
+	return c.String()
 }
 
 type APIError struct {
@@ -362,17 +405,91 @@ func (c *Client) DeleteWatchByRef(ctx context.Context, ref string) (CancelByRefR
 	return out, err
 }
 
-func (c *Client) Events(ctx context.Context, subject string, limit int) ([]Event, error) {
+// Page selects rows of a list by ID. Rows come newest first, or oldest first with
+// After set.
+type Page struct {
+	// Limit is the most rows to return. 0 leaves it to the daemon.
+	Limit int
+	// All asks for every row, whatever Limit is.
+	All bool
+	// Before keeps rows with a lower ID, unless 0.
+	Before int64
+	// After keeps rows with a higher ID, unless nil.
+	After *int64
+}
+
+func (p Page) query() url.Values {
 	q := url.Values{}
+	switch {
+	case p.All:
+		q.Set("limit", "0")
+	case p.Limit != 0:
+		q.Set("limit", strconv.Itoa(p.Limit))
+	}
+	if p.Before != 0 {
+		q.Set("before_id", strconv.FormatInt(p.Before, 10))
+	}
+	if p.After != nil {
+		q.Set("after_id", strconv.FormatInt(*p.After, 10))
+	}
+	return q
+}
+
+// Headers of a list response that left rows out. The cursor to pass for the next
+// page is in the one for the direction of the list.
+const (
+	HeaderHasMore      = "X-Rouse-Has-More"
+	HeaderNextBeforeID = "X-Rouse-Next-Before-Id"
+	HeaderNextAfterID  = "X-Rouse-Next-After-Id"
+)
+
+// Next says how a list goes on after the page returned.
+type Next struct {
+	HasMore bool
+	// Before or After is the last row's ID when there are more, by the direction
+	// of the list.
+	Before int64
+	After  int64
+}
+
+func parseNext(h http.Header) (Next, error) {
+	n := Next{HasMore: h.Get(HeaderHasMore) == "true"}
+	if !n.HasMore {
+		return n, nil
+	}
+	name, into := HeaderNextBeforeID, &n.Before
+	if h.Get(HeaderNextAfterID) != "" {
+		name, into = HeaderNextAfterID, &n.After
+	}
+	id, err := strconv.ParseInt(h.Get(name), 10, 64)
+	if err != nil {
+		return Next{}, fmt.Errorf("the daemon sent a bad %s: %w", name, err)
+	}
+	*into = id
+	return n, nil
+}
+
+func (c *Client) Events(ctx context.Context, subject string, limit int) ([]Event, error) {
+	events, _, err := c.EventsPage(ctx, subject, Page{Limit: limit})
+	return events, err
+}
+
+func (c *Client) EventsPage(ctx context.Context, subject string, p Page) ([]Event, Next, error) {
+	q := p.query()
 	if subject != "" {
 		q.Set("subject", subject)
 	}
-	if limit != 0 {
-		q.Set("limit", strconv.Itoa(limit))
-	}
 	var out []Event
-	err := c.do(ctx, http.MethodGet, "/api/v1/events", q, nil, &out)
-	return out, err
+	next, err := c.list(ctx, "/api/v1/events", q, &out)
+	return out, next, err
+}
+
+func (c *Client) list(ctx context.Context, path string, q url.Values, out any) (Next, error) {
+	h, err := c.send(ctx, http.MethodGet, path, q, nil, out)
+	if err != nil {
+		return Next{}, err
+	}
+	return parseNext(h)
 }
 
 func (c *Client) Routes(ctx context.Context) ([]Route, error) {
@@ -382,16 +499,18 @@ func (c *Client) Routes(ctx context.Context) ([]Route, error) {
 }
 
 func (c *Client) Outbox(ctx context.Context, status string, limit int) ([]OutboxRow, error) {
-	q := url.Values{}
+	rows, _, err := c.OutboxPage(ctx, status, Page{Limit: limit})
+	return rows, err
+}
+
+func (c *Client) OutboxPage(ctx context.Context, status string, p Page) ([]OutboxRow, Next, error) {
+	q := p.query()
 	if status != "" {
 		q.Set("status", status)
 	}
-	if limit != 0 {
-		q.Set("limit", strconv.Itoa(limit))
-	}
 	var out []OutboxRow
-	err := c.do(ctx, http.MethodGet, "/api/v1/outbox", q, nil, &out)
-	return out, err
+	next, err := c.list(ctx, "/api/v1/outbox", q, &out)
+	return out, next, err
 }
 
 func (c *Client) RetryOutbox(ctx context.Context, id int64) error {
@@ -404,13 +523,19 @@ func (c *Client) Status(ctx context.Context) (Status, error) {
 	return out, err
 }
 
-// do sends in (if non-nil) as JSON and decodes the response into out (if non-nil).
 func (c *Client) do(ctx context.Context, method, path string, query url.Values, in, out any) error {
+	_, err := c.send(ctx, method, path, query, in, out)
+	return err
+}
+
+// send sends in (if non-nil) as JSON, decodes the response into out (if non-nil)
+// and returns its header.
+func (c *Client) send(ctx context.Context, method, path string, query url.Values, in, out any) (http.Header, error) {
 	var body io.Reader
 	if in != nil {
 		b, err := json.Marshal(in)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		body = bytes.NewReader(b)
 	}
@@ -420,7 +545,7 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 	}
 	req, err := http.NewRequestWithContext(ctx, method, u, body)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -434,12 +559,12 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 		if errors.As(err, &uerr) {
 			err = uerr.Err
 		}
-		return fmt.Errorf("cannot reach the rouse daemon at %s (is rouse serve running?): %w", c.endpoint, err)
+		return nil, fmt.Errorf("cannot reach the rouse daemon at %s (is rouse serve running?): %w", c.endpoint, err)
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if resp.StatusCode/100 != 2 {
 		var e Error
@@ -447,12 +572,12 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 			e.Error = resp.Status
 		}
 		// The error may quote what a polled source answered.
-		return &APIError{Code: resp.StatusCode, Message: transition.OneLine(e.Error)}
+		return nil, &APIError{Code: resp.StatusCode, Message: transition.OneLine(e.Error)}
 	}
 	if out == nil || len(data) == 0 {
-		return nil
+		return resp.Header, nil
 	}
-	return json.Unmarshal(data, out)
+	return resp.Header, json.Unmarshal(data, out)
 }
 
 func IsNotFound(err error) bool {

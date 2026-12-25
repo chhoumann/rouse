@@ -141,7 +141,7 @@ done</code></pre>
   <div class="classes"><h3>A field's class decides who gets woken</h3>
     <dl>
       <dt>Substantive</dt><dd>Always wakes. <code>checks_state</code>, <code>head_sha</code>, <code>mergeable_state</code>, <code>reviews</code>, <code>state</code></dd>
-      <dt>Noisy</dt><dd>Wakes at most 3 times between substantive changes. <code>comments</code></dd>
+      <dt>Noisy</dt><dd>Wakes too, up to a cap you can set between substantive changes. <code>comments</code></dd>
       <dt>Quiet</dt><dd>Stored, never wakes alone. <code>checks</code></dd>
     </dl>
     <p>Move any field with <code>--noisy</code> and <code>--quiet</code>.</p></div></div>

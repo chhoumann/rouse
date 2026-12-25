@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"github.com/chhoumann/rouse/internal/api"
-	"github.com/chhoumann/rouse/internal/source"
 	"github.com/chhoumann/rouse/internal/store"
 	"github.com/chhoumann/rouse/internal/trace"
 )
@@ -513,24 +512,25 @@ func TestTraceOfADeliveryThatNudgedTwoWatches(t *testing.T) {
 // not read on. The span's writer must not hide that from the server.
 func TestOversizedBodyClosesTheConnection(t *testing.T) {
 	t.Parallel()
-	r := newTraceRig(t)
-	resp, err := http.Post(r.base+"/hooks/alerts", "application/json", strings.NewReader(`"`+strings.Repeat("x", source.MaxBody)+`"`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusRequestEntityTooLarge || !resp.Close {
-		t.Fatalf("hook: %d, close %v; want 413 and close", resp.StatusCode, resp.Close)
-	}
-	srv := httptest.NewServer(r.d.handler(false))
-	defer srv.Close()
-	resp, err = http.Post(srv.URL+"/api/v1/watches", "application/json", strings.NewReader(`{"kind":"`+strings.Repeat("x", maxAPIBody)+`"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusRequestEntityTooLarge || !resp.Close {
-		t.Fatalf("API: %d, close %v; want 413 and close", resp.StatusCode, resp.Close)
+	const limit = 1 << 20
+	h := start(t, fmt.Sprintf(`
+max_body_bytes: %d
+targets:
+  a: {type: exec, command: ["true"]}
+routes:
+  - {name: alerts, auth: {type: none}, subject: s, fields: {s: s}, targets: [a]}
+`, limit))
+	api := httptest.NewServer(h.d.handler(false))
+	defer api.Close()
+	for _, url := range []string{h.base + "/hooks/alerts", api.URL + "/api/v1/watches"} {
+		resp, err := http.Post(url, "application/json", strings.NewReader(`{"kind":"`+strings.Repeat("x", limit)+`"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusRequestEntityTooLarge || !resp.Close {
+			t.Errorf("%s: %d, close %v; want 413 and close", url, resp.StatusCode, resp.Close)
+		}
 	}
 }
 

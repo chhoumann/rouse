@@ -103,7 +103,7 @@ func (s spec) write(t *testing.T, steps int) string {
 
 func TestSpockPollRestart(t *testing.T) {
 	t.Parallel()
-	r := newTrace(t, observation(0, 0), "n", "2", 1)
+	r := newTrace(t, observation(0, 0), "n", "2", new(1))
 	_, _, err := r.store.InsertWatchWithBaseline(t.Context(), store.Watch{ID: "w", Subject: "subject", Spec: json.RawMessage(`{}`)}, r.now, nil)
 	must(t, err)
 	r.poll()
@@ -140,7 +140,7 @@ func TestSpockPollRestart(t *testing.T) {
 
 func TestSpockWebhookRetry(t *testing.T) {
 	t.Parallel()
-	r := newTrace(t, observation(0, 0), "s", "1", 1)
+	r := newTrace(t, observation(0, 0), "s", "1", new(1))
 	first := r.send("d1")
 	r.receive(first)
 	r.change(0, 1)
@@ -161,13 +161,35 @@ func TestSpockWebhookRetry(t *testing.T) {
 
 func TestSpockWebhookCompletion(t *testing.T) {
 	t.Parallel()
-	r := newTrace(t, observation(1, 0), "s", "1", 1)
+	r := newTrace(t, observation(1, 0), "s", "1", new(1))
 	r.receive(r.send("d1"))
 	r.change(0, 0)
 	r.receive(r.send("")) // The completed snapshot is final.
 	r.deliver("t1", store.Delivered)
 	r.deliver("t2", store.Dead)
 	checkTrace(t, core, r.lines, 0)
+}
+
+// Without max_noisy_wakes every noisy change wakes. The spec has no word for no
+// cap, but one that the trace cannot reach comes to the same.
+func TestSpockUncappedNoisyWakes(t *testing.T) {
+	t.Parallel()
+	const changes = 12
+	uncapped := spec{"RouseCore.spock", "rouse_core", map[string]string{
+		"TERMINAL_NOISY": "{}", "MAX_NOISY": fmt.Sprint(changes),
+	}}
+	r := newTrace(t, observation(0, 0), "s", "1", nil)
+	_, _, err := r.store.InsertWatchWithBaseline(t.Context(), store.Watch{ID: "w", Subject: "subject", Spec: json.RawMessage(`{}`)}, r.now, nil)
+	must(t, err)
+	r.poll()
+	for i := range changes {
+		r.change(0, (i+1)%2)
+		r.poll()
+	}
+	if events, err := r.store.Events(t.Context(), "", 0); err != nil || len(events) != changes {
+		t.Fatalf("%d of %d noisy changes woke, %v", len(events), changes, err)
+	}
+	checkTrace(t, uncapped, r.lines, 0)
 }
 
 // Random polls, webhooks, gates, TTL expiries and deliveries. A substantive
@@ -182,7 +204,7 @@ func TestSpockRandomTransitions(t *testing.T) {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
 			t.Parallel()
 			rng := rand.New(rand.NewPCG(seed, 1))
-			r := newTrace(t, observation(0, 0), "s", "2", 2)
+			r := newTrace(t, observation(0, 0), "s", "2", new(2))
 			_, _, err := r.store.InsertWatchWithBaseline(t.Context(), store.Watch{ID: "w", Subject: "subject", Spec: json.RawMessage(`{}`)}, r.now, nil)
 			must(t, err)
 			var inbox []message
@@ -264,7 +286,7 @@ func observation(s, n int) transition.Observation {
 	return transition.Observation{"s": s, "n": n}
 }
 
-func newTrace(t *testing.T, world transition.Observation, field, terminal string, maxNoisy int) *trace {
+func newTrace(t *testing.T, world transition.Observation, field, terminal string, maxNoisy *int) *trace {
 	spock(t) // Skips without the binary.
 	r := &trace{t: t, path: filepath.Join(t.TempDir(), "rouse.db"), now: time.Unix(1, 0), open: true, policies: map[bool]transition.Policy{}, world: world}
 	cfg := transition.PolicyConfig{

@@ -39,18 +39,8 @@ func Summary(subject string, t Transition) string {
 	if t.Completed {
 		line += " (completed)"
 	}
-	line = OneLine(line)
-	if len(line) > maxSummary {
-		line = strings.ToValidUTF8(line[:maxSummary], "") + "..."
-	}
-	return line
+	return OneLine(line)
 }
-
-// maxSummary keeps a summary deliverable: Linux refuses to run a command with
-// an argument or environment string over 128 KiB. Half of that leaves room for
-// the text a target's template puts around it. The full values ride in the
-// wake's state and before.
-const maxSummary = 64 << 10
 
 // OneLine escapes control characters, such as a newline in a map key, as Go
 // writes them in a string literal, so text from elsewhere stays one line and
@@ -67,10 +57,6 @@ func OneLine(s string) string {
 	}
 	return b.String()
 }
-
-// maxKeyHints keeps a summary one line. The full maps ride in the wake's
-// state and before.
-const maxKeyHints = 4
 
 // changeHints summarizes map or numbered-list changes so the summary line
 // names the affected items without requiring callers to inspect full state.
@@ -106,9 +92,6 @@ func keyHints(before, after any) string {
 	}
 	if len(hints) == 0 {
 		return ""
-	}
-	if extra := len(hints) - maxKeyHints; extra > 0 {
-		hints = append(hints[:maxKeyHints], fmt.Sprintf("%d more", extra))
 	}
 	return " (" + strings.Join(hints, ", ") + ")"
 }
@@ -180,17 +163,13 @@ func listHints(before, after any) string {
 	})
 	changed = slices.Compact(changed)
 
-	shown := min(len(changed), maxKeyHints)
-	hints := make([]string, 0, shown+1)
-	for _, h := range changed[:shown] {
+	hints := make([]string, 0, len(changed))
+	for _, h := range changed {
 		s := fmt.Sprintf("%s#%d", prefix, h.number)
 		if h.author != "" {
 			s += " by " + h.author
 		}
 		hints = append(hints, s)
-	}
-	if extra := len(changed) - maxKeyHints; extra > 0 {
-		hints = append(hints, fmt.Sprintf("+%d more", extra))
 	}
 	return " (" + strings.Join(hints, ", ") + ")"
 }

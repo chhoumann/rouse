@@ -28,12 +28,35 @@ type Config struct {
 	// API over HTTP. May be combined with APITokenEnv during migration.
 	APITokens    []APITokenConfig `json:"api_tokens"`
 	GitHubAPIURL string           `json:"github_api_url"`
-	// DedupeTTL is how long webhook delivery IDs are remembered. Default 24h.
+	// DedupeTTL is how long webhook delivery IDs are remembered. Omitted means
+	// for good, so that no replay is ever taken for news.
 	DedupeTTL string `json:"dedupe_ttl"`
 	// Retention is how long delivered/dead outbox rows, unreferenced events,
-	// retired API watches, and idle snapshots are kept. Default 30d (720h).
-	// Set to "0", "0s", or "off" to disable.
+	// retired API watches, and idle snapshots are kept. Omitted, "0", "0s" and
+	// "off" keep them for good.
 	Retention string `json:"retention"`
+	// MaxDBBytes is how much of the database may be in use before the oldest
+	// events and their delivered and dead wakes go, whatever Retention says.
+	MaxDBBytes *int64 `json:"max_db_bytes"`
+	// PruneInterval is how often the three above are applied. Default 1h, or the
+	// shortest of the first two if that is shorter.
+	PruneInterval string `json:"prune_interval"`
+	// OutageAfter is when a watch's transient poll failures wake its target, once
+	// per outage. Default 5 failures in a row. A watch may set its own.
+	OutageAfter *api.OutageAfter `json:"outage_after"`
+	// PollBackoffMax is the longest wait between polls during an outage, unless a
+	// watch's interval is longer. Default 1h. A watch may set its own.
+	PollBackoffMax string `json:"poll_backoff_max"`
+	// MaxBodyBytes bounds a polled response, an API request's body, and the
+	// webhook deliveries of a route without a limit of its own. Omitted means no
+	// limit.
+	MaxBodyBytes *int64 `json:"max_body_bytes"`
+	// HookReadTimeout is how long a webhook delivery may take to arrive. Default
+	// 10s.
+	HookReadTimeout string `json:"hook_read_timeout"`
+	// ShutdownTimeout is how long a shutdown waits for requests under way before
+	// it cuts them off. Omitted leaves that to whoever stops the daemon.
+	ShutdownTimeout string `json:"shutdown_timeout"`
 	// Defaults layer under every watch's policy, by kind.
 	Defaults       map[string]api.PolicySpec `json:"defaults"`
 	Targets        map[string]target.Config  `json:"targets"`

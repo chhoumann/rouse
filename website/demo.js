@@ -72,7 +72,7 @@
     quiet: (c) => `<b>No wake.</b> <code>${c.join(", ")}</code> is quiet. The change is stored and rides along with the next wake.`,
     capped: (c, max) => max === 0 ? `<b>No wake.</b> Only <code>${c.join(", ")}</code> moved. This route sets it noisy with <code>max_noisy_wakes: 0</code>.`
       : `<b>No wake.</b> <code>${c.join(", ")}</code> is noisy and its ${max} wakes are spent. A substantive change refills them.`,
-    noisy: (n, max) => `<b>Wake ${n} of ${max}.</b> Comments are noisy, so they wake a limited number of times between substantive changes.`,
+    noisy: (n, max) => `<b>Wake ${n} of ${max}.</b> Comments are noisy, and this watch caps those with <code>max_noisy_wakes: ${max}</code> between substantive changes.`,
     substantive: (n, t) => `<b>One wake.</b> <code>${n}</code> went from <code>${t.before[n]}</code> to <code>${t.state[n]}</code>.`,
   };
 

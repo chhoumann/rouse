@@ -37,12 +37,15 @@ import (
 	"github.com/chhoumann/rouse/internal/transition"
 )
 
+// What the config leaves out.
 const (
-	// DefaultPollBackoffMax caps exponential backoff for failing watches.
-	DefaultPollBackoffMax = time.Hour
-	// DefaultTransientFailureThreshold is the number of consecutive transient
-	// poll failures before emitting one kind:"error" wake.
-	DefaultTransientFailureThreshold = 5
+	// A source that fails this often in a row is down rather than flaky.
+	defaultOutageFailures = 5
+	defaultPollBackoffMax = time.Hour
+	defaultPruneInterval  = time.Hour
+	// GitHub abandons a webhook delivery after 10 seconds, so one still arriving
+	// after that has no sender waiting on it.
+	defaultHookReadTimeout = 10 * time.Second
 )
 
 type Options struct {
@@ -53,10 +56,6 @@ type Options struct {
 	Now   func() time.Time
 	// Outbox retry backoff. Zero means the outbox defaults.
 	BackoffBase, BackoffMax time.Duration
-	// Poll failure backoff cap and consecutive transient failure threshold
-	// before emitting one kind:"error" wake. Zero uses the defaults (1h and 5).
-	PollBackoffMax            time.Duration
-	TransientFailureThreshold int
 }
 
 type Daemon struct {
@@ -75,8 +74,13 @@ type Daemon struct {
 	github                *source.GitHub
 	kinds                 map[string]Kind
 	tokens                *tokenRegistry
-	dedupeTTL             time.Duration
-	retention             time.Duration
+	dedupeTTL             time.Duration // 0 remembers for good
+	retention             time.Duration // 0 keeps for good
+	pruneInterval         time.Duration
+	outageAfter           api.OutageAfter
+	pollBackoffMax        time.Duration
+	hookReadTimeout       time.Duration
+	shutdownTimeout       time.Duration // 0 waits
 	started               time.Time
 
 	pollWake chan struct{}
@@ -110,17 +114,21 @@ type route struct {
 	policy transition.Policy
 }
 
-const (
-	defaultDedupeTTL = 24 * time.Hour
-	defaultRetention = 30 * 24 * time.Hour
-)
+// positiveDuration parses the config key name, which is fallback when omitted.
+func positiveDuration(name, raw string, fallback time.Duration) (time.Duration, error) {
+	if raw == "" {
+		return fallback, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("%s: want a positive duration, got %q", name, raw)
+	}
+	return d, nil
+}
 
 func parseRetention(raw string) (time.Duration, error) {
 	s := strings.TrimSpace(raw)
-	if s == "" {
-		return defaultRetention, nil
-	}
-	if strings.EqualFold(s, "off") {
+	if s == "" || strings.EqualFold(s, "off") {
 		return 0, nil
 	}
 	if strings.HasPrefix(s, "-") {
@@ -172,26 +180,54 @@ func New(cfg Config, opts Options) (*Daemon, error) {
 		routes:        map[string]*route{},
 		configHeaders: map[string]map[string]string{},
 		tokens:        tokens,
-		dedupeTTL:     defaultDedupeTTL,
-		retention:     defaultRetention,
+		outageAfter:   api.OutageAfter{Failures: defaultOutageFailures},
 		pollWake:      make(chan struct{}, 1),
 		pollers:       map[string]*poller{},
 	}
 	d.fetcher = source.NewFetcher(d.now)
 	d.github = &source.GitHub{BaseURL: cfg.GitHubAPIURL, Fetcher: d.fetcher, Token: &source.Token{}}
 	d.kinds = newKinds(d.github, d.fetcher)
-	if cfg.DedupeTTL != "" {
-		ttl, err := time.ParseDuration(cfg.DedupeTTL)
-		if err != nil || ttl <= 0 {
-			return nil, fmt.Errorf("dedupe_ttl: want a positive duration, got %q", cfg.DedupeTTL)
+	for _, limit := range []struct {
+		name  string
+		value *int64
+	}{{"max_body_bytes", cfg.MaxBodyBytes}, {"max_db_bytes", cfg.MaxDBBytes}} {
+		if limit.value != nil && *limit.value < 1 {
+			return nil, fmt.Errorf("%s: want a positive number, got %d", limit.name, *limit.value)
 		}
-		d.dedupeTTL = ttl
+	}
+	if cfg.MaxBodyBytes != nil {
+		d.fetcher.MaxBody = *cfg.MaxBodyBytes
+	}
+	if cfg.OutageAfter != nil {
+		d.outageAfter = *cfg.OutageAfter
 	}
 	retention, err := parseRetention(cfg.Retention)
 	if err != nil {
 		return nil, err
 	}
 	d.retention = retention
+	if d.dedupeTTL, err = positiveDuration("dedupe_ttl", cfg.DedupeTTL, 0); err != nil {
+		return nil, err
+	}
+	// Nothing outlives its time by longer than that time.
+	sweep := defaultPruneInterval
+	for _, window := range []time.Duration{d.dedupeTTL, d.retention} {
+		if window > 0 {
+			sweep = min(sweep, window)
+		}
+	}
+	if d.pruneInterval, err = positiveDuration("prune_interval", cfg.PruneInterval, sweep); err != nil {
+		return nil, err
+	}
+	if d.pollBackoffMax, err = positiveDuration("poll_backoff_max", cfg.PollBackoffMax, defaultPollBackoffMax); err != nil {
+		return nil, err
+	}
+	if d.hookReadTimeout, err = positiveDuration("hook_read_timeout", cfg.HookReadTimeout, defaultHookReadTimeout); err != nil {
+		return nil, err
+	}
+	if d.shutdownTimeout, err = positiveDuration("shutdown_timeout", cfg.ShutdownTimeout, 0); err != nil {
+		return nil, err
+	}
 	for name, tc := range cfg.Targets {
 		if name == target.InlineWebhookName {
 			return nil, fmt.Errorf("target %s: target name %q is reserved", name, target.InlineWebhookName)
@@ -317,6 +353,9 @@ func (d *Daemon) addRoute(rc RouteConfig) error {
 		if err := t.ValidateArgs(rc.Args); err != nil {
 			return fmt.Errorf("args: %w", err)
 		}
+	}
+	if rc.MaxBodyBytes == nil {
+		rc.MaxBodyBytes = d.cfg.MaxBodyBytes
 	}
 	r, err := source.NewRoute(rc.RouteSpec)
 	if err != nil {
@@ -535,6 +574,9 @@ func (d *Daemon) prepareWatch(spec *api.WatchSpec, now time.Time, isAPI bool) (s
 	if _, err := d.watchPolicy(*spec); err != nil {
 		return store.Watch{}, fmt.Errorf("policy: %w", err)
 	}
+	if _, err := positiveDuration("poll_backoff_max", spec.PollBackoffMax, 0); err != nil {
+		return store.Watch{}, err
+	}
 	interval := api.DefaultInterval
 	if spec.Interval != "" {
 		// The store keeps milliseconds, so a shorter interval would become 0 and
@@ -630,51 +672,47 @@ func (d *Daemon) addWatch(ctx context.Context, spec api.WatchSpec, w store.Watch
 		w.LastPollAt = started
 	}
 	w.Origin = store.OriginAPI
-	// A second collision of 128 random bits is not a real event, so two tries
-	// are enough and a failure is loud.
-	for range 2 {
-		spec.ID = newID()
-		raw, err := json.Marshal(spec)
-		if err != nil {
-			return api.Watch{}, err
-		}
-		w.ID, w.Spec = spec.ID, raw
-		initial := &store.Update{
-			Stream: store.WatchStream(w.ID), Subject: w.Subject, WatchID: w.ID, WatchRef: w.Ref,
-			Targets: targets, Args: spec.Args, WebhookTarget: webhookTarget, Webhook: webhook, Cursor: nextCursor,
-			Trace: ingressOf(ctx).Context,
-		}
-		if !noVerify && (changed || len(nextCursor) > 0) {
-			initial.Eval = func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
-				return evaluateWatch(k, prev, obs, policy, observed)
-			}
-		}
-		ok, res, err := d.store.InsertWatchWithBaseline(ctx, w, observed, initial)
-		if err != nil {
-			return api.Watch{}, err
-		}
-		if ok {
-			if res.Active {
-				if !noVerify {
-					cache.Seal()
-					d.mu.Lock()
-					if d.pollers[w.ID] == nil {
-						d.pollers[w.ID] = &poller{spec: spec, kind: k, policy: policy, ready: true, cache: cache}
-					}
-					d.mu.Unlock()
-					d.dropRetired(context.WithoutCancel(ctx), w.ID)
-				}
-				signal(d.pollWake)
-			}
-			if res.Transitions > 0 {
-				ingressOf(ctx).outcome = outcomeEnqueued
-				d.log.Info("transition", "watch", w.ID, "subject", w.Subject)
-				d.outbox.Notify()
-			}
-			return d.toAPIWatch(res.Watch)
+	spec.ID = newID()
+	raw, err := json.Marshal(spec)
+	if err != nil {
+		return api.Watch{}, err
+	}
+	w.ID, w.Spec = spec.ID, raw
+	initial := &store.Update{
+		Stream: store.WatchStream(w.ID), Subject: w.Subject, WatchID: w.ID, WatchRef: w.Ref,
+		Targets: targets, Args: spec.Args, WebhookTarget: webhookTarget, Webhook: webhook, Cursor: nextCursor,
+		Trace: ingressOf(ctx).Context,
+	}
+	if !noVerify && (changed || len(nextCursor) > 0) {
+		initial.Eval = func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
+			return evaluateWatch(k, prev, obs, policy, observed)
 		}
 	}
-	return api.Watch{}, errors.New("watch id collision, try again")
+	ok, res, err := d.store.InsertWatchWithBaseline(ctx, w, observed, initial)
+	if err != nil {
+		return api.Watch{}, err
+	}
+	if !ok {
+		return api.Watch{}, fmt.Errorf("watch id %s is taken", w.ID)
+	}
+	if res.Active {
+		if !noVerify {
+			cache.Seal()
+			d.mu.Lock()
+			if d.pollers[w.ID] == nil {
+				d.pollers[w.ID] = &poller{spec: spec, kind: k, policy: policy, ready: true, cache: cache}
+			}
+			d.mu.Unlock()
+			d.dropRetired(context.WithoutCancel(ctx), w.ID)
+		}
+		signal(d.pollWake)
+	}
+	if res.Transitions > 0 {
+		ingressOf(ctx).outcome = outcomeEnqueued
+		d.log.Info("transition", "watch", w.ID, "subject", w.Subject)
+		d.outbox.Notify()
+	}
+	return d.toAPIWatch(res.Watch)
 }
 
 func newID() string {
@@ -750,7 +788,8 @@ func (d *Daemon) HTTPAddr() string {
 }
 
 // Serve runs the listeners, poller, outbox worker and pruner until ctx is
-// done, then shuts down gracefully and closes the database.
+// done, then shuts down gracefully and closes the database. It lets the requests
+// under way finish, for at most shutdown_timeout if the config sets one.
 func (d *Daemon) Serve(ctx context.Context) error {
 	d.started = d.now()
 	ctx, cancel := context.WithCancel(ctx)
@@ -762,9 +801,8 @@ func (d *Daemon) Serve(ctx context.Context) error {
 	var servers []*http.Server
 	errc := make(chan error, 2)
 	serve := func(ln net.Listener, h http.Handler) {
-		// GitHub abandons a webhook delivery after 10 seconds, so a request
-		// still arriving after that has no sender waiting on it.
-		srv := &http.Server{Handler: h, ReadTimeout: 10 * time.Second, WriteTimeout: writeTimeout}
+		// The handler bounds bodies and responses, which differ by endpoint.
+		srv := &http.Server{Handler: h, ReadHeaderTimeout: headerTimeout, IdleTimeout: headerTimeout}
 		servers = append(servers, srv)
 		go func() {
 			if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
@@ -796,10 +834,16 @@ func (d *Daemon) Serve(ctx context.Context) error {
 	case err = <-errc:
 	}
 	cancel()
-	shutdown, done := context.WithTimeout(context.Background(), 5*time.Second)
-	defer done()
+	drain := context.Background()
+	if d.shutdownTimeout > 0 {
+		var done context.CancelFunc
+		drain, done = context.WithTimeout(drain, d.shutdownTimeout)
+		defer done()
+	}
 	for _, srv := range servers {
-		srv.Shutdown(shutdown)
+		if srv.Shutdown(drain) != nil {
+			srv.Close()
+		}
 	}
 	loops.Wait()
 	d.polls.Wait()
@@ -808,33 +852,67 @@ func (d *Daemon) Serve(ctx context.Context) error {
 }
 
 func (d *Daemon) pollLoop(ctx context.Context) {
+	failures := 0
 	for {
-		d.expireDueWatches(ctx)
-		due, err := d.store.ClaimDuePolls(ctx, d.now())
-		if err != nil && ctx.Err() == nil {
-			d.log.Error("claim polls", "err", err)
+		next, err := d.pollDue(ctx)
+		if ctx.Err() != nil {
+			return
 		}
-		for _, w := range due {
-			d.startPoll(ctx, w)
+		if err != nil {
+			d.log.Error("schedule polls", "err", err)
+			failures++
+			retry := d.now().Add(outbox.Backoff(cmp.Or(d.opts.BackoffBase, outbox.DefaultBackoffBase), cmp.Or(d.opts.BackoffMax, outbox.DefaultBackoffMax), failures))
+			next = earliest(next, retry)
+		} else {
+			failures = 0
 		}
-		wait := time.Hour
-		now := d.now()
-		if at, ok, err := d.store.NextPollAt(ctx); err == nil && ok {
-			wait = min(wait, max(at.Sub(now), 0)+time.Millisecond)
+		var due <-chan time.Time
+		if !next.IsZero() {
+			due = time.After(max(next.Sub(d.now()), 0))
 		}
-		if at, ok, err := d.store.NextExpiryAt(ctx); err == nil && ok {
-			wait = min(wait, max(at.Sub(now), 0)+time.Millisecond)
-		}
-		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
-			timer.Stop()
 			return
 		case <-d.pollWake:
-		case <-timer.C:
+		case <-due:
 		}
-		timer.Stop()
 	}
+}
+
+// pollDue retires the watches past their deadline, starts the polls that are due
+// and returns when the next of either is, or zero without one. One that fails
+// does not hold up the other, and has no part in next, as it is overdue.
+func (d *Daemon) pollDue(ctx context.Context) (next time.Time, err error) {
+	expireErr := d.expireDueWatches(ctx)
+	due, claimErr := d.store.ClaimDuePolls(ctx, d.now())
+	for _, w := range due {
+		d.startPoll(ctx, w)
+	}
+	if expireErr == nil {
+		var at time.Time
+		at, _, expireErr = d.store.NextExpiryAt(ctx)
+		next = earliest(next, at)
+	}
+	if claimErr == nil {
+		var at time.Time
+		at, _, claimErr = d.store.NextPollAt(ctx)
+		next = earliest(next, at)
+	}
+	if expireErr != nil {
+		expireErr = fmt.Errorf("expire watches: %w", expireErr)
+	}
+	if claimErr != nil {
+		claimErr = fmt.Errorf("claim polls: %w", claimErr)
+	}
+	return next, errors.Join(expireErr, claimErr)
+}
+
+// earliest is the first of two times, either of which may be zero for never.
+func earliest(a, b time.Time) time.Time {
+	if a.IsZero() || !b.IsZero() && b.Before(a) {
+		return b
+	}
+	return a
 }
 
 // startPoll polls a claimed watch, after the poll it already has running if any.
@@ -864,7 +942,7 @@ func (d *Daemon) logQueued(parent, span trace.Context, started time.Time) {
 	})
 }
 
-func (d *Daemon) expireDueWatches(ctx context.Context) {
+func (d *Daemon) expireDueWatches(ctx context.Context) error {
 	started := d.now()
 	roots := map[string]trace.Context{}
 	expired, err := d.store.ExpireWatches(ctx, func(w store.Watch) (store.ExpireResolution, error) {
@@ -879,14 +957,8 @@ func (d *Daemon) expireDueWatches(ctx context.Context) {
 		roots[w.ID] = trace.New().Child()
 		return store.ExpireResolution{Targets: targets, Args: spec.Args, WebhookTarget: webhookTarget, Webhook: webhook, Trace: roots[w.ID]}, nil
 	})
-	if err != nil {
-		if ctx.Err() == nil {
-			d.log.Error("expire watches", "err", err)
-		}
-		return
-	}
-	if len(expired) == 0 {
-		return
+	if err != nil || len(expired) == 0 {
+		return err
 	}
 	d.mu.Lock()
 	for _, w := range expired {
@@ -898,6 +970,7 @@ func (d *Daemon) expireDueWatches(ctx context.Context) {
 		d.logQueued(trace.Context{}, roots[w.ID], started)
 	}
 	d.outbox.Notify()
+	return nil
 }
 
 // unwatched drops the pollers of deleted watches and wakes the outbox, since
@@ -1134,11 +1207,24 @@ func isPermanentPollError(err error) bool {
 	return false
 }
 
-func (d *Daemon) pollBackoff(interval time.Duration, failures int) time.Duration {
+// outagePolicy is when the failing polls of spec wake, and the longest wait
+// between them from then on.
+func (d *Daemon) outagePolicy(spec api.WatchSpec) (after api.OutageAfter, backoffMax time.Duration) {
+	after, backoffMax = d.outageAfter, d.pollBackoffMax
+	if spec.OutageAfter != nil {
+		after = *spec.OutageAfter
+	}
+	if own, err := time.ParseDuration(spec.PollBackoffMax); err == nil {
+		backoffMax = own
+	}
+	return after, backoffMax
+}
+
+func pollBackoff(interval, backoffMax time.Duration, failures int) time.Duration {
 	if interval <= 0 {
 		interval = api.DefaultInterval
 	}
-	capDur := max(interval, cmp.Or(d.opts.PollBackoffMax, DefaultPollBackoffMax))
+	capDur := max(interval, backoffMax)
 	delay := interval
 	for i := 0; i < failures && delay < capDur; i++ {
 		if delay > capDur/2 {
@@ -1173,16 +1259,20 @@ func (d *Daemon) recordPollFailure(ctx context.Context, w store.Watch, spec api.
 	msg := redact.Secrets(pollErr.Error())
 	d.log.Warn("poll failed", "watch", w.ID, "subject", w.Subject, "err", msg)
 	targets, webhookTarget, webhook, _ := watchDelivery(spec)
+	outage, backoffMax := d.outagePolicy(spec)
 	span := trace.New().Child()
 	emitted, err := d.store.RecordPollFailure(ctx, store.PollFailure{
-		WatchID:       w.ID,
-		WatchRef:      w.Ref,
-		Subject:       w.Subject,
-		Started:       started,
-		ErrMsg:        msg,
-		Permanent:     permanent,
-		Threshold:     cmp.Or(d.opts.TransientFailureThreshold, DefaultTransientFailureThreshold),
-		Backoff:       d.pollBackoff,
+		WatchID:     w.ID,
+		WatchRef:    w.Ref,
+		Subject:     w.Subject,
+		Started:     started,
+		ErrMsg:      msg,
+		Permanent:   permanent,
+		Threshold:   outage.Failures,
+		OutageAfter: outage.For,
+		Backoff: func(interval time.Duration, failures int) time.Duration {
+			return pollBackoff(interval, backoffMax, failures)
+		},
 		Targets:       targets,
 		Args:          spec.Args,
 		WebhookTarget: webhookTarget,
@@ -1203,10 +1293,10 @@ func (d *Daemon) recordPollFailure(ctx context.Context, w store.Watch, spec api.
 	}
 }
 
-// pruneLoop forgets old webhook delivery IDs, trims aged outbox and event
-// history, and runs PRAGMA optimize, hourly.
+// pruneLoop applies dedupe_ttl, retention and max_db_bytes, and runs PRAGMA
+// optimize, once per prune_interval.
 func (d *Daemon) pruneLoop(ctx context.Context) {
-	ticker := time.NewTicker(time.Hour)
+	ticker := time.NewTicker(d.pruneInterval)
 	defer ticker.Stop()
 	for {
 		d.pruneOnce(ctx)
@@ -1220,8 +1310,10 @@ func (d *Daemon) pruneLoop(ctx context.Context) {
 
 func (d *Daemon) pruneOnce(ctx context.Context) {
 	now := d.now()
-	if _, err := d.store.PruneDeliveries(ctx, now.Add(-d.dedupeTTL)); err != nil && ctx.Err() == nil {
-		d.log.Error("prune deliveries", "err", err)
+	if d.dedupeTTL > 0 {
+		if _, err := d.store.PruneDeliveries(ctx, now.Add(-d.dedupeTTL)); err != nil && ctx.Err() == nil {
+			d.log.Error("prune deliveries", "err", err)
+		}
 	}
 	if d.retention > 0 {
 		st, err := d.store.PruneHistory(ctx, now.Add(-d.retention))
@@ -1229,6 +1321,17 @@ func (d *Daemon) pruneOnce(ctx context.Context) {
 			d.log.Error("prune history", "err", err)
 		} else if st.Outbox > 0 || st.Events > 0 || st.Watches > 0 || st.Snapshots > 0 {
 			d.log.Info("pruned history", "outbox", st.Outbox, "events", st.Events, "watches", st.Watches, "snapshots", st.Snapshots)
+		}
+	}
+	if limit := d.cfg.MaxDBBytes; limit != nil {
+		st, used, err := d.store.PruneToSize(ctx, *limit)
+		if err != nil && ctx.Err() == nil {
+			d.log.Error("prune to max_db_bytes", "err", err)
+		} else if st.Events > 0 {
+			d.log.Info("pruned to max_db_bytes", "outbox", st.Outbox, "events", st.Events, "used", used)
+		}
+		if err == nil && used > *limit {
+			d.log.Warn("the database is over max_db_bytes without history left to prune", "used", used, "max_db_bytes", *limit)
 		}
 	}
 	if err := d.store.Optimize(ctx); err != nil && ctx.Err() == nil {

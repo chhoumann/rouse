@@ -8,12 +8,12 @@ import (
 
 func TestURLRedactsCredentials(t *testing.T) {
 	cases := map[string]string{
-		"https://user:pass@example.com/hook?key=secret&a=1#frag": "https://example.com/hook?redacted",
+		"https://user:pass@example.com/hook?key=secret&a=1#frag": "https://example.com/hook?key=[redacted]&a=1",
 		"https://user@example.com/hook":                          "https://example.com/hook",
 		"https://:pass@example.com/hook":                         "https://example.com/hook",
-		"https://user:p@ss@example.com/hook?sig=secret&flag":     "https://example.com/hook?redacted",
-		"https://example.com/hook?flag":                          "https://example.com/hook?redacted",
-		"https://example.com/hook?":                              "https://example.com/hook?redacted",
+		"https://user:p@ss@example.com/hook?sig=secret&flag":     "https://example.com/hook?sig=[redacted]&[redacted]",
+		"https://example.com/hook?flag":                          "https://example.com/hook?[redacted]",
+		"https://example.com/hook?":                              "https://example.com/hook?",
 		"https://example.com/hook#secret":                        "https://example.com/hook",
 		"https://example.com/hook":                               "https://example.com/hook",
 		"://bad":                                                 "<invalid url>",
@@ -79,5 +79,59 @@ func TestHeaderSecretsExcludesProtocolHeaders(t *testing.T) {
 		if !strings.Contains(got, keep) {
 			t.Errorf("HeaderSecrets over-redacted protocol header value %q in %q", keep, got)
 		}
+	}
+}
+
+func TestURLKeepsHarmlessParameters(t *testing.T) {
+	for in, want := range map[string]string{
+		"q=some-long-search-query&page=2":                       "q=some-long-search-query&page=2",
+		"author=alice-in-chains&design=landing-page&keyword=xy": "author=alice-in-chains&design=landing-page&keyword=xy",
+		"status_code=404&country_code=dk":                       "status_code=404&country_code=dk",
+		"page=2&token=x":                                        "page=2&token=[redacted]",
+		"TOKEN=x&Api_Key=1&apiKey=2":                            "TOKEN=[redacted]&Api_Key=[redacted]&apiKey=[redacted]",
+		"to%6Ben=x&auth[pw]=y":                                  "to%6Ben=[redacted]&auth[pw]=[redacted]",
+		"a=1;token=x":                                           "a=1;token=[redacted]",
+		"a=1&amp;token=x":                                       "a=1&[redacted];token=[redacted]",
+		"token=":                                                "token=",
+		"next=https%3A%2F%2Fh%2F%3Fsig%3Dx&n=1":                 "next=[redacted]&n=1",
+		"next=https%3A%2F%2Fh%2F%3Fq%3Dx":                       "next=https%3A%2F%2Fh%2F%3Fq%3Dx",
+		"a%zz=1":                                                "a%zz=[redacted]",
+	} {
+		got := URL("https://h/p?" + in)
+		if got != "https://h/p?"+want {
+			t.Errorf("URL(?%s) = %s, want ?%s", in, got, want)
+		}
+		if again := URL(got); again != got {
+			t.Errorf("URL(%s) = %s: redacting twice changes it", got, again)
+		}
+	}
+	if got := Endpoint("https://u:p@h/p?q=1#f"); got != "https://h/p?redacted" {
+		t.Errorf("Endpoint = %q", got)
+	}
+}
+
+func TestSensitiveParam(t *testing.T) {
+	for _, name := range []string{
+		"token", "key", "secret", "auth", "password", "passwd", "pwd", "sig", "signature", "apikey", "api_key", "access_token",
+		"refresh_token", "id_token", "client_secret", "private_token", "session", "jwt", "bearer", "credential", "X-Amz-Signature",
+		"X-Amz-Credential", "X-Amz-Security-Token", "code", "x-auth", "userPwd", "subscriptionkey", "GoogleAccessId_sig", "SESSIONID",
+	} {
+		if !SensitiveParam(name) {
+			t.Errorf("%s is not redacted", name)
+		}
+	}
+	for _, name := range []string{"q", "page", "limit", "author", "design", "keyword", "status_code", "errorCode", "assignee", "signal", ""} {
+		if SensitiveParam(name) {
+			t.Errorf("%s is redacted", name)
+		}
+	}
+}
+
+// How long a value is says nothing about whether it is a secret.
+func TestURLSecretsGoByName(t *testing.T) {
+	secrets := URLSecrets("https://h/p?q=some-long-search-query&page=2&pwd=ab%2Bc")
+	got := Secrets("no page 2 for some-long-search-query with pwd ab+c or ab%2Bc", secrets...)
+	if want := "no page 2 for some-long-search-query with pwd [redacted] or [redacted]"; got != want {
+		t.Errorf("got  %q\nwant %q", got, want)
 	}
 }

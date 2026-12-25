@@ -14,7 +14,7 @@ func TestEngineProperties(t *testing.T) {
 		maxNoisy := rng.IntN(4)
 		p := mustCompile(t, PolicyConfig{
 			Noisy:         []string{"comments", "n", "checks"},
-			MaxNoisyWakes: maxNoisy,
+			MaxNoisyWakes: &maxNoisy,
 			Ignore: []Filter{
 				{Field: "comments", Match: Match{"body": {Regex: "^ack"}}},
 				{Field: "checks", Match: Match{"key": {Regex: "^skip:"}}},

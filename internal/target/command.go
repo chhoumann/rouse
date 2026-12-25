@@ -10,6 +10,8 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+
+	"github.com/chhoumann/rouse/internal/diagnostic"
 )
 
 // runCommand runs cmd in a process group of its own, feeds it stdin, and copies
@@ -86,23 +88,24 @@ func drainPipe(r *os.File, out io.Writer) {
 	})
 }
 
-// maxEnvString is the longest KEY=value the OS passes to a command, or 0 if only
-// the total is limited. Linux allows MAX_ARG_STRLEN, 32 pages, with the NUL that
-// ends the string.
-func maxEnvString() int {
+// maxArgString is the longest argument or KEY=value to pass to a command. Linux
+// allows MAX_ARG_STRLEN, 32 pages, with the NUL that ends the string. Elsewhere
+// only the total is limited, to 1 MiB on macOS, and the size that Linux allows
+// with 4 KiB pages leaves room for all of them.
+func maxArgString() int {
 	if runtime.GOOS == "linux" {
 		return 32*os.Getpagesize() - 1
 	}
-	return 0
+	return 128<<10 - 1
 }
 
 // fitEnv cuts the value of kv, a KEY=value, to fit in limit bytes. It reports
 // false if not even the key fits.
 func fitEnv(kv string, limit int) (string, bool) {
-	if limit == 0 || len(kv) <= limit {
+	if len(kv) <= limit {
 		return kv, true
 	}
-	end := limit - len(truncated)
+	end := limit - len(diagnostic.Truncated)
 	if strings.IndexByte(kv, '=') >= end {
 		return "", false
 	}
@@ -112,5 +115,5 @@ func fitEnv(kv string, limit int) (string, bool) {
 		}
 		end--
 	}
-	return kv[:end] + truncated, true
+	return kv[:end] + diagnostic.Truncated, true
 }

@@ -31,6 +31,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/chhoumann/rouse/internal/diagnostic"
 	"github.com/chhoumann/rouse/internal/redact"
 	"github.com/chhoumann/rouse/internal/trace"
 	"github.com/chhoumann/rouse/internal/transition"
@@ -460,17 +461,44 @@ func execTarget(name string, cfg Config) (func(context.Context, []byte, Envelope
 				return nil, err
 			}
 		}
-		args := make([]string, len(argv))
-		for i, tmpl := range argv {
+		renderArg := func(i int, env Envelope) (string, error) {
 			var b strings.Builder
+			var err error
 			if lenientState {
-				if err := errorArgv[i].Execute(&b, errorRenderEnvelope(env, tmpl.Tree.Root)); err != nil {
-					return nil, fmt.Errorf("command[%d]: %w", i, err)
-				}
-			} else if err := tmpl.Execute(&b, env); err != nil {
-				return nil, fmt.Errorf("command[%d]: %w", i, err)
+				err = errorArgv[i].Execute(&b, errorRenderEnvelope(env, argv[i].Tree.Root))
+			} else {
+				err = argv[i].Execute(&b, env)
 			}
-			args[i] = noNUL(b.String())
+			if err != nil {
+				return "", fmt.Errorf("command[%d]: %w", i, err)
+			}
+			return noNUL(b.String()), nil
+		}
+		args := make([]string, len(argv))
+		limit := maxArgString()
+		for i := range argv {
+			arg, err := renderArg(i, env)
+			if err != nil {
+				return nil, err
+			}
+			// The OS refuses the whole command over one argument that is too long.
+			// The summary is text for people, and whole on stdin, so it can give way.
+			if len(arg) > limit && env.Summary != "" {
+				short := env
+				short.Summary = ""
+				rest, err := renderArg(i, short)
+				if err != nil {
+					return nil, err
+				}
+				if size := len(arg) - len(rest); size > 0 && len(rest) < limit {
+					room := int(int64(len(env.Summary)) * int64(limit-len(rest)) / int64(size))
+					short.Summary = diagnostic.TruncateTo(env.Summary, room)
+					if arg, err = renderArg(i, short); err != nil {
+						return nil, err
+					}
+				}
+			}
+			args[i] = arg
 		}
 		return args, nil
 	}
@@ -492,7 +520,7 @@ func execTarget(name string, cfg Config) (func(context.Context, []byte, Envelope
 		if err == nil {
 			return nil
 		}
-		room := MaxDiagnostic - len(args[0]) - len(err.Error()) - len(": : ")
+		room := diagnostic.Max - len(args[0]) - len(err.Error()) - len(": : ")
 		failed := fmt.Errorf("%s: %w: %s", args[0], err, out.tail(room))
 		if errors.Is(err, syscall.E2BIG) {
 			return &PermanentError{Err: failed} // So are its arguments.
@@ -529,7 +557,7 @@ func envVars(env Envelope) []string {
 	for k, v := range env.Args {
 		vars = append(vars, "ROUSE_ARG_"+envName(k)+"="+v)
 	}
-	limit := maxEnvString()
+	limit := maxArgString()
 	fit := vars[:0]
 	for _, kv := range vars {
 		if kv, ok := fitEnv(noNUL(kv), limit); ok {
@@ -1394,7 +1422,7 @@ func sendWebhook(ctx context.Context, cfg webhookRequest, payload []byte, env En
 	if resp.StatusCode == http.StatusSwitchingProtocols {
 		// The body is now the bare connection. Reads of it outlast ctx, and it may
 		// never end, so only close it.
-		return errors.New(Truncate(fmt.Sprintf("%s %s: %s", method, shown, redact.Secrets(resp.Status, cfg.secrets...))))
+		return errors.New(diagnostic.Truncate(fmt.Sprintf("%s %s: %s", method, shown, redact.Secrets(resp.Status, cfg.secrets...))))
 	}
 	defer drain(resp.Body, cancel)
 	if resp.StatusCode/100 == 2 {
@@ -1403,7 +1431,7 @@ func sendWebhook(ctx context.Context, cfg webhookRequest, payload []byte, env En
 	if after, ok := parseRetryAfter(resp.Header.Get("Retry-After")); ok {
 		hop.RetryAfter = &after
 	}
-	err = errors.New(Truncate(fmt.Sprintf("%s %s: %s: %s", method, shown, redact.Secrets(resp.Status, cfg.secrets...), readErrorBody(resp.Body, cfg.secrets))))
+	err = errors.New(diagnostic.Truncate(fmt.Sprintf("%s %s: %s: %s", method, shown, redact.Secrets(resp.Status, cfg.secrets...), readErrorBody(resp.Body, cfg.secrets))))
 	if permanentStatus(resp.StatusCode, hop.RetryAfter != nil) {
 		return &PermanentError{Err: err}
 	}

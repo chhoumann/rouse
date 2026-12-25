@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"math"
+	"strings"
 	"time"
 )
 
@@ -19,15 +21,67 @@ type Event struct {
 	CreatedAt  time.Time
 }
 
-// Events lists events newest first, optionally only those for subject.
-func (s *Store) Events(ctx context.Context, subject string, limit int) ([]Event, error) {
-	query, args := `SELECT id, subject, watch_id, watch_ref, route, kind, summary, transition, created_at FROM events`, []any{}
-	if subject != "" {
-		query, args = query+` WHERE subject = ?`, append(args, subject)
+// Page selects rows by ID, so that rows added or pruned between two pages never
+// repeat or hide others. Rows come newest first, or oldest first with After set.
+type Page struct {
+	Before int64  // only rows with a lower ID, unless 0
+	After  *int64 // only rows with a higher ID, unless nil
+	Limit  int    // at most this many rows; below 1 means no limit
+}
+
+// where is the rest of a query for p, which also keeps to rows whose column
+// equals value unless value is empty. It asks for one row past the limit, for
+// cutPage to find.
+func (p Page) where(id, column, value string) (string, []any) {
+	var conds []string
+	var args []any
+	and := func(cond string, arg any) {
+		conds, args = append(conds, cond), append(args, arg)
 	}
-	rows, err := s.db.QueryContext(ctx, query+` ORDER BY id DESC LIMIT ?`, append(args, limit)...)
+	if value != "" {
+		and(column+" = ?", value)
+	}
+	if p.Before != 0 {
+		and(id+" < ?", p.Before)
+	}
+	order := " DESC"
+	if p.After != nil {
+		and(id+" > ?", *p.After)
+		order = " ASC"
+	}
+	query := ""
+	if len(conds) > 0 {
+		query = " WHERE " + strings.Join(conds, " AND ")
+	}
+	limit := int64(-1)
+	if p.Limit > 0 && p.Limit < math.MaxInt64 {
+		limit = int64(p.Limit) + 1
+	}
+	return query + " ORDER BY " + id + order + " LIMIT ?", append(args, limit)
+}
+
+// cutPage drops the row past p's limit, and reports whether there was one.
+func cutPage[T any](rows []T, p Page) ([]T, bool) {
+	if p.Limit > 0 && len(rows) > p.Limit {
+		return rows[:p.Limit], true
+	}
+	return rows, false
+}
+
+// Events lists events newest first, optionally only those for subject. A limit
+// below 1 means none.
+func (s *Store) Events(ctx context.Context, subject string, limit int) ([]Event, error) {
+	events, _, err := s.EventsPage(ctx, subject, Page{Limit: limit})
+	return events, err
+}
+
+// EventsPage lists the events in p, optionally only those for subject, and
+// reports whether the page left any out.
+func (s *Store) EventsPage(ctx context.Context, subject string, p Page) ([]Event, bool, error) {
+	where, args := p.where("id", "subject", subject)
+	rows, err := s.db.QueryContext(ctx, `SELECT id, subject, watch_id, watch_ref, route, kind, summary, transition, created_at FROM events`+where, args...)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer rows.Close()
 	var out []Event
@@ -36,12 +90,13 @@ func (s *Store) Events(ctx context.Context, subject string, limit int) ([]Event,
 		var tr string
 		var created int64
 		if err := rows.Scan(&e.ID, &e.Subject, &e.WatchID, &e.WatchRef, &e.Route, &e.Kind, &e.Summary, &tr, &created); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		e.Transition, e.CreatedAt = json.RawMessage(tr), fromMS(created)
 		out = append(out, e)
 	}
-	return out, rows.Err()
+	out, more := cutPage(out, p)
+	return out, more, rows.Err()
 }
 
 type RouteStats struct {
@@ -129,27 +184,14 @@ func (s *Store) PruneDeliveries(ctx context.Context, cutoff time.Time) (int64, e
 	return res.RowsAffected()
 }
 
-const (
-	// pruneBatchSize bounds how many rows each pruning transaction deletes.
-	pruneBatchSize = 1000
-	// pruneBatchYield pauses between pruning transactions so concurrent Apply
-	// and Claim writers waiting in SQLite's escalating busy_timeout backoff
-	// reliably acquire the write lock instead of starving with SQLITE_BUSY.
-	pruneBatchYield = 10 * time.Millisecond
-)
+// pruneTurn is how long pruning keeps the write lock before it commits and queues
+// for it again. Writers take the lock in turn, so one that waits goes next, and
+// without one pruning goes on at once. It is as long as a commit took on a busy
+// disk, 20 ms, where deleting a row took some 50us: a shorter turn spends most of
+// its time on the commit, and a longer one only makes writers wait.
+const pruneTurn = 20 * time.Millisecond
 
-func waitYield(ctx context.Context, d time.Duration) error {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.C:
-		return nil
-	}
-}
-
-// PruneStats reports the number of rows deleted by each phase of PruneHistory.
+// PruneStats reports the number of rows a prune deleted, by table.
 type PruneStats struct {
 	Outbox    int64
 	Events    int64
@@ -157,7 +199,45 @@ type PruneStats struct {
 	Snapshots int64
 }
 
-// PruneHistory deletes aged history older than cutoff in bounded transactions:
+// What PruneHistory deletes, with ?1 for the cutoff. Each holds for a row when it
+// is listed and again when it is deleted, since others write in between.
+const (
+	agedOutbox = `status IN ('` + Delivered + `', '` + Dead + `')
+		AND CASE
+		      WHEN status = '` + Delivered + `' AND delivered_at > 0 THEN delivered_at
+		      ELSE MAX(created_at, next_attempt_at)
+		    END < ?1`
+	agedEvents = `created_at < ?1 AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.event_id = events.id)`
+	idleStream = `NOT EXISTS (
+		SELECT 1 FROM outbox o INDEXED BY outbox_active_group
+		WHERE o.stream = snapshots.stream AND o.` + activeOutbox + `)`
+	// Never config watches, which Reconcile would recreate as active on restart.
+	agedWatches = `origin = '` + OriginAPI + `' AND status IN ('` + Completed + `', '` + Expired + `')
+		AND CASE
+		      WHEN status = '` + Expired + `' AND expires_at > 0 THEN MAX(expires_at, last_poll_at, created_at)
+		      ELSE MAX(last_poll_at, created_at, COALESCE((SELECT s.updated_at FROM snapshots s WHERE s.stream = json_array('watch', watches.id)), 0))
+		    END < ?1
+		AND NOT EXISTS (
+		      SELECT 1 FROM outbox o INDEXED BY outbox_active_group
+		      WHERE o.stream = json_array('watch', watches.id) AND o.` + activeOutbox + `)`
+	watchSnapshot = `stream LIKE '["watch",%' AND json_valid(stream) AND json_extract(stream, '$[0]') = 'watch'`
+	// Of a retired watch that stays, which is one the config declares.
+	retiredSnapshots = watchSnapshot + ` AND EXISTS (
+		SELECT 1 FROM watches w
+		WHERE w.id = json_extract(snapshots.stream, '$[1]') AND w.status IN ('` + Completed + `', '` + Expired + `')
+		  AND CASE
+		        WHEN w.status = '` + Expired + `' AND w.expires_at > 0 THEN MAX(w.expires_at, w.last_poll_at, w.created_at)
+		        ELSE MAX(w.last_poll_at, w.created_at, snapshots.updated_at)
+		      END < ?1) AND ` + idleStream
+	orphanSnapshots = watchSnapshot + ` AND ?1 = ?1
+		AND NOT EXISTS (SELECT 1 FROM watches w WHERE w.id = json_extract(snapshots.stream, '$[1]')) AND ` + idleStream
+	idleRouteSnapshots = `stream LIKE '["route",%' AND json_valid(stream) AND json_extract(stream, '$[0]') = 'route'
+		AND updated_at < ?1
+		AND NOT EXISTS (SELECT 1 FROM folds f WHERE f.route = json_extract(snapshots.stream, '$[1]') AND f.subject = snapshots.subject)
+		AND ` + idleStream
+)
+
+// PruneHistory deletes aged history older than cutoff:
 //   - delivered and dead outbox rows (pending and delivering rows are never deleted);
 //   - unreferenced events;
 //   - retired API watches (completed or expired, never config watches) with no
@@ -168,221 +248,114 @@ type PruneStats struct {
 //
 // Delivered outbox rows age from delivered_at (falling back to MAX(created_at,
 // next_attempt_at)) and dead rows age from MAX(created_at, next_attempt_at) so
-// a wake that died after retries keeps its full retention window. Work runs in
-// bounded transactions with a brief cancellable yield between batches so large
-// backlogs do not starve concurrent writers.
+// a wake that died after retries keeps its full retention window. A large
+// backlog goes over many transactions, so that it does not starve other writers.
 func (s *Store) PruneHistory(ctx context.Context, cutoff time.Time) (PruneStats, error) {
 	var st PruneStats
-	cutoffMS := ms(cutoff)
-
-	runBatches := func(fn func(tx *sql.Tx) (int64, error)) (int64, error) {
-		var total int64
-		for {
-			if err := ctx.Err(); err != nil {
-				return total, err
-			}
-			var n int64
-			err := s.tx(ctx, func(tx *sql.Tx) error {
-				var err error
-				n, err = fn(tx)
-				return err
-			})
-			if err != nil {
-				return total, err
-			}
-			total += n
-			if n < pruneBatchSize {
-				return total, nil
-			}
-			if err := waitYield(ctx, pruneBatchYield); err != nil {
-				return total, err
-			}
-		}
-	}
-
-	yieldBetween := func(didWork bool) error {
-		if !didWork {
-			return nil
-		}
-		return waitYield(ctx, pruneBatchYield)
-	}
-
-	var err error
-	st.Outbox, err = runBatches(func(tx *sql.Tx) (int64, error) {
-		res, err := tx.ExecContext(ctx, `
-			DELETE FROM outbox WHERE id IN (
-				SELECT id FROM outbox
-				WHERE status IN (?, ?)
-				  AND CASE
-				        WHEN status = ? AND delivered_at > 0 THEN delivered_at
-				        ELSE MAX(created_at, next_attempt_at)
-				      END < ?
-				LIMIT ?
-			)`, Delivered, Dead, Delivered, cutoffMS, pruneBatchSize)
-		if err != nil {
-			return 0, err
-		}
-		return res.RowsAffected()
-	})
-	if err != nil {
-		return st, err
-	}
-	if err := yieldBetween(st.Outbox > 0); err != nil {
-		return st, err
-	}
-
-	st.Events, err = runBatches(func(tx *sql.Tx) (int64, error) {
-		res, err := tx.ExecContext(ctx, `
-			DELETE FROM events WHERE id IN (
-				SELECT id FROM events
-				WHERE created_at < ?
-				  AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.event_id = events.id)
-				LIMIT ?
-			)`, cutoffMS, pruneBatchSize)
-		if err != nil {
-			return 0, err
-		}
-		return res.RowsAffected()
-	})
-	if err != nil {
-		return st, err
-	}
-	if err := yieldBetween(st.Events > 0); err != nil {
-		return st, err
-	}
-
-	// Prune retired API watches (never config watches, which Reconcile would
-	// recreate as active on restart) along with their snapshots.
-	var watchSnaps int64
-	st.Watches, err = runBatches(func(tx *sql.Tx) (int64, error) {
-		rows, err := tx.QueryContext(ctx, `
-			SELECT w.id FROM watches w
-			WHERE w.origin = ?
-			  AND w.status IN (?, ?)
-			  AND CASE
-			        WHEN w.status = ? AND w.expires_at > 0 THEN MAX(w.expires_at, w.last_poll_at, w.created_at)
-			        ELSE MAX(w.last_poll_at, w.created_at, COALESCE((SELECT s.updated_at FROM snapshots s WHERE s.stream = json_array('watch', w.id)), 0))
-			      END < ?
-			  AND NOT EXISTS (
-			        SELECT 1 FROM outbox o INDEXED BY outbox_active_group
-			        WHERE o.stream = json_array('watch', w.id) AND o.`+activeOutbox+`
-			      )
-			LIMIT ?`, OriginAPI, Completed, Expired, Expired, cutoffMS, pruneBatchSize)
-		if err != nil {
-			return 0, err
-		}
-		var ids []string
-		for rows.Next() {
-			var id string
-			if err := rows.Scan(&id); err != nil {
-				rows.Close()
-				return 0, err
-			}
-			ids = append(ids, id)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return 0, err
-		}
-		var batchSnaps int64
-		for _, id := range ids {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM watches WHERE id = ?`, id); err != nil {
-				return 0, err
-			}
-			res, err := tx.ExecContext(ctx, `DELETE FROM snapshots WHERE stream = ?`, WatchStream(id))
-			if err != nil {
-				return 0, err
-			}
-			if sn, _ := res.RowsAffected(); sn > 0 {
-				batchSnaps += sn
-			}
-		}
-		watchSnaps += batchSnaps
-		return int64(len(ids)), nil
-	})
-	if err != nil {
-		return st, err
-	}
-	st.Snapshots += watchSnaps
-	if err := yieldBetween(st.Watches > 0); err != nil {
-		return st, err
-	}
-
-	// Prune dead snapshots for retired watches still in watches (config watches),
-	// orphaned watch snapshots, and idle webhook route snapshots.
-	for _, deleteSnap := range []func(*sql.Tx) (int64, error){
-		func(tx *sql.Tx) (int64, error) {
-			res, err := tx.ExecContext(ctx, `
-				DELETE FROM snapshots WHERE stream IN (
-					SELECT s.stream FROM snapshots s
-					JOIN watches w ON s.stream = json_array('watch', w.id)
-					WHERE w.status IN (?, ?)
-					  AND CASE
-					        WHEN w.status = ? AND w.expires_at > 0 THEN MAX(w.expires_at, w.last_poll_at, w.created_at)
-					        ELSE MAX(w.last_poll_at, w.created_at, s.updated_at)
-					      END < ?
-					  AND NOT EXISTS (
-					        SELECT 1 FROM outbox o INDEXED BY outbox_active_group
-					        WHERE o.stream = s.stream AND o.`+activeOutbox+`
-					      )
-					LIMIT ?
-				)`, Completed, Expired, Expired, cutoffMS, pruneBatchSize)
-			if err != nil {
-				return 0, err
-			}
-			return res.RowsAffected()
-		},
-		func(tx *sql.Tx) (int64, error) {
-			res, err := tx.ExecContext(ctx, `
-				DELETE FROM snapshots WHERE stream IN (
-					SELECT s.stream FROM snapshots s
-					WHERE s.stream LIKE '["watch",%'
-					  AND json_valid(s.stream)
-					  AND json_extract(s.stream, '$[0]') = 'watch'
-					  AND NOT EXISTS (SELECT 1 FROM watches w WHERE w.id = json_extract(s.stream, '$[1]'))
-					  AND NOT EXISTS (
-					        SELECT 1 FROM outbox o INDEXED BY outbox_active_group
-					        WHERE o.stream = s.stream AND o.`+activeOutbox+`
-					      )
-					LIMIT ?
-				)`, pruneBatchSize)
-			if err != nil {
-				return 0, err
-			}
-			return res.RowsAffected()
-		},
-		func(tx *sql.Tx) (int64, error) {
-			res, err := tx.ExecContext(ctx, `
-				DELETE FROM snapshots WHERE stream IN (
-					SELECT s.stream FROM snapshots s
-					WHERE s.stream LIKE '["route",%'
-					  AND json_valid(s.stream)
-					  AND json_extract(s.stream, '$[0]') = 'route'
-					  AND s.updated_at < ?
-					  AND NOT EXISTS (SELECT 1 FROM folds f WHERE f.route = json_extract(s.stream, '$[1]') AND f.subject = s.subject)
-					  AND NOT EXISTS (
-					        SELECT 1 FROM outbox o INDEXED BY outbox_active_group
-					        WHERE o.stream = s.stream AND o.`+activeOutbox+`
-					      )
-					LIMIT ?
-				)`, cutoffMS, pruneBatchSize)
-			if err != nil {
-				return 0, err
-			}
-			return res.RowsAffected()
-		},
+	for _, p := range []struct {
+		table, key, aged string
+		deleted          *int64
+	}{
+		{"outbox", "id", agedOutbox, &st.Outbox},
+		{"events", "id", agedEvents, &st.Events},
+		{"watches", "id", agedWatches, &st.Watches},
+		{"snapshots", "stream", retiredSnapshots, &st.Snapshots},
+		{"snapshots", "stream", orphanSnapshots, &st.Snapshots},
+		{"snapshots", "stream", idleRouteSnapshots, &st.Snapshots},
 	} {
-		n, err := runBatches(deleteSnap)
-		st.Snapshots += n
+		remove := `DELETE FROM ` + p.table + ` WHERE ` + p.key + ` = ?2 AND ` + p.aged
+		err := s.pruneRows(ctx, func(tx *sql.Tx, key any) (bool, error) {
+			n, err := deleteRows(ctx, tx, remove, ms(cutoff), key)
+			*p.deleted += n
+			if err == nil && n > 0 && p.table == "watches" {
+				n, err = deleteRows(ctx, tx, `DELETE FROM snapshots WHERE stream = ?`, WatchStream(key.(string)))
+				st.Snapshots += n
+			}
+			return true, err
+		}, `SELECT `+p.key+` FROM `+p.table+` WHERE `+p.aged, ms(cutoff))
 		if err != nil {
 			return st, err
 		}
-		if err := yieldBetween(n > 0); err != nil {
-			return st, err
+	}
+	return st, nil
+}
+
+// PruneToSize deletes the oldest events that no pending or delivering wake needs,
+// with their delivered and dead wakes, until the database uses at most maxBytes.
+// It returns how much is in use then, which is more than maxBytes when what is
+// left is not history. SQLite reuses the pages it frees, but does not shrink the
+// file.
+func (s *Store) PruneToSize(ctx context.Context, maxBytes int64) (st PruneStats, used int64, err error) {
+	const usedQuery = `SELECT (page_count - freelist_count) * page_size FROM pragma_page_count, pragma_freelist_count, pragma_page_size`
+	if err := s.db.QueryRowContext(ctx, usedQuery).Scan(&used); err != nil || used <= maxBytes {
+		return st, used, err
+	}
+	const settled = `NOT EXISTS (SELECT 1 FROM outbox o WHERE o.event_id = events.id AND o.` + activeOutbox + `)`
+	err = s.pruneRows(ctx, func(tx *sql.Tx, id any) (bool, error) {
+		var free bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM events WHERE id = ? AND `+settled+`)`, id).Scan(&free); err != nil || !free {
+			return true, err
+		}
+		n, err := deleteRows(ctx, tx, `DELETE FROM outbox WHERE event_id = ?`, id)
+		if err != nil {
+			return false, err
+		}
+		st.Outbox += n
+		if n, err = deleteRows(ctx, tx, `DELETE FROM events WHERE id = ?`, id); err != nil {
+			return false, err
+		}
+		st.Events += n
+		err = tx.QueryRowContext(ctx, usedQuery).Scan(&used)
+		return used > maxBytes, err
+	}, `SELECT id FROM events WHERE `+settled+` ORDER BY id`)
+	return st, used, err
+}
+
+func deleteRows(ctx context.Context, tx *sql.Tx, query string, args ...any) (int64, error) {
+	res, err := tx.ExecContext(ctx, query, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// pruneRows calls remove with each key that the query lists, until it reports
+// that enough is gone. Listing them takes no write lock.
+func (s *Store) pruneRows(ctx context.Context, remove func(tx *sql.Tx, key any) (more bool, err error), query string, args ...any) error {
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var keys []any
+	for rows.Next() {
+		var key any
+		if err := rows.Scan(&key); err != nil {
+			return err
+		}
+		keys = append(keys, key)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for len(keys) > 0 {
+		err := s.tx(ctx, func(tx *sql.Tx) error {
+			for began := time.Now(); len(keys) > 0 && time.Since(began) < pruneTurn; {
+				more, err := remove(tx, keys[0])
+				if err != nil {
+					return err
+				}
+				if keys = keys[1:]; !more {
+					keys = nil
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return err
 		}
 	}
-
-	return st, nil
+	return nil
 }
 
 // Optimize asks SQLite to refresh query planner statistics for tables whose

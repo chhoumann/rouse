@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/chhoumann/rouse/internal/diagnostic"
 )
 
 // A poll waits as long as the upstream asks. A time no timestamp can hold, as
@@ -101,5 +103,25 @@ func TestPollErrorsHideCredentialsInTheFormTheServerSawThem(t *testing.T) {
 		if strings.Contains(err.Error(), secret) {
 			t.Errorf("error quotes the %s: %q", what, err)
 		}
+	}
+}
+
+// A poll error quotes as much of an upstream's answer as any other error keeps,
+// and never half a character or part of a secret.
+func TestPollErrorKeepsTheSharedDiagnosticBound(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		io.WriteString(w, "pw "+r.URL.Query().Get("pwd")+" page "+r.URL.Query().Get("page")+" "+strings.Repeat("€", 500)+" the cause "+strings.Repeat("€", 5000))
+	}))
+	defer srv.Close()
+	_, _, err := NewFetcher(time.Now).Get(t.Context(), (*Cache)(nil).Next(), srv.URL+"/x?pwd=abc&page=second", nil)
+	var se *StatusError
+	if !errors.As(err, &se) {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(se.Body, "pw [redacted] page second €") || !strings.Contains(se.Body, " the cause ") ||
+		!strings.HasSuffix(se.Body, "€"+diagnostic.Truncated) || len(se.Body) > diagnostic.Max || !strings.HasSuffix(se.URL, "/x?pwd=[redacted]&page=second") {
+		t.Errorf("%s: %d bytes: %.60s", se.URL, len(se.Body), se.Body)
 	}
 }

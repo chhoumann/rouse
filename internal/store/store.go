@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -16,7 +17,8 @@ import (
 	"time"
 
 	"github.com/chhoumann/rouse/internal/transition"
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 var ErrNotFound = errors.New("not found")
@@ -26,8 +28,8 @@ type Store struct {
 	db    *sql.DB
 	stmts statements
 	// writeSem serializes in-process writers in Go's FIFO channel wait queue so
-	// concurrent writes (Apply, Claim, PruneHistory) do not starve each other
-	// under SQLite's non-fair busy_timeout backoff. WAL readers do not acquire it.
+	// concurrent writes (Apply, Claim, PruneHistory) do not starve each other:
+	// SQLite's own wait for a lock is not fair. WAL readers do not acquire it.
 	writeSem chan struct{}
 	nowMu    sync.RWMutex
 	nowFn    func() time.Time
@@ -36,7 +38,15 @@ type Store struct {
 	Unfold func(route, subject string, obs transition.Observation, at time.Time) Update
 }
 
-const sqliteDSNQuery = "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_txlock=immediate"
+// busyRound is SQLite's busy_timeout: how long one try waits for a lock that
+// another process holds, since rouse's own writers queue on writeSem. It is not
+// how long a write waits: retryBusy tries again until its context ends, which a
+// wait inside SQLite does not notice. SQLite sleeps for 1 to 100 ms between its
+// looks at the lock, 228 ms in all before it settles at 100 ms, so a round gives
+// a short lock every chance to clear.
+const busyRound = 250 * time.Millisecond
+
+var sqliteDSNQuery = fmt.Sprintf("_pragma=busy_timeout(%d)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_txlock=immediate", busyRound.Milliseconds())
 
 func sqliteDSN(path string) string {
 	if path == ":memory:" {
@@ -109,9 +119,9 @@ func makePrivate(path string) error {
 
 // Open opens or creates the database at path and migrates it.
 //
-// busy_timeout bounds how long a writer waits for the lock. _txlock=immediate
-// takes the write lock at BEGIN, so concurrent writers queue on busy_timeout
-// instead of failing to upgrade.
+// _txlock=immediate takes the write lock at BEGIN, the one place a transaction
+// can find it taken, instead of failing to upgrade later. While another process
+// holds the lock, Open waits and logs that it does.
 func Open(path string) (*Store, error) {
 	if path != ":memory:" {
 		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
@@ -167,7 +177,7 @@ func (s *Store) prepare(ctx context.Context) error {
 	}{
 		{&s.stmts.cursor, `SELECT cursor FROM snapshots WHERE stream = ?`},
 		{&s.stmts.watchState, `SELECT status, expires_at FROM watches WHERE id = ?`},
-		{&s.stmts.finishPoll, `UPDATE watches SET last_poll_at = ?, last_error = '', consecutive_failures = 0, error_woken = 0, hold_until = 0 WHERE id = ? RETURNING status`},
+		{&s.stmts.finishPoll, `UPDATE watches SET last_poll_at = ?, last_error = '', consecutive_failures = 0, error_woken = 0, failing_since = 0, hold_until = 0 WHERE id = ? RETURNING status`},
 		{&s.stmts.lastFold, `SELECT COALESCE(MAX(id), 0) FROM folds`},
 		{&s.stmts.dropFolds, `DELETE FROM folds WHERE id <= ? AND EXISTS (SELECT 1 FROM fold_watches WHERE fold_id = folds.id AND watch_id = ?)`},
 		{&s.stmts.foldTrace, `SELECT fold_id, trace_id, parent_span_id, trace_flags FROM fold_traces WHERE watch_id = ?`},
@@ -372,6 +382,11 @@ CREATE TABLE fold_traces (
 	parent_span_id TEXT NOT NULL,
 	trace_flags    TEXT NOT NULL
 ) WITHOUT ROWID;
+`, `
+-- When the first of a watch's failed polls in a row began, or 0. For an outage
+-- already under way, the newest failure is the only one on record.
+ALTER TABLE watches ADD COLUMN failing_since INTEGER NOT NULL DEFAULT 0;
+UPDATE watches SET failing_since = last_poll_at WHERE consecutive_failures > 0;
 `}
 
 func (s *Store) migrate(ctx context.Context) error {
@@ -411,7 +426,39 @@ func (s *Store) execWrite(ctx context.Context, query string, args ...any) (sql.R
 		return nil, err
 	}
 	defer unlock()
-	return s.db.ExecContext(ctx, query, args...)
+	var res sql.Result
+	err = retryBusy(ctx, func() error {
+		res, err = s.db.ExecContext(ctx, query, args...)
+		return err
+	})
+	return res, err
+}
+
+// settle runs a write that must not be cut short, such as the outcome of a
+// delivery already made. Once ctx ends it only gives up its wait for a lock that
+// another process holds.
+func (s *Store) settle(ctx context.Context, exec func(context.Context) error) error {
+	write := context.WithoutCancel(ctx)
+	unlock, err := s.lockWrite(write)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return retryBusy(ctx, func() error { return exec(write) })
+}
+
+// retryBusy runs fn until it finds the database unlocked or ctx ends.
+func retryBusy(ctx context.Context, fn func() error) error {
+	for warned := false; ; warned = true {
+		err := fn()
+		busy, ok := errors.AsType[*sqlite.Error](err)
+		if !ok || busy.Code()&0xff != sqlite3.SQLITE_BUSY || ctx.Err() != nil {
+			return err
+		}
+		if !warned {
+			slog.Warn("waiting for another process to unlock the database", "err", err)
+		}
+	}
 }
 
 func (s *Store) tx(ctx context.Context, fn func(*sql.Tx) error) error {
@@ -420,7 +467,11 @@ func (s *Store) tx(ctx context.Context, fn func(*sql.Tx) error) error {
 		return err
 	}
 	defer unlock()
-	tx, err := s.db.BeginTx(ctx, nil)
+	var tx *sql.Tx
+	err = retryBusy(ctx, func() error {
+		tx, err = s.db.BeginTx(ctx, nil)
+		return err
+	})
 	if err != nil {
 		return err
 	}

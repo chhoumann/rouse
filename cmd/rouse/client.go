@@ -82,6 +82,8 @@ func watch(ctx context.Context, c *api.Client, args []string, out io.Writer) err
 	cooldown := fs.String("cooldown", "", "")
 	emitInitial := fs.Bool("emit-initial", false, "")
 	onceDone := fs.Bool("once-done", false, "")
+	outageAfter := fs.String("outage-after", "", "")
+	pollBackoffMax := fs.String("poll-backoff-max", "", "")
 	noVerify := fs.Bool("no-verify", false, "")
 	webhookTarget := fs.String("webhook-target", "", "")
 	webhookURL := fs.String("webhook-url", "", "")
@@ -138,6 +140,15 @@ func watch(ctx context.Context, c *api.Client, args []string, out io.Writer) err
 		TTL:         *ttl,
 		ExpiresAt:   *expiresAt,
 		OnceDone:    *onceDone,
+
+		PollBackoffMax: *pollBackoffMax,
+	}
+	if *outageAfter != "" {
+		after, err := api.ParseOutageAfter(*outageAfter)
+		if err != nil {
+			return usagef("--outage-after: want a number of failures or a duration, got %q", *outageAfter)
+		}
+		spec.OutageAfter = &after
 	}
 	if hasWebhookSink {
 		wb := &target.WebhookSpec{
@@ -485,17 +496,55 @@ func status(ctx context.Context, c *api.Client, args []string, out io.Writer) er
 	return nil
 }
 
+// pageFlags adds the flags that page through a list, and returns what reads them.
+func pageFlags(fs *flag.FlagSet, limit int) func() (api.Page, error) {
+	n := fs.Int("limit", limit, "")
+	all := fs.Bool("all", false, "")
+	before := fs.Int64("before", 0, "")
+	after := fs.Int64("after", 0, "")
+	return func() (api.Page, error) {
+		page := api.Page{Limit: *n, All: *all, Before: *before}
+		visited := map[string]bool{}
+		fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+		switch {
+		case *n < 1:
+			return page, errors.New("limit must be a positive integer")
+		case *all && visited["limit"]:
+			return page, usagef("%s: set --limit or --all, not both", fs.Name())
+		case visited["before"] && *before < 1:
+			return page, errors.New("before must be a positive id")
+		case *after < 0:
+			return page, errors.New("after must not be negative")
+		}
+		if visited["after"] {
+			page.After = after
+		}
+		return page, nil
+	}
+}
+
+// printNext says how to list the rows that a page left out.
+func printNext(out io.Writer, next api.Next) {
+	switch {
+	case next.Before != 0:
+		fmt.Fprintf(out, "more with --before %d, or --all\n", next.Before)
+	case next.HasMore:
+		fmt.Fprintf(out, "more with --after %d, or --all\n", next.After)
+	}
+}
+
 func events(ctx context.Context, c *api.Client, args []string, out io.Writer) error {
 	fs, asJSON := jsonFlag("events")
 	subject := fs.String("subject", "", "")
-	limit := fs.Int("limit", 20, "")
+	readPage := pageFlags(fs, 20)
 	if _, err := parseFlags(fs, args, 0); err != nil {
 		return err
 	}
-	if *limit < 1 {
-		return errors.New("limit must be a positive integer")
+	page, err := readPage()
+	if err != nil {
+		return err
 	}
-	evs, err := c.Events(ctx, *subject, *limit)
+	evs, next, err := c.EventsPage(ctx, *subject, page)
 	if err != nil {
 		return err
 	}
@@ -510,7 +559,11 @@ func events(ctx context.Context, c *api.Client, args []string, out io.Writer) er
 	for _, e := range evs {
 		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\n", e.ID, ago(e.CreatedAt), e.Kind, e.Summary)
 	}
-	return tw.Flush()
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	printNext(out, next)
+	return nil
 }
 
 func routes(ctx context.Context, c *api.Client, args []string, out io.Writer) error {
@@ -564,14 +617,15 @@ func outbox(ctx context.Context, c *api.Client, args []string, out io.Writer) er
 	}
 	fs, asJSON := jsonFlag("outbox")
 	statusFilter := fs.String("status", "", "")
-	limit := fs.Int("limit", 50, "")
+	readPage := pageFlags(fs, 50)
 	if _, err := parseFlags(fs, args, 0); err != nil {
 		return err
 	}
-	if *limit < 1 {
-		return errors.New("limit must be a positive integer")
+	page, err := readPage()
+	if err != nil {
+		return err
 	}
-	rows, err := c.Outbox(ctx, *statusFilter, *limit)
+	rows, next, err := c.OutboxPage(ctx, *statusFilter, page)
 	if err != nil {
 		return err
 	}
@@ -586,7 +640,11 @@ func outbox(ctx context.Context, c *api.Client, args []string, out io.Writer) er
 	for _, r := range rows {
 		fmt.Fprintf(tw, "%d\t%s\t%d\t%s\t%s\t%s\n", r.ID, r.Status, r.Attempts, r.Target, r.Summary, transition.OneLine(firstLine(r.LastError)))
 	}
-	return tw.Flush()
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	printNext(out, next)
+	return nil
 }
 
 func table(out io.Writer, headers ...string) *tabwriter.Writer {

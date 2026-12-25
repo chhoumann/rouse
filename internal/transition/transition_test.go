@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"math"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -20,7 +21,7 @@ func itoa(i int) string { b, _ := json.Marshal(i); return string(b) }
 
 var prPolicyCfg = PolicyConfig{
 	Noisy:         []string{"comments"},
-	MaxNoisyWakes: 2,
+	MaxNoisyWakes: new(2),
 	Ignore: []Filter{{Field: "comments", Match: Match{
 		"author": {Regex: `\[bot\]$`},
 		"body":   {Regex: `(?i)review (triggered|in progress)`},
@@ -189,7 +190,7 @@ func TestIgnoreDropsMapEntries(t *testing.T) {
 }
 
 func TestCooldownSpacesNoisyWakes(t *testing.T) {
-	p := mustCompile(t, PolicyConfig{Noisy: []string{"n"}, MaxNoisyWakes: 10, Cooldown: time.Minute})
+	p := mustCompile(t, PolicyConfig{Noisy: []string{"n"}, MaxNoisyWakes: new(10), Cooldown: time.Minute})
 	snap, _ := step(t, Snapshot{}, Observation{"n": 0}, p, t0)
 	snap, tr := step(t, snap, Observation{"n": 1}, p, t0)
 	if tr == nil {
@@ -213,6 +214,7 @@ func TestAlertLifecycle(t *testing.T) {
 			"status":      {Equals: ptr("resolved")},
 			"prev.status": {In: []string{"ok", ""}},
 		},
+		MaxNoisyWakes: new(0),
 	})
 	var snap Snapshot
 	var got []string
@@ -251,7 +253,7 @@ func TestAutoCompleteEmitsTerminalTransitionThenStops(t *testing.T) {
 
 func TestCompileRejectsBadPolicies(t *testing.T) {
 	for name, cfg := range map[string]PolicyConfig{
-		"negative cap":            {MaxNoisyWakes: -1},
+		"negative cap":            {MaxNoisyWakes: new(-1)},
 		"negative cooldown":       {Cooldown: -time.Second},
 		"both noisy and quiet":    {Noisy: []string{"x"}, Quiet: []string{"x"}},
 		"bad emit_when regex":     {EmitWhen: Match{"s": {Regex: "("}}},
@@ -334,7 +336,7 @@ func TestBaselineThatIsAlreadyTerminalWakes(t *testing.T) {
 }
 
 func TestQuietFieldsNeverWakeAlone(t *testing.T) {
-	p := mustCompile(t, PolicyConfig{Noisy: []string{"comments"}, Quiet: []string{"checks"}, MaxNoisyWakes: 1})
+	p := mustCompile(t, PolicyConfig{Noisy: []string{"comments"}, Quiet: []string{"checks"}, MaxNoisyWakes: new(1)})
 	obs := func(rollup string, checks map[string]any, comments ...any) Observation {
 		if comments == nil {
 			comments = []any{}
@@ -479,7 +481,7 @@ func TestSummaryNamesChangedMapKeys(t *testing.T) {
 			Before:  map[string]any{"issues": map[string]any{"#1": issue("a"), "#2": issue("b"), "#3": issue("c")}, "state": "open"},
 			State:   map[string]any{"issues": map[string]any{"#1": issue("a!"), "#3": issue("c"), "#4": issue("d")}, "state": "closed"},
 		},
-		"acme/app: checks changed (+a, +b, +c, +d, 2 more)": {
+		"acme/app: checks changed (+a, +b, +c, +d, +e, +f)": {
 			Kind:    Substantive,
 			Changed: []string{"checks"},
 			State:   map[string]any{"checks": map[string]any{"a": "pending", "b": "pending", "c": "pending", "d": "pending", "e": "pending", "f": "pending"}},
@@ -657,7 +659,7 @@ func TestSummaryNamesChangedRepoCommentTargetsAndAuthors(t *testing.T) {
 			},
 			want: "github.repo:acme/app: comments changed (#2351 by lai0602-real, #2352 by coderabbitai[bot]) (noisy wake 1)",
 		},
-		"bursty storm caps summary with +N more": {
+		"bursty storm names every target": {
 			tr: Transition{
 				Kind:       Noisy,
 				NoisyWakes: 1,
@@ -674,7 +676,7 @@ func TestSummaryNamesChangedRepoCommentTargetsAndAuthors(t *testing.T) {
 					},
 				},
 			},
-			want: "github.repo:acme/app: comments changed (#101 by alice, #102 by bob, #103 by carol, #104 by dave, +2 more) (noisy wake 1)",
+			want: "github.repo:acme/app: comments changed (#101 by alice, #102 by bob, #103 by carol, #104 by dave, #105 by erin, #106 by frank) (noisy wake 1)",
 		},
 		"sliding window eviction does not report evicted comment": {
 			tr: Transition{
@@ -845,5 +847,36 @@ func TestSummaryNamesChangedRepoCommentTargetsAndAuthors(t *testing.T) {
 				t.Fatalf("summary = %q\nwant      %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// Without a cap a noisy change always wakes, and a cap of 0 is one: it silences
+// them all, as routes that carry live readings rely on.
+func TestNoisyWakesAreCappedOnlyOnRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		limit *int
+		want  int
+	}{{"omitted", nil, 20}, {"zero", new(0), 0}, {"three", new(3), 3}} {
+		p := mustCompile(t, PolicyConfig{Noisy: []string{"n"}, MaxNoisyWakes: tc.limit})
+		snap, _ := step(t, Snapshot{}, Observation{"s": "a", "n": 0}, p, t0)
+		wakes := 0
+		for n := range 20 {
+			var tr *Transition
+			if snap, tr = step(t, snap, Observation{"s": "a", "n": n + 1}, p, t0); tr != nil {
+				wakes++
+			}
+		}
+		if wakes != tc.want || snap.NoisyWakes != tc.want {
+			t.Errorf("%s: %d of 20 noisy changes woke, counted %d, want %d", tc.name, wakes, snap.NoisyWakes, tc.want)
+		}
+	}
+}
+
+func TestSummaryIsNotCut(t *testing.T) {
+	long := strings.Repeat("x", 100<<10)
+	got := Summary("s", Transition{Kind: Substantive, Changed: []string{"m"}, Before: map[string]any{"m": "a"}, State: map[string]any{"m": long}})
+	if want := "s: m a -> " + long; got != want {
+		t.Fatalf("a summary of %d bytes came out as %d", len(want), len(got))
 	}
 }

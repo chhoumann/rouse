@@ -152,18 +152,16 @@ func (s *Store) Claim(ctx context.Context, target string, now time.Time, coalesc
 	return claim, nil
 }
 
-// Delivered marks every row of the claim delivered.
+// Delivered marks every row of the claim delivered. Like Failed and Release, it
+// commits even if ctx has ended, unless another process has locked the database.
 func (s *Store) Delivered(ctx context.Context, c *Claim, now time.Time) error {
 	if c == nil || c.Stream == "" || c.Target == "" {
 		return errors.New("empty claim")
 	}
-	unlock, err := s.lockWrite(ctx)
-	if err != nil {
+	return s.settle(ctx, func(ctx context.Context) error {
+		_, err := s.stmts.delivered.ExecContext(ctx, Delivered, ms(now), c.Stream, c.Target)
 		return err
-	}
-	defer unlock()
-	_, err = s.stmts.delivered.ExecContext(ctx, Delivered, ms(now), c.Stream, c.Target)
-	return err
+	})
 }
 
 // Failed returns the claim's rows to the queue at retryAt, or marks a row dead
@@ -174,13 +172,15 @@ func (s *Store) Failed(ctx context.Context, c *Claim, retryAt time.Time, maxAtte
 	if c == nil || c.Stream == "" || c.Target == "" {
 		return errors.New("empty claim")
 	}
-	_, err := s.execWrite(ctx, `
+	return s.settle(ctx, func(ctx context.Context) error {
+		_, err := s.db.ExecContext(ctx, `
 		UPDATE outbox INDEXED BY outbox_active_group
 		SET status = CASE WHEN attempts >= ?1 OR created_at < ?2 THEN '`+Dead+`' ELSE '`+Pending+`' END,
 			next_attempt_at = CASE WHEN attempts >= ?1 OR created_at < ?2 THEN ?3 ELSE ?4 END, last_error = ?5
 		WHERE stream = ?6 AND target = ?7 AND `+activeOutbox+` AND status = '`+Delivering+`'`,
-		maxAttempts, ms(queuedBefore), ms(s.now()), ms(retryAt), errMsg, c.Stream, c.Target)
-	return err
+			maxAttempts, ms(queuedBefore), ms(s.now()), ms(retryAt), errMsg, c.Stream, c.Target)
+		return err
+	})
 }
 
 // Release returns an in-flight claim to pending at now without counting the
@@ -189,12 +189,14 @@ func (s *Store) Release(ctx context.Context, c *Claim, now time.Time) error {
 	if c == nil || c.Stream == "" || c.Target == "" {
 		return errors.New("empty claim")
 	}
-	_, err := s.execWrite(ctx, `
+	return s.settle(ctx, func(ctx context.Context) error {
+		_, err := s.db.ExecContext(ctx, `
 		UPDATE outbox INDEXED BY outbox_active_group
 		SET status = ?, attempts = MAX(attempts - 1, 0), next_attempt_at = ?
 		WHERE stream = ? AND target = ? AND `+activeOutbox+` AND status = '`+Delivering+`'`,
-		Pending, ms(now), c.Stream, c.Target)
-	return err
+			Pending, ms(now), c.Stream, c.Target)
+		return err
+	})
 }
 
 // ResetOrphanedDeliveries returns every delivering row left behind by a prior
@@ -258,13 +260,20 @@ func (s *Store) NextAttemptAt(ctx context.Context, target string) (at time.Time,
 	return fromMS(v.Int64), v.Valid, err
 }
 
-// Outbox lists rows, newest first, optionally filtered by status.
+// Outbox lists rows, newest first, optionally filtered by status. A limit below
+// 1 means none.
 func (s *Store) Outbox(ctx context.Context, status string, limit int) ([]OutboxRow, error) {
-	query, args := `SELECT `+outboxColumns+` FROM outbox o JOIN events e ON e.id = o.event_id`, []any{}
-	if status != "" {
-		query, args = query+` WHERE o.status = ?`, append(args, status)
-	}
-	return scanOutboxRows(s.db.QueryContext(ctx, query+` ORDER BY o.id DESC LIMIT ?`, append(args, limit)...))
+	rows, _, err := s.OutboxPage(ctx, status, Page{Limit: limit})
+	return rows, err
+}
+
+// OutboxPage lists the rows in p, optionally filtered by status, and reports
+// whether the page left any out.
+func (s *Store) OutboxPage(ctx context.Context, status string, p Page) ([]OutboxRow, bool, error) {
+	where, args := p.where("o.id", "o.status", status)
+	rows, err := scanOutboxRows(s.db.QueryContext(ctx, `SELECT `+outboxColumns+` FROM outbox o JOIN events e ON e.id = o.event_id`+where, args...))
+	rows, more := cutPage(rows, p)
+	return rows, more, err
 }
 
 // Retry makes a dead or pending row due now with a fresh attempt budget. It

@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -617,7 +618,6 @@ func TestAPITokenValidationFailClosedAndNoSecretLeakage(t *testing.T) {
 	fileTrailingSpace := writeSecretFile(t, dir, "trailing-space.tok", "secret_trailing_space_xyz \n")
 	fileMultiline := writeSecretFile(t, dir, "multiline.tok", "secret_line_one_xyz\nsecret_line_two_xyz\n")
 	fileInvalidUTF8 := writeSecretFile(t, dir, "bad-utf8.tok", "secret_utf8_\xff\xfe")
-	fileTooLarge := writeSecretFile(t, dir, "large.tok", strings.Repeat("a", maxTokenFileBytes+1))
 
 	subDir := filepath.Join(dir, "subdir")
 	if err := os.Mkdir(subDir, 0o700); err != nil {
@@ -667,36 +667,12 @@ func TestAPITokenValidationFailClosedAndNoSecretLeakage(t *testing.T) {
 			tokens: []APITokenConfig{{Name: "ci runner", TokenFile: fileValidA}},
 		},
 		{
-			name:   "slash in principal name",
-			tokens: []APITokenConfig{{Name: "ci/runner", TokenFile: fileValidA}},
-		},
-		{
-			name:   "colon in principal name",
-			tokens: []APITokenConfig{{Name: "ci:runner", TokenFile: fileValidA}},
-		},
-		{
 			name:   "newline in principal name",
 			tokens: []APITokenConfig{{Name: "ci\nrunner", TokenFile: fileValidA}},
 		},
 		{
 			name:   "ansi escape in principal name",
 			tokens: []APITokenConfig{{Name: "ci\x1brunner", TokenFile: fileValidA}},
-		},
-		{
-			name:   "leading dash principal name",
-			tokens: []APITokenConfig{{Name: "-ci-runner", TokenFile: fileValidA}},
-		},
-		{
-			name:   "leading dot principal name",
-			tokens: []APITokenConfig{{Name: ".ci-runner", TokenFile: fileValidA}},
-		},
-		{
-			name:   "leading underscore principal name",
-			tokens: []APITokenConfig{{Name: "_ci-runner", TokenFile: fileValidA}},
-		},
-		{
-			name:   "non-ascii principal name",
-			tokens: []APITokenConfig{{Name: "client-é", TokenFile: fileValidA}},
 		},
 		{
 			name:   "reserved legacy principal name",
@@ -822,11 +798,6 @@ func TestAPITokenValidationFailClosedAndNoSecretLeakage(t *testing.T) {
 			name:   "invalid utf8 token_file",
 			tokens: []APITokenConfig{{Name: "worker-a", TokenFile: fileInvalidUTF8}},
 			noLeak: []string{"secret_utf8_"},
-		},
-		{
-			name:   "oversized token_file",
-			tokens: []APITokenConfig{{Name: "worker-a", TokenFile: fileTooLarge}},
-			noLeak: []string{strings.Repeat("a", 32)},
 		},
 	}
 
@@ -1037,4 +1008,32 @@ func TestAuthHeaderEdgeCasesAndZeroSecretLeakage(t *testing.T) {
 			}
 		}
 	})
+}
+
+// A principal is an identity from elsewhere, such as an email address or a path,
+// and only has to stay one word in the log.
+func TestPrincipalNamesAndTokenFilesOfAnyShape(t *testing.T) {
+	t.Setenv("ROUSE_TOKEN", "")
+	dir := t.TempDir()
+	names := []string{"alice@example.com", "bot:watchbot", "org/service", "-dash", ".dot", "_under", "client-é"}
+	var configured []APITokenConfig
+	for i, name := range names {
+		// Longer than 64 KiB: the operator's file is as long as they make it.
+		token := strings.Repeat(string(rune('a'+i)), 70<<10)
+		configured = append(configured, APITokenConfig{Name: name, TokenFile: writeSecretFile(t, dir, strconv.Itoa(i), token+"\n")})
+	}
+	reg, err := newTokenRegistry("ROUSE_TOKEN", configured)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, name := range names {
+		if res := reg.authenticate([]string{"Bearer " + strings.Repeat(string(rune('a'+i)), 70<<10)}); !res.ok || res.principal != name {
+			t.Errorf("%s: %+v", name, res)
+		}
+	}
+	for _, name := range []string{"", "a b", "a\tb", "a\u00a0b", "a\x00b", "a\x7fb", "a\xffb", "Legacy"} {
+		if _, err := newTokenRegistry("ROUSE_TOKEN", []APITokenConfig{{Name: name, TokenFile: configured[0].TokenFile}}); err == nil {
+			t.Errorf("the name %q was accepted", name)
+		}
+	}
 }

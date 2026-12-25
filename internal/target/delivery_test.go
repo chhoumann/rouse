@@ -21,6 +21,8 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/chhoumann/rouse/internal/diagnostic"
 )
 
 func TestParseRetryAfter(t *testing.T) {
@@ -117,11 +119,11 @@ func TestLongErrorBodyKeepsItsStart(t *testing.T) {
 		t.Fatal("500 counted as delivered")
 	}
 	msg := err.Error()
-	if !strings.Contains(msg, "500 Internal Server Error: "+cause) || !strings.HasSuffix(msg, truncated) || strings.Count(msg, truncated) != 1 ||
-		len(msg) > MaxDiagnostic || len(msg) < MaxDiagnostic-4 || !utf8.ValidString(msg) {
+	if !strings.Contains(msg, "500 Internal Server Error: "+cause) || !strings.HasSuffix(msg, diagnostic.Truncated) || strings.Count(msg, diagnostic.Truncated) != 1 ||
+		len(msg) > diagnostic.Max || len(msg) < diagnostic.Max-4 || !utf8.ValidString(msg) {
 		t.Fatalf("%d bytes: %.120q ... %q", len(msg), msg, msg[max(len(msg)-40, 0):])
 	}
-	if Truncate(msg) != msg {
+	if diagnostic.Truncate(msg) != msg {
 		t.Fatal("storing the error would cut it again")
 	}
 }
@@ -385,13 +387,13 @@ func TestExecCutsAnOverlongVariableButNotStdin(t *testing.T) {
 		}
 		return rec.Env[i][len(name)+1:]
 	}
-	if v := value("ROUSE_SUMMARY"); !strings.HasSuffix(v, "é"+truncated) || len(v) < limit-40 {
+	if v := value("ROUSE_SUMMARY"); !strings.HasSuffix(v, "é"+diagnostic.Truncated) || len(v) < limit-40 {
 		t.Errorf("summary of %d bytes ends in %q", len(v), v[len(v)-20:])
 	}
 	if v := value("ROUSE_ARG_FITS"); v != long.Args["fits"] {
 		t.Error("a value that just fits was cut")
 	}
-	if v := value("ROUSE_ARG_OVER"); !strings.HasSuffix(v, "b"+truncated) {
+	if v := value("ROUSE_ARG_OVER"); !strings.HasSuffix(v, "b"+diagnostic.Truncated) {
 		t.Error("a value one byte too long was not cut")
 	}
 	var got Envelope
@@ -404,13 +406,13 @@ func TestExecCutsAnOverlongVariableButNotStdin(t *testing.T) {
 // up those behind it.
 func TestExecThatCannotRunIsPermanent(t *testing.T) {
 	long := env
-	long.Summary = strings.Repeat("x", 8<<20)
+	long.Subject = strings.Repeat("x", 8<<20)
 	for name, tc := range map[string]struct {
 		arg string
 		env Envelope
 	}{
 		"template reads a missing field": {"{{.State.missing}}", env},
-		"argument too long for the OS":   {"{{.Summary}}", long},
+		"argument too long for the OS":   {"{{.Subject}}", long},
 	} {
 		tg, err := New("agent", Config{Type: "exec", Command: []string{"true", tc.arg}})
 		if err != nil {
@@ -437,5 +439,40 @@ func TestSecretFileOfAnySize(t *testing.T) {
 	}
 	if _, err := New("bot", Config{Type: "webhook", URL: "http://x", Bearer: "file:" + path}); err == nil {
 		t.Fatal("a bearer token with a newline was accepted")
+	}
+}
+
+// The summary gives way in an argument that would be too long for the OS, which
+// would refuse the command each time. What else the argument holds stays.
+func TestExecCutsAnOverlongSummaryArgument(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "record.json")
+	t.Setenv("HELPER_OUT", out)
+	tg, err := New("agent", Config{Type: "exec", Command: []string{os.Args[0], "--text={{.Summary}} {{.Summary}} end", "{{.Kind}}"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	long := env
+	long.Summary = strings.Repeat("é", 1<<20)
+	if err := tg.Deliver(context.Background(), long); err != nil {
+		t.Fatalf("a long summary failed the delivery: %.200v", err)
+	}
+	var rec struct {
+		Argv  []string
+		Stdin string
+	}
+	data, _ := os.ReadFile(out)
+	if err := json.Unmarshal(data, &rec); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.Argv) != 2 || rec.Argv[1] != string(env.Kind) {
+		t.Fatalf("%d arguments", len(rec.Argv))
+	}
+	if text := rec.Argv[0]; len(text) > maxArgString() || len(text) < maxArgString()-100 ||
+		!strings.HasPrefix(text, "--text=é") || !strings.HasSuffix(text, "é"+diagnostic.Truncated+" end") {
+		t.Errorf("the text takes %d bytes of %d and ends in %q", len(text), maxArgString(), text[len(text)-30:])
+	}
+	var got Envelope
+	if err := json.Unmarshal([]byte(rec.Stdin), &got); err != nil || got.Summary != long.Summary {
+		t.Errorf("stdin does not carry the whole summary: %v", err)
 	}
 }

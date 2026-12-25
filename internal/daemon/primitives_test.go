@@ -353,7 +353,7 @@ watches:
 	if err != nil {
 		t.Fatalf("AddWatch with webhook.target api_sink: %v", err)
 	}
-	if strings.Contains(w.Spec.Webhook.URL, rawQuery) || !strings.Contains(w.Spec.Webhook.URL, "?redacted") {
+	if strings.Contains(w.Spec.Webhook.URL, rawQuery) || !strings.Contains(w.Spec.Webhook.URL, "?key=[redacted]") {
 		t.Fatalf("API watch webhook URL not redacted: %q", w.Spec.Webhook.URL)
 	}
 

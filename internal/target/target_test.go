@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chhoumann/rouse/internal/diagnostic"
 	"github.com/chhoumann/rouse/internal/transition"
 )
 
@@ -369,7 +370,7 @@ func TestExecOutputIsBounded(t *testing.T) {
 	runtime.ReadMemStats(&before)
 	err := tg.Deliver(context.Background(), env)
 	runtime.ReadMemStats(&after)
-	if err == nil || !strings.HasSuffix(err.Error(), "target exploded") || len(err.Error()) > MaxDiagnostic || !strings.Contains(err.Error(), truncated) {
+	if err == nil || !strings.HasSuffix(err.Error(), "target exploded") || len(err.Error()) > diagnostic.Max || !strings.Contains(err.Error(), diagnostic.Truncated) {
 		t.Fatalf("err = %.200q", err)
 	}
 	if grew := after.TotalAlloc - before.TotalAlloc; grew > spew/4 {

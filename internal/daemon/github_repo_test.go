@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -173,5 +174,62 @@ func TestRequestDeadlineFollowsTheWatchInterval(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// A repository too large for one rate-limit window loads over several, each
+// going on where the last one stopped, while other watches still wake.
+func TestLargeRepoLoadsAcrossRateLimitWindows(t *testing.T) {
+	t.Parallel()
+	gh := fakegithub.New()
+	defer gh.Close()
+	gh.SetRepo("acme/app", func(*fakegithub.Repo) {})
+	const pulls, budget = 120, 60
+	for n := 1; n <= pulls; n++ {
+		gh.SetPR(fmt.Sprintf("acme/app#%d", n), func(p *fakegithub.PR) {
+			p.Title, p.HeadSHA = "change", "s"
+			p.Reviews = []fakegithub.Comment{{ID: int64(n), User: "bob", State: "APPROVED"}}
+		})
+	}
+	label := func(n int) {
+		gh.SetIssue("acme/lib#1", func(i *fakegithub.Issue) { i.Labels = []string{fmt.Sprint(n)} })
+	}
+	label(0)
+	h := startGitHub(t, gh)
+	gh.Limit(budget, time.Hour, h.clock.now)
+	other := h.watch(api.WatchSpec{Kind: "github.issue", Ref: "acme/lib#1", Target: "a", Interval: "20ms"})
+	yes := true
+	large := h.watchNoVerify(api.WatchSpec{Kind: "github.repo", Ref: "acme/app", Target: "a", Interval: "20ms", Policy: api.PolicySpec{EmitInitial: &yes}})
+
+	loaded := func() bool { return len(h.events(large.Subject)) > 0 }
+	// Two requests a pull request, with room for a window's own overhead.
+	const most = 2*pulls/budget + 3
+	for n := 1; !loaded(); n++ {
+		if n > most {
+			t.Fatalf("still loading after %d windows of %d requests, for %d pull requests", gh.Windows(), budget, pulls)
+		}
+		eventually(t, "the window to be spent, or the load to finish", func() bool {
+			return loaded() || strings.Contains(h.get(large.ID).LastError, "rate limited")
+		})
+		if loaded() {
+			break
+		}
+		if ev := h.events(large.Subject); len(ev) != 0 {
+			t.Fatalf("a partial load was reported: %v", summaries(ev))
+		}
+		label(n)
+		windows := gh.Windows()
+		h.pass(61 * time.Minute)
+		eventually(t, "the next window", func() bool { return gh.Windows() > windows })
+		eventually(t, "a poll in it", func() bool { return loaded() || h.get(large.ID).LastPollAt.After(h.clock.now().Add(-time.Minute)) })
+	}
+	if gh.Windows() < 3 {
+		t.Fatalf("loaded in %d windows, want at least 3 for the test to mean anything", gh.Windows())
+	}
+	if got := len(repoEvent(t, h.events(large.Subject)[0]).State.Reviews); got != pulls {
+		t.Errorf("the first observation holds %d reviews, want all %d", got, pulls)
+	}
+	if ev := h.events(other.Subject); len(ev) == 0 {
+		t.Error("the other watch never woke while the large one loaded")
 	}
 }

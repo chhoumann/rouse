@@ -1057,6 +1057,7 @@ func (d *Daemon) pollOnce(ctx context.Context, id string, p *poller) bool {
 	}
 	obs, nextCursor, changed, cache, err := d.pollWatch(ctx, k, p.cache, cursor, spec, policy, w.Interval)
 	if err != nil {
+		d.setCache(p, cache.Keep())
 		var limited *source.RateLimitError
 		if errors.As(err, &limited) {
 			d.recordRateLimit(ctx, w, started, limited.Until, err)
@@ -1086,6 +1087,7 @@ func (d *Daemon) pollOnce(ctx context.Context, id string, p *poller) bool {
 	}
 	res, err := d.store.Apply(ctx, observed, batch)
 	if err != nil {
+		d.setCache(p, cache.Keep())
 		if ctx.Err() == nil {
 			d.log.Error("apply poll", "watch", w.ID, "err", err)
 		}
@@ -1108,6 +1110,12 @@ func (d *Daemon) pollOnce(ctx context.Context, id string, p *poller) bool {
 		d.outbox.Notify()
 	}
 	return res.Active
+}
+
+func (d *Daemon) setCache(p *poller, cache *source.Cache) {
+	d.mu.Lock()
+	p.cache = cache
+	d.mu.Unlock()
 }
 
 func isPermanentPollError(err error) bool {

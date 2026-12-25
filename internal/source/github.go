@@ -106,11 +106,15 @@ func (g *GitHub) repoURL(r Ref, format string, args ...any) string {
 
 // poll runs one conditional fetch session. It is safe for concurrent use by
 // goroutines within a single poll; after the first error sibling requests are
-// cancelled and subsequent fetches are no-ops.
+// cancelled and subsequent fetches are no-ops. After a rate limit, though, the
+// requests GitHub already has may finish, since they are paid for and the next
+// poll goes on from them.
 type poll struct {
 	g      *GitHub
 	ctx    context.Context
 	cancel context.CancelFunc
+	queue  context.Context // ends the wait of requests not sent yet
+	leave  context.CancelFunc
 	cache  *Cache
 	header http.Header
 	token  string
@@ -122,7 +126,8 @@ type poll struct {
 
 func (g *GitHub) start(ctx context.Context, cache *Cache) *poll {
 	pctx, cancel := context.WithCancel(ctx)
-	p := &poll{g: g, ctx: pctx, cancel: cancel, cache: cache}
+	queue, leave := context.WithCancel(pctx)
+	p := &poll{g: g, ctx: pctx, cancel: cancel, queue: queue, leave: leave, cache: cache}
 	if until, paused := g.quota.paused(g.Fetcher.Now()); paused {
 		p.err = &RateLimitError{Until: until}
 		cancel()
@@ -141,15 +146,34 @@ func (p *poll) failed() bool {
 
 // get is every request a poll makes. It spends the quota all polls share.
 func (p *poll) get(url string) (response, error) {
-	q := &p.g.quota
-	release, err := q.acquire(p.ctx, cmp.Or(p.g.PointsPerMinute, pointsPerMinute), p.g.Fetcher.Now)
+	q, points, now := &p.g.quota, cmp.Or(p.g.PointsPerMinute, pointsPerMinute), p.g.Fetcher.Now
+	release, err := q.acquire(p.queue, points, now)
 	if err != nil {
 		return response{}, err
 	}
 	defer release()
-	resp, err := p.g.Fetcher.fetch(p.ctx, p.cache, url, p.header)
+	resp, err := p.g.Fetcher.fetch(p.ctx, p.cache, url, p.header, func(redirect http.Header) error {
+		q.observe(redirect)
+		return q.spend(p.queue, points, now)
+	})
 	if err == nil {
 		q.observe(resp.header)
+	}
+	return resp, err
+}
+
+// getAt is get for a resource known to be at version, or at no known one if it
+// is "". A page an earlier, failed poll read at that version takes no request.
+func (p *poll) getAt(url, version string) (response, error) {
+	if e, ok := p.cache.load(url); ok && version != "" && e.version == version {
+		p.cache.store(url, e)
+		return response{body: e.body, fresh: e.unreported, link: e.link}, nil
+	}
+	resp, err := p.get(url)
+	if err == nil && version != "" {
+		e, _ := p.cache.load(url)
+		e.version = version
+		p.cache.store(url, e)
 	}
 	return resp, err
 }
@@ -178,6 +202,8 @@ type pager struct {
 	// capped marks a list GitHub cuts off, as it does filtered workflow runs at
 	// 1000, so nothing follows a last page however full it is.
 	capped bool
+	// version is the state the whole list is known to be at, or "". See getAt.
+	version string
 }
 
 func (p *poll) pager(url, key string) *pager {
@@ -197,7 +223,7 @@ func (l *pager) read(optional bool) []any {
 		return nil
 	}
 	l.done[at] = true
-	resp, err := l.p.get(at)
+	resp, err := l.p.getAt(at, l.version)
 	if optional && l.page == 1 && isNotFound(err) {
 		l.p.noteNotFound(at)
 		return nil
@@ -244,7 +270,7 @@ func (l *pager) after(at string, resp response, full bool) string {
 	switch {
 	case next != nil && sameOrigin(next, base):
 		return next.String()
-	case next != nil || full && (resp.link == "" || !resp.fresh && !l.capped):
+	case next != nil || full && (resp.link == "" || resp.notModified && !l.capped):
 		return pageURL(l.url, perPage, l.page+1)
 	}
 	return ""
@@ -276,8 +302,9 @@ func isNotFound(err error) bool {
 
 func (p *poll) noteNotFound(url string) {
 	prev, cached := p.cache.load(url)
-	p.cache.store(url, entry{notFound: true})
-	if !cached || !prev.notFound {
+	fresh := !cached || !prev.notFound || prev.unreported
+	p.cache.store(url, entry{notFound: true, unreported: fresh})
+	if fresh {
 		p.note(true, nil)
 	}
 }
@@ -335,8 +362,9 @@ func (p *poll) parallel(tasks ...func()) {
 }
 
 // note drops the token after a 401, so the next poll resolves a new one.
-// On the first error, it cancels sibling requests and prefers propagating a
-// RateLimitError over a secondary cancellation error.
+// On the first error, it cancels sibling requests, or after a rate limit only
+// the ones not sent yet, and prefers propagating a RateLimitError over a
+// secondary cancellation error.
 func (p *poll) note(fresh bool, err error) {
 	if err == nil {
 		if fresh {
@@ -362,7 +390,10 @@ func (p *poll) note(fresh bool, err error) {
 		p.err = err
 	}
 	p.mu.Unlock()
-	if first {
+	switch {
+	case first && isRL:
+		p.leave()
+	case first:
 		p.cancel()
 	}
 }
@@ -565,6 +596,9 @@ type RepoCursor struct {
 	// pull request was in both: PRUpdatedAt held ones whose reviews were not read.
 	PRUpdatedAt   map[int64]string   `json:"pr_updated_at,omitempty"`
 	WindowReviews map[int64][]string `json:"window_reviews,omitempty"`
+	// PRComments holds the identities of the review comments on each open pull
+	// request, on every page, up to the same updated_at.
+	PRComments map[int64][]string `json:"pr_comments,omitempty"`
 	// WindowFloor is only read. Through v0.5 it was the newest updated_at among
 	// the open pull requests that neither map held.
 	WindowFloor string `json:"window_floor,omitempty"`
@@ -590,14 +624,18 @@ func (c *ListCursor) before(createdAt string, id int64) bool {
 // that comment to, and a quiet list costs one request. A first poll reads until
 // a page holds a comment the watch keeps, so ignored ones never hide the latest
 // exchange.
-func (p *poll) commentsSince(url, kind, link string, polled bool, mark string, last *ListCursor, keeps func([]any) bool) (news []any, nextMark string, next *ListCursor) {
-	if last == nil { // Through v0.5 a cursor held the mark alone.
-		last = &ListCursor{FloorAt: mark}
+//
+// Through v0.5 a cursor held the mark alone. That does not tell a comment read
+// in the second of the mark from one that came later in it, so the first poll
+// after such a cursor takes all up to the mark as read. One that did come later
+// in that second is not reported. The comments taken as read are in reread, to
+// refresh the ones the caller still has.
+func (p *poll) commentsSince(url, kind, link string, polled bool, mark string, last *ListCursor, keeps func([]any) bool) (news, reread []any, nextMark string, next *ListCursor) {
+	legacy := polled && last == nil
+	if last == nil {
+		last = &ListCursor{}
 	}
-	seen := make(map[string]bool, len(last.Seen))
-	for _, h := range last.Seen {
-		seen[h] = true
-	}
+	seen := set(last.Seen)
 	next = &ListCursor{Seen: []string{}}
 	news = []any{}
 	list := p.pager(url, "")
@@ -609,7 +647,10 @@ func (p *poll) commentsSince(url, kind, link string, polled bool, mark string, l
 			next.FloorAt, next.FloorID = createdAt, id
 			h := identity(c)
 			next.Seen = append(next.Seen, h)
-			if !seen[h] && !last.before(createdAt, id) {
+			switch {
+			case legacy && createdAt <= mark:
+				reread = append(reread, c)
+			case !seen[h] && !last.before(createdAt, id):
 				news = append(news, c)
 			}
 		}
@@ -622,7 +663,7 @@ func (p *poll) commentsSince(url, kind, link string, polled bool, mark string, l
 	}
 	slices.Sort(next.Seen)
 	next.Seen = slices.Compact(next.Seen)
-	return news, nextMark, next
+	return news, reread, nextMark, next
 }
 
 // Repo observes a repository:
@@ -630,6 +671,7 @@ func (p *poll) commentsSince(url, kind, link string, polled bool, mark string, l
 //	issues     #number -> {title, author, labels} of each open issue
 //	prs        #number -> {title, author, draft, head_sha, labels} of each open pull request
 //	comments   issue and pull request comments and review comments, newest first, new or edited since the last poll
+//	reread     on the first poll after a cursor of v0.5, older comments, in case the caller has an outdated copy; else absent
 //	reviews    reviews submitted or changed since the last poll on open pull requests
 //	workflows  workflow:<name> -> state of its newest run on the default branch or for a release, or "unknown"
 //
@@ -655,6 +697,7 @@ func (g *GitHub) Repo(ctx context.Context, cache *Cache, cursor RepoCursor, r Re
 		openIssues, pulls             []any
 		pullsAsOf                     string
 		issueComments, reviewComments []any
+		rereadIssue, rereadReview     []any
 		workflows                     map[string]any
 	)
 	nextCursor := RepoCursor{Polled: true}
@@ -682,11 +725,11 @@ func (g *GitHub) Repo(ctx context.Context, cache *Cache, cursor RepoCursor, r Re
 			}
 		},
 		func() {
-			issueComments, nextCursor.CommentMark, nextCursor.Comments = p.commentsSince(g.repoURL(r, "/issues/comments?sort=created&direction=desc"),
+			issueComments, rereadIssue, nextCursor.CommentMark, nextCursor.Comments = p.commentsSince(g.repoURL(r, "/issues/comments?sort=created&direction=desc"),
 				"comment", "issue_url", cursor.Polled, cursor.CommentMark, cursor.Comments, keeps)
 		},
 		func() {
-			reviewComments, nextCursor.ReviewCommentMark, nextCursor.ReviewComments = p.commentsSince(g.repoURL(r, "/pulls/comments?sort=created&direction=desc"),
+			reviewComments, rereadReview, nextCursor.ReviewCommentMark, nextCursor.ReviewComments = p.commentsSince(g.repoURL(r, "/pulls/comments?sort=created&direction=desc"),
 				"review_comment", "pull_request_url", cursor.Polled, cursor.ReviewCommentMark, cursor.ReviewComments, keeps)
 		},
 	)
@@ -711,19 +754,29 @@ func (g *GitHub) Repo(ctx context.Context, cache *Cache, cursor RepoCursor, r Re
 			"head_sha": str(pr, "head.sha"), "labels": labelNames(pr),
 		}
 	}
-	reviews := p.reviewsSince(r, pulls, pullsAsOf, cursor, &nextCursor)
+	reviews, prComments := p.pullsSince(r, pulls, pullsAsOf, cursor, &nextCursor)
 	if p.failed() {
 		obs, fresh, err := p.result(nil)
 		return obs, RepoCursor{}, fresh, err
 	}
 
-	obs, fresh, err := p.result(transition.Observation{
+	// The two reads of a review comment overlap. The pull request's is later.
+	later := map[int64]bool{}
+	for _, c := range prComments {
+		later[num(c, "id")] = true
+	}
+	reviewComments = slices.DeleteFunc(reviewComments, func(c any) bool { return later[num(c, "id")] })
+	out := transition.Observation{
 		"issues":    issues,
 		"prs":       prs,
-		"comments":  append(issueComments, reviewComments...),
+		"comments":  slices.Concat(issueComments, reviewComments, prComments),
 		"reviews":   reviews,
 		"workflows": workflows,
-	})
+	}
+	if reread := append(rereadIssue, rereadReview...); len(reread) > 0 {
+		out["reread"] = reread
+	}
+	obs, fresh, err := p.result(out)
 	if err != nil {
 		return nil, RepoCursor{}, false, err
 	}
@@ -732,15 +785,22 @@ func (g *GitHub) Repo(ctx context.Context, cache *Cache, cursor RepoCursor, r Re
 	return obs, nextCursor, fresh || !reflect.DeepEqual(cursor, nextCursor), nil
 }
 
-// reviewsSince returns the reviews on the open pull requests that are new or
-// changed since cursor, and records in next what it knows of each. GitHub lists
-// reviews only per pull request, so it reads those of the pull requests whose
-// updated_at moved, which a review does.
+// pullsSince returns the reviews and review comments on the open pull requests
+// that are new or changed since cursor, and records in next what it knows of
+// each. GitHub lists reviews only per pull request, so it reads those of the
+// pull requests whose updated_at moved, which submitting a review does.
+//
+// It reads their review comments too. The repository's list has them by the time
+// they were drafted, so one drafted a while before its review was submitted
+// appears behind newer ones, on a page commentsSince does not reach. The same
+// goes for an edit of an old one. The first read of a pull request only learns
+// which comments it has: commentsSince reports the ones made since the last
+// poll. A closed pull request has only the repository's list.
 //
 // asOf is GitHub's time when it listed pulls. GitHub dates updates to the
 // second, so another review can still land in the second of asOf without moving
 // updated_at. Such a pull request is read again next time.
-func (p *poll) reviewsSince(r Ref, pulls []any, asOf string, cursor RepoCursor, next *RepoCursor) []any {
+func (p *poll) pullsSince(r Ref, pulls []any, asOf string, cursor RepoCursor, next *RepoCursor) (news, comments []any) {
 	active := slices.Clone(pulls)
 	slices.SortFunc(active, func(a, b any) int {
 		return cmp.Or(strings.Compare(str(b, "updated_at"), str(a, "updated_at")), cmp.Compare(num(b, "number"), num(a, "number")))
@@ -748,6 +808,7 @@ func (p *poll) reviewsSince(r Ref, pulls []any, asOf string, cursor RepoCursor, 
 	if len(active) > 0 {
 		next.PRUpdatedAt = make(map[int64]string, len(active))
 		next.WindowReviews = make(map[int64][]string, len(active))
+		next.PRComments = make(map[int64][]string, len(active))
 	}
 	var dirty []any
 	for _, pr := range active {
@@ -755,33 +816,35 @@ func (p *poll) reviewsSince(r Ref, pulls []any, asOf string, cursor RepoCursor, 
 		if updatedAt != "" && updatedAt < asOf {
 			next.PRUpdatedAt[n] = updatedAt
 		}
-		if known, ok := cursor.WindowReviews[n]; ok && updatedAt != "" && cursor.PRUpdatedAt[n] == updatedAt {
-			next.WindowReviews[n] = known
+		reviews, reviewsRead := cursor.WindowReviews[n]
+		comments, commentsRead := cursor.PRComments[n]
+		if reviewsRead && commentsRead && updatedAt != "" && cursor.PRUpdatedAt[n] == updatedAt {
+			next.WindowReviews[n], next.PRComments[n] = reviews, comments
 			continue
 		}
 		dirty = append(dirty, pr)
+	}
+	// Pre-sized slots keep the order deterministic, whichever finishes first.
+	paths := []string{"/pulls/%d/reviews", "/pulls/%d/comments"}
+	lists := make([][]any, len(paths)*len(dirty))
+	p.forEach(len(lists), func(i int) {
+		n := num(dirty[i/len(paths)], "number")
+		list := p.pager(p.g.repoURL(r, paths[i%len(paths)], n), "")
+		list.version = next.PRUpdatedAt[n]
+		lists[i] = list.rest(false)
+	})
+	if p.failed() {
+		return nil, nil
 	}
 	if len(next.PRUpdatedAt) == 0 {
 		next.PRUpdatedAt = nil // as it reads back from JSON
 	}
 
-	// Pre-sized slots keep the order deterministic, whichever finishes first.
-	lists := make([][]any, len(dirty))
-	p.forEach(len(dirty), func(i int) {
-		lists[i] = p.list(p.g.repoURL(r, "/pulls/%d/reviews", num(dirty[i], "number")), "")
-	})
-	if p.failed() {
-		return nil
-	}
-
-	news := []any{}
+	news = []any{}
 	for i, pr := range dirty {
 		n := num(pr, "number")
 		known, read := cursor.WindowReviews[n]
-		seen := make(map[string]bool, len(known))
-		for _, h := range known {
-			seen[h] = true
-		}
+		seen := set(known)
 		cutoff := ""
 		if !read {
 			cutoff = cmp.Or(cursor.PRUpdatedAt[n], cursor.WindowFloor)
@@ -789,7 +852,7 @@ func (p *poll) reviewsSince(r Ref, pulls []any, asOf string, cursor RepoCursor, 
 		untouched := str(pr, "updated_at") <= cutoff
 
 		hashes := []string{}
-		for _, rv := range lists[i] {
+		for _, rv := range lists[len(paths)*i] {
 			state, body := str(rv, "state"), str(rv, "body")
 			// An empty COMMENTED review only holds review comments, which comments has.
 			if state == "PENDING" || (state == "COMMENTED" && body == "") {
@@ -815,8 +878,28 @@ func (p *poll) reviewsSince(r Ref, pulls []any, asOf string, cursor RepoCursor, 
 		}
 		slices.Sort(hashes)
 		next.WindowReviews[n] = slices.Compact(hashes)
+
+		known, read = cursor.PRComments[n]
+		seen, hashes = set(known), []string{}
+		for _, c := range repoComments(lists[len(paths)*i+1], "review_comment", "pull_request_url") {
+			h := identity(c)
+			hashes = append(hashes, h)
+			if read && !seen[h] {
+				comments = append(comments, c)
+			}
+		}
+		slices.Sort(hashes)
+		next.PRComments[n] = slices.Compact(hashes)
 	}
-	return news
+	return news, comments
+}
+
+func set(items []string) map[string]bool {
+	out := make(map[string]bool, len(items))
+	for _, item := range items {
+		out[item] = true
+	}
+	return out
 }
 
 // identity is the hex SHA-256 of an item, so an edited item has a new one.
@@ -1157,7 +1240,7 @@ func (t *Token) Get(ctx context.Context) string {
 	if token != "" {
 		return token
 	}
-	ctx, cancel := requestContext(ctx)
+	ctx, _, cancel := startRequest(ctx)
 	defer cancel()
 	token = resolveToken(ctx)
 	t.mu.Lock()

@@ -83,6 +83,11 @@ func TestRepoReadsReviewsOfEveryChangedPR(t *testing.T) {
 		t.Fatalf("a quiet poll: changed=%v, sent %d review requests, want none", changed, srv.Requests("/reviews")-before)
 	}
 
+	rp.cache = nil // as after a restart
+	if obs, _ := rp.poll(); ids(obs["reviews"]) != "" || srv.Requests("/reviews") != before {
+		t.Fatalf("a quiet poll with a cold cache sent %d review requests, want none", srv.Requests("/reviews")-before)
+	}
+
 	// The ten least recently updated.
 	for n := 1; n <= 10; n++ {
 		srv.SetPR(fmt.Sprintf("acme/app#%d", n), func(p *fakegithub.PR) {
@@ -313,6 +318,138 @@ func TestRepoReportsACommentDatedBeforeTheLastPoll(t *testing.T) {
 	if obs, _ := rp.poll(); ids(obs["comments"]) != "15" {
 		t.Fatalf("comments = %v, want carol's 15", obs["comments"])
 	}
+}
+
+// A comment drafted before 100 newer ones, and an edit that far back, are on no
+// page of the repository's list that a poll reads.
+func TestRepoReadsAPullRequestsCommentsPastTheNewestPage(t *testing.T) {
+	srv := fakegithub.New()
+	defer srv.Close()
+	srv.SetRepo("acme/app", func(*fakegithub.Repo) {})
+	srv.SetPR("acme/app#1", func(p *fakegithub.PR) {
+		p.HeadSHA = "s"
+		for id := int64(20); id <= 250; id++ {
+			p.ReviewComments = append(p.ReviewComments, fakegithub.Comment{ID: id, User: "bob", Body: "nit"})
+		}
+	})
+	rp := &repoPoller{t: t, g: githubFor(srv)}
+	rp.poll()
+	srv.SetPR("acme/app#1", func(p *fakegithub.PR) {
+		p.ReviewComments = append(p.ReviewComments, fakegithub.Comment{ID: 15, User: "carol", Body: "drafted earlier"})
+		p.Reviews = []fakegithub.Comment{{ID: 900, User: "carol", State: "COMMENTED"}}
+	})
+	if obs, _ := rp.poll(); ids(obs["comments"]) != "15" {
+		t.Fatalf("comments = %s, want carol's 15", ids(obs["comments"]))
+	}
+	srv.SetPR("acme/app#1", func(p *fakegithub.PR) { p.ReviewComments[2].Body = "please rename" })
+	obs, _ := rp.poll()
+	if got := obs["comments"].([]any); ids(got) != "22" || str(got[0], "body") != "please rename" || num(got[0], "number") != 1 {
+		t.Fatalf("comments = %v, want the edited 22 on #1", got)
+	}
+	// One on both lists is reported once, and none again.
+	srv.SetPR("acme/app#1", func(p *fakegithub.PR) {
+		p.ReviewComments = append(p.ReviewComments, fakegithub.Comment{ID: 901, User: "carol", Body: "new"})
+	})
+	if obs, _ := rp.poll(); ids(obs["comments"]) != "901" {
+		t.Fatalf("comments = %s, want 901 once", ids(obs["comments"]))
+	}
+	if obs, _ := rp.poll(); ids(obs["comments"]) != "" {
+		t.Fatalf("a quiet poll reported comments %s", ids(obs["comments"]))
+	}
+}
+
+// A pull request reopened since the last poll brings no old comments.
+func TestRepoReopenedPullRequestKeepsItsOldCommentsQuiet(t *testing.T) {
+	srv := fakegithub.New()
+	defer srv.Close()
+	srv.SetRepo("acme/app", func(*fakegithub.Repo) {})
+	srv.SetPR("acme/app#1", func(p *fakegithub.PR) {
+		p.HeadSHA, p.State = "s", "closed"
+		p.ReviewComments = []fakegithub.Comment{{ID: 10, User: "bob", Body: "a"}}
+	})
+	rp := &repoPoller{t: t, g: githubFor(srv)}
+	rp.poll()
+	srv.SetPR("acme/app#1", func(p *fakegithub.PR) { p.State = "open" })
+	if obs, _ := rp.poll(); ids(obs["comments"]) != "" {
+		t.Fatalf("comments = %s, want none", ids(obs["comments"]))
+	}
+}
+
+// What a failed poll read is still news to the next one, though GitHub answers
+// 304 for it.
+func TestKeptResponsesStayFreshUntilReported(t *testing.T) {
+	srv := fakegithub.New()
+	defer srv.Close()
+	srv.SetRepo("acme/app", func(r *fakegithub.Repo) { r.ActionsDisabled = true })
+	srv.SetPR("acme/app#7", func(p *fakegithub.PR) { p.HeadSHA = "abc" })
+	g, r := githubFor(srv), Ref{Owner: "acme", Repo: "app", Number: 7}
+	c := (*Cache)(nil).Next()
+	if _, _, err := g.PR(ctx, c, r); err != nil {
+		t.Fatal(err)
+	}
+	c.Seal()
+	srv.SetPR("acme/app#7", func(p *fakegithub.PR) { p.MergeableState = "dirty" })
+	srv.Fail("/comments")
+	failed := c.Next()
+	if _, _, err := g.PR(ctx, failed, r); err == nil {
+		t.Fatal("a poll with failing requests succeeded")
+	}
+	srv.Fail("")
+	full := srv.FullResponses()
+	c = failed.Keep().Next()
+	obs, changed, err := g.PR(ctx, c, r)
+	if err != nil || !changed || obs["mergeable_state"] != "dirty" {
+		t.Fatalf("after a failed poll: changed=%v, mergeable_state %v, err %v; want the conflict", changed, obs["mergeable_state"], err)
+	}
+	if got := srv.FullResponses() - full; got != 0 {
+		t.Errorf("the next poll read %d resources again, want none", got)
+	}
+	c.Seal()
+	if _, changed, err := g.PR(ctx, c.Next(), r); err != nil || changed {
+		t.Fatalf("once reported: changed=%v err=%v, want no change", changed, err)
+	}
+}
+
+// A redirect is a request of its own to GitHub: it spends a point, without a
+// second slot, and the wait for one does not count as the server's time.
+func TestRedirectsSpendPoints(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var sent atomic.Int32
+		g := &GitHub{BaseURL: "http://github.test", Token: &Token{token: "t"}, Fetcher: NewFetcher(time.Now), PointsPerMinute: 150}
+		g.Fetcher.Client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			sent.Add(1)
+			time.Sleep(time.Second)
+			if err := r.Context().Err(); err != nil {
+				return nil, err
+			}
+			rec := httptest.NewRecorder()
+			if strings.HasPrefix(r.URL.Path, "/repos/") {
+				http.Redirect(rec, r, "/moved"+r.URL.Path, http.StatusMovedPermanently)
+			} else {
+				rec.WriteString(`{"status":"queued"}`)
+			}
+			return rec.Result(), nil
+		})
+		tctx := WithRequestTimeout(ctx, 10*time.Second)
+		var done atomic.Int32
+		for n := range 100 { // As many as there are slots.
+			go func() {
+				if _, _, err := g.Run(tctx, &Cache{}, Ref{Owner: "a", Repo: "b", Number: int64(n + 1)}); err != nil {
+					t.Error(err)
+				}
+				done.Add(1)
+			}()
+		}
+		time.Sleep(59 * time.Second)
+		if got := sent.Load(); got != 150 {
+			t.Errorf("a minute sent %d requests, want the 150 allowed", got)
+		}
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		if sent.Load() != 200 || done.Load() != 100 {
+			t.Errorf("then %d requests in all and %d polls done, want 200 and 100", sent.Load(), done.Load())
+		}
+	})
 }
 
 func TestNextLink(t *testing.T) {

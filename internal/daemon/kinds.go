@@ -199,7 +199,8 @@ func (k githubRepoKind) Poll(ctx context.Context, cache *source.Cache, cursor js
 // Prepare resolves "unknown" workflow states against stored values and unions
 // stored comments/reviews with the newly polled ones (letting polled items
 // replace stored ones of the same ID) so the single policy.Filter pass applies
-// cleanly to both resolved workflows and carried-over items.
+// cleanly to both resolved workflows and carried-over items. A reread comment
+// only replaces a stored one: without a stored copy it is old, not new.
 func (k githubRepoKind) Prepare(prev map[string]any, raw transition.Observation) transition.Observation {
 	stored, _ := prev["workflows"].(map[string]any)
 	rawWorkflows, _ := raw["workflows"].(map[string]any)
@@ -214,7 +215,13 @@ func (k githubRepoKind) Prepare(prev map[string]any, raw transition.Observation)
 	}
 	out := maps.Clone(raw)
 	out["workflows"] = workflows
-	out["comments"] = mergeItems(prev["comments"], raw["comments"])
+	stale := map[string]bool{}
+	for _, c := range list(prev["comments"]) {
+		stale[itemID(c)] = true
+	}
+	reread := slices.DeleteFunc(slices.Clone(list(raw["reread"])), func(c any) bool { return !stale[itemID(c)] })
+	delete(out, "reread")
+	out["comments"] = mergeItems(mergeItems(prev["comments"], reread), raw["comments"])
 	out["reviews"] = mergeItems(prev["reviews"], raw["reviews"])
 	return out
 }

@@ -29,9 +29,8 @@ type quota struct {
 	strikes  int
 }
 
-// acquire waits for a slot and for the minute's budget to allow one more
-// request. The caller releases the slot once it has read the response. During
-// a pause it returns a RateLimitError at once.
+// acquire waits for a slot and then to spend a point. The caller releases the
+// slot once it has read the response.
 func (q *quota) acquire(ctx context.Context, points int, now func() time.Time) (release func(), err error) {
 	q.init.Do(func() { q.slots = make(chan struct{}, maxConcurrent) })
 	select {
@@ -40,22 +39,33 @@ func (q *quota) acquire(ctx context.Context, points int, now func() time.Time) (
 		return nil, ctx.Err()
 	}
 	release = func() { <-q.slots }
+	if err := q.spend(ctx, points, now); err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
+}
+
+// spend waits for the minute's budget to allow one more request. During a pause
+// it returns a RateLimitError at once.
+func (q *quota) spend(ctx context.Context, points int, now func() time.Time) error {
+	if until, paused := q.paused(now()); paused {
+		return &RateLimitError{Until: until}
+	}
 	if wait := q.reserve(points); wait > 0 {
 		timer := time.NewTimer(wait)
 		defer timer.Stop()
 		select {
 		case <-timer.C:
 		case <-ctx.Done():
-			release()
-			return nil, ctx.Err()
+			return ctx.Err()
 		}
 	}
 	// GitHub may have asked for a pause while this request waited.
 	if until, paused := q.paused(now()); paused {
-		release()
-		return nil, &RateLimitError{Until: until}
+		return &RateLimitError{Until: until}
 	}
-	return release, nil
+	return nil
 }
 
 // reserve books the next request and returns how long to wait before sending

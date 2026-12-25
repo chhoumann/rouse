@@ -56,6 +56,7 @@ func TestPollJSONHonorsETagAndLastModified(t *testing.T) {
 	if want := (transition.Observation{"status": "running", "missing": nil}); !reflect.DeepEqual(obs, want) {
 		t.Fatalf("obs = %v, want %v", obs, want)
 	}
+	cache.Seal()
 	obs, changed, err = PollJSON(ctx, fetcher(), &cache, srv.URL, h, fields)
 	if err != nil || changed || obs != nil || conditional.Load() != 1 {
 		t.Fatalf("second poll: changed=%v obs=%v err=%v conditional=%d", changed, obs, err, conditional.Load())
@@ -135,6 +136,7 @@ func TestGitHubPRProjection(t *testing.T) {
 		t.Errorf("comments = %v, want the issue comment and bob's review body", obs["comments"])
 	}
 
+	cache.Seal()
 	before := srv.NotModified()
 	if _, changed, err = g.PR(ctx, cache, r); err != nil || changed {
 		t.Fatalf("unchanged poll: changed=%v err=%v", changed, err)
@@ -167,6 +169,7 @@ func TestGitHubPagesPastAFullPage(t *testing.T) {
 		if _, _, err := g.PR(ctx, cache, r); err != nil {
 			t.Fatal(err)
 		}
+		cache.Seal()
 		srv.SetPR("acme/app#1", func(p *fakegithub.PR) {
 			p.Comments = append(p.Comments, fakegithub.Comment{ID: 999, User: "u", Body: "new"})
 		})
@@ -911,9 +914,9 @@ func TestRepoParallelFetchBoundedConcurrencyAndDeterminism(t *testing.T) {
 	}
 }
 
-// When one concurrent per-PR request hits a GitHub rate limit, sibling
-// goroutines stop cleanly, remaining PRs are not fetched, the RateLimitError
-// propagates (not context.Canceled), and concurrent hits share one strike.
+// When one concurrent per-PR request hits a GitHub rate limit, remaining PRs are
+// not fetched, the ones GitHub already has finish, the RateLimitError propagates
+// (not context.Canceled), and concurrent hits share one strike.
 func TestRepoParallelRateLimitShortCircuits(t *testing.T) {
 	gh := fakegithub.New()
 	defer gh.Close()
@@ -924,19 +927,20 @@ func TestRepoParallelRateLimitShortCircuits(t *testing.T) {
 		})
 	}
 
-	var reviewHits atomic.Int32
+	var reviewHits, abandoned atomic.Int32
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.Contains(r.URL.Path, "/reviews") {
+		if strings.Contains(r.URL.Path, "/pulls/") && !strings.HasSuffix(r.URL.Path, "/pulls/comments") {
 			hit := reviewHits.Add(1)
 			if hit <= 2 {
 				w.WriteHeader(http.StatusForbidden)
 				w.Write([]byte(`{"message":"You have exceeded a secondary rate limit."}`))
 				return
 			}
-			// Slow sibling request that should observe cancellation.
+			// A slow sibling request GitHub already counts.
 			select {
-			case <-time.After(2 * time.Second):
+			case <-time.After(200 * time.Millisecond):
 			case <-r.Context().Done():
+				abandoned.Add(1)
 				return
 			}
 		}
@@ -959,9 +963,7 @@ func TestRepoParallelRateLimitShortCircuits(t *testing.T) {
 	g := &GitHub{BaseURL: proxy.URL, Fetcher: NewFetcher(func() time.Time { return now }), Token: &Token{token: "test"}}
 	r := Ref{Owner: "acme", Repo: "app"}
 
-	start := time.Now()
 	_, _, _, err := g.Repo(ctx, (*Cache)(nil).Next(), RepoCursor{}, r, nil)
-	elapsed := time.Since(start)
 
 	var rl *RateLimitError
 	if !errors.As(err, &rl) {
@@ -972,10 +974,10 @@ func TestRepoParallelRateLimitShortCircuits(t *testing.T) {
 		t.Fatalf("rate limit until = %v, want %v (single strike)", rl.Until, now.Add(time.Minute))
 	}
 	if got := reviewHits.Load(); got > maxConcurrent+2 {
-		t.Fatalf("dispatched %d review requests after rate limit, want at most the ones in flight", got)
+		t.Fatalf("dispatched %d per-PR requests after rate limit, want at most the ones in flight", got)
 	}
-	if elapsed > time.Second {
-		t.Fatalf("short-circuit took %v, siblings did not cancel promptly", elapsed)
+	if got := abandoned.Load(); got != 0 {
+		t.Fatalf("abandoned %d requests GitHub had already counted", got)
 	}
 }
 

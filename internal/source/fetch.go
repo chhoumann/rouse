@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -26,9 +27,10 @@ const MaxBody = 25 << 20
 
 // Cache holds one subject's ephemeral HTTP conditional-GET validators and
 // bodies by URL. A poll works on the cache Next returns (safe for concurrent
-// requests within that poll). The caller keeps that cache only once the poll's
-// result is committed, so a failed poll never moves a validator past a change
-// it did not report.
+// requests within that poll). Once the poll's result is committed, the caller
+// keeps that cache with Seal. After a failed poll it keeps what the poll did
+// read with Keep, so a poll too long for one rate-limit window goes on where it
+// stopped, and still reports every change it had read.
 type Cache struct {
 	mu            sync.Mutex
 	prev, entries map[string]entry
@@ -39,6 +41,12 @@ type entry struct {
 	link               string // the Link header, which a 304 may leave out
 	body               []byte
 	notFound           bool
+	// unreported marks a response whose poll has not been committed. It stays
+	// fresh, also when the next poll gets a 304 for it.
+	unreported bool
+	// version is what the resource was known to be at when it was read, or "".
+	// It answers for that version without a request.
+	version string
 }
 
 // Next starts a poll that reads c, which may be nil.
@@ -53,11 +61,26 @@ func (c *Cache) Next() *Cache {
 }
 
 // Seal drops the entries the poll did not visit, such as the checks of a
-// head commit the PR has moved past.
+// head commit the PR has moved past, and marks the rest as reported.
 func (c *Cache) Seal() {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.prev = nil
-	c.mu.Unlock()
+	for url, e := range c.entries {
+		e.unreported = false
+		c.entries[url] = e
+	}
+}
+
+// Keep returns what a failed poll leaves the next one: all it read, and the
+// entries before it that it did not get to.
+func (c *Cache) Keep() *Cache {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entries := make(map[string]entry, len(c.prev)+len(c.entries))
+	maps.Copy(entries, c.prev)
+	maps.Copy(entries, c.entries)
+	return &Cache{entries: entries}
 }
 
 func (c *Cache) load(url string) (entry, bool) {
@@ -114,6 +137,7 @@ func NewFetcher(now func() time.Time) *Fetcher {
 
 // checkRedirect refuses a redirect to another origin, and one back to a URL
 // this request already visited. A longer chain ends with the request's context.
+// Each hop is a request of its own, so it takes its turn as one.
 func checkRedirect(req *http.Request, via []*http.Request) error {
 	if !sameOrigin(req.URL, via[0].URL) {
 		return fmt.Errorf("refusing a redirect to another origin: %s", redact.URL(req.URL.String()))
@@ -124,8 +148,14 @@ func checkRedirect(req *http.Request, via []*http.Request) error {
 			return fmt.Errorf("refusing a redirect loop back to %s", redact.URL(next))
 		}
 	}
+	if hop, ok := req.Context().Value(hopKey{}).(func(http.Header) error); ok {
+		return hop(req.Response.Header)
+	}
 	return nil
 }
+
+// hopKey holds what to call with the header of each redirect before following it.
+type hopKey struct{}
 
 func sameOrigin(a, b *url.URL) bool { return a.Scheme == b.Scheme && a.Host == b.Host }
 
@@ -145,33 +175,68 @@ func WithRequestTimeout(ctx context.Context, d time.Duration) context.Context {
 	return context.WithValue(ctx, requestTimeoutKey{}, d)
 }
 
-// requestContext starts the clock of one request.
-func requestContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	if d, ok := ctx.Value(requestTimeoutKey{}).(time.Duration); ok {
-		return context.WithTimeout(ctx, d)
-	}
-	return context.WithCancel(ctx)
+// requestClock ends a request's context once its timeout has run out.
+type requestClock struct {
+	timer *time.Timer // nil without a timeout
+	left  time.Duration
+	since time.Time
 }
 
-// response is what a GET read: the cached body and Link when fresh is false.
+func startRequest(ctx context.Context) (context.Context, *requestClock, context.CancelFunc) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	c := &requestClock{since: time.Now()}
+	if d, ok := ctx.Value(requestTimeoutKey{}).(time.Duration); ok {
+		c.left = d
+		c.timer = time.AfterFunc(d, func() { cancel(context.DeadlineExceeded) })
+	}
+	return ctx, c, func() {
+		if c.timer != nil {
+			c.timer.Stop()
+		}
+		cancel(nil)
+	}
+}
+
+// without runs fn off the clock, for a wait the server has no part in.
+func (c *requestClock) without(fn func() error) error {
+	if c.timer != nil && c.timer.Stop() {
+		c.left -= time.Since(c.since)
+		defer func() {
+			c.since = time.Now()
+			c.timer.Reset(c.left)
+		}()
+	}
+	return fn()
+}
+
+// response is what a GET read. fresh means no committed poll has reported it.
 type response struct {
-	body   []byte
-	fresh  bool
-	link   string
-	header http.Header
+	body        []byte
+	fresh       bool
+	notModified bool // the server answered 304
+	link        string
+	header      http.Header
 }
 
 // Get fetches url, sending the cached validators. fresh is false on 304 Not
-// Modified, and body is then the cached body. Errors name url without its
+// Modified, unless no committed poll has reported the cached body, which body then
+// is. Errors name url without its
 // credentials and never quote a credential the request sent.
 func (f *Fetcher) Get(ctx context.Context, cache *Cache, url string, header http.Header) (body []byte, fresh bool, err error) {
-	resp, err := f.fetch(ctx, cache, url, header)
+	resp, err := f.fetch(ctx, cache, url, header, nil)
 	return resp.body, resp.fresh, err
 }
 
-func (f *Fetcher) fetch(ctx context.Context, cache *Cache, url string, header http.Header) (response, error) {
-	ctx, cancel := requestContext(ctx)
+// fetch is Get. It calls hop, unless nil, before it follows each redirect, with
+// that redirect's header. The request's timeout does not run during hop.
+func (f *Fetcher) fetch(ctx context.Context, cache *Cache, url string, header http.Header, hop func(http.Header) error) (response, error) {
+	ctx, clock, cancel := startRequest(ctx)
 	defer cancel()
+	if hop != nil {
+		ctx = context.WithValue(ctx, hopKey{}, func(h http.Header) error {
+			return clock.without(func() error { return hop(h) })
+		})
+	}
 	shown := redact.URL(url)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -191,6 +256,9 @@ func (f *Fetcher) fetch(ctx context.Context, cache *Cache, url string, header ht
 	}
 	resp, err := f.Client.Do(req)
 	if err != nil {
+		if ctx.Err() != nil {
+			err = context.Cause(ctx)
+		}
 		return response{}, fmt.Errorf("GET %s: %w", shown, redactErr(unwrapURL(err), url, header))
 	}
 	defer resp.Body.Close()
@@ -198,10 +266,13 @@ func (f *Fetcher) fetch(ctx context.Context, cache *Cache, url string, header ht
 	if resp.StatusCode == http.StatusNotModified && cached && !prev.notFound {
 		prev.link = cmp.Or(strings.Join(resp.Header.Values("Link"), ", "), prev.link)
 		cache.store(url, prev)
-		return response{body: prev.body, link: prev.link, header: resp.Header}, nil
+		return response{body: prev.body, fresh: prev.unreported, notModified: true, link: prev.link, header: resp.Header}, nil
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxBody+1))
 	if err != nil {
+		if ctx.Err() != nil {
+			err = context.Cause(ctx)
+		}
 		return response{}, fmt.Errorf("GET %s: %w", shown, redactErr(err, url, header))
 	}
 	if len(body) > MaxBody {
@@ -214,7 +285,7 @@ func (f *Fetcher) fetch(ctx context.Context, cache *Cache, url string, header ht
 		return response{}, &StatusError{URL: shown, Code: resp.StatusCode, Body: excerpt(body, url, header)}
 	}
 	link := strings.Join(resp.Header.Values("Link"), ", ")
-	cache.store(url, entry{etag: resp.Header.Get("ETag"), lastModified: resp.Header.Get("Last-Modified"), link: link, body: body})
+	cache.store(url, entry{etag: resp.Header.Get("ETag"), lastModified: resp.Header.Get("Last-Modified"), link: link, body: body, unreported: true})
 	return response{body: body, fresh: true, link: link, header: resp.Header}, nil
 }
 

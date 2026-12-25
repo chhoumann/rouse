@@ -44,24 +44,22 @@ type storedRepo struct {
 	Snapshot transition.Snapshot `json:"snapshot"`
 }
 
-// A database v0.5.0 left behind loads without a wake, though this version reads
-// the reviews of every pull request, spells review identities differently and
-// keeps more comments. News after the upgrade still wakes, also on a pull
-// request v0.5.0 never read.
-func TestRepoUpgradeFromV050StaysQuiet(t *testing.T) {
-	t.Parallel()
+// repoV050 is what v0.5.0 stored for busyRepo.
+func repoV050(t *testing.T) (old storedRepo) {
+	t.Helper()
 	raw, err := os.ReadFile(filepath.Join("testdata", "repo_v050.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	var old storedRepo
 	if err := transition.Decode(raw, &old); err != nil {
 		t.Fatal(err)
 	}
-	gh := fakegithub.New()
-	defer gh.Close()
-	busyRepo(gh)
+	return old
+}
 
+// upgrade serves gh's acme/app as the watch "repo" from a database that holds old.
+func upgrade(t *testing.T, gh *fakegithub.Server, old storedRepo) *harness {
+	t.Helper()
 	dir := t.TempDir()
 	s, err := store.Open(filepath.Join(dir, "rouse.db"))
 	if err != nil {
@@ -88,13 +86,26 @@ func TestRepoUpgradeFromV050StaysQuiet(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	h := startIn(t, dir, fmt.Sprintf(`
+	return startIn(t, dir, fmt.Sprintf(`
 github_api_url: %s
 targets:
   a: {type: exec, command: ["true"]}
 watches:
   - {id: repo, kind: github.repo, ref: acme/app, target: a, interval: 20ms}
 `, gh.URL), quiet())
+}
+
+// A database v0.5.0 left behind loads without a wake, though this version reads
+// the reviews of every pull request, spells review identities differently and
+// keeps more comments. News after the upgrade still wakes, also on a pull
+// request v0.5.0 never read.
+func TestRepoUpgradeFromV050StaysQuiet(t *testing.T) {
+	t.Parallel()
+	old := repoV050(t)
+	gh := fakegithub.New()
+	defer gh.Close()
+	busyRepo(gh)
+	h := upgrade(t, gh, old)
 	subject := "github.repo:acme/app"
 	h.polled("repo")
 	h.polled("repo")
@@ -115,5 +126,67 @@ watches:
 	before, after := len(old.Snapshot.Fields["reviews"].([]any)), repoEvent(t, events[0]).State.Reviews
 	if len(after) != before+1 || after[0].ID.String() != "5000" {
 		t.Fatalf("reviews went from %d to %d, newest %+v; want only dave's added", before, len(after), after[0])
+	}
+}
+
+// v0.5.0 kept the 20 newest comments of both lists together, so the newest
+// review comment, at its mark, may be in no snapshot. It is still old after an
+// upgrade. An edit to a comment the snapshot has counts, and so does a newer one.
+func TestRepoUpgradeKnowsTheCommentsAtItsMarks(t *testing.T) {
+	t.Parallel()
+	gh := fakegithub.New()
+	defer gh.Close()
+	busyRepo(gh)
+	gh.SetPR("acme/app#60", func(p *fakegithub.PR) {
+		p.ReviewComments = []fakegithub.Comment{{ID: 1, User: "bob", Body: "nit"}}
+	})
+	old := repoV050(t)
+	var cursor map[string]any
+	if err := transition.Decode(old.Cursor, &cursor); err != nil {
+		t.Fatal(err)
+	}
+	cursor["review_comment_mark"] = "2023-11-14T22:13:21Z"
+	var err error
+	if old.Cursor, err = json.Marshal(cursor); err != nil {
+		t.Fatal(err)
+	}
+	h := upgrade(t, gh, old)
+	subject := "github.repo:acme/app"
+	h.polled("repo")
+	h.polled("repo")
+	if ev := h.events(subject); len(ev) != 0 {
+		t.Fatalf("the upgrade woke the watch: %v", summaries(ev))
+	}
+	gh.SetPR("acme/app#60", func(p *fakegithub.PR) {
+		p.ReviewComments = append(p.ReviewComments, fakegithub.Comment{ID: 2, User: "carol", Body: "typo"})
+	})
+	h.polled("repo")
+	wantEvents(t, h.events(subject), "noisy: "+subject+": comments changed (#60 by carol) (noisy wake 1)")
+}
+
+// A stored comment edited while the upgrade had rouse down is up to date after.
+func TestRepoUpgradeSeesAnEditToAStoredComment(t *testing.T) {
+	t.Parallel()
+	gh := fakegithub.New()
+	defer gh.Close()
+	busyRepo(gh)
+	gh.SetIssue("acme/app#100", func(i *fakegithub.Issue) {
+		i.Comments[125].Body = "edited"
+		i.Comments[50].Body = "edited, but not in the snapshot"
+	})
+	h := upgrade(t, gh, repoV050(t))
+	h.polled("repo")
+	h.polled("repo")
+	events := h.events("github.repo:acme/app")
+	wantEvents(t, events, "noisy: github.repo:acme/app: comments changed (#100 by alice) (noisy wake 1)")
+	var edited []string
+	comments := repoEvent(t, events[0]).State.Comments
+	for _, c := range comments {
+		if c.Body != "note" {
+			edited = append(edited, c.ID.String()+": "+c.Body)
+		}
+	}
+	if len(comments) != 20 || strings.Join(edited, " | ") != "1125: edited" {
+		t.Fatalf("%d comments, edited %q; want the stored 20 with 1125 edited", len(comments), edited)
 	}
 }

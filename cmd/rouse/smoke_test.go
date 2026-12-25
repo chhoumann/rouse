@@ -404,6 +404,11 @@ func TestBinaryWatchPrimitives(t *testing.T) {
 		mu.Unlock()
 	}))
 	defer src.Close()
+	polls := func(count *int) int {
+		mu.Lock()
+		defer mu.Unlock()
+		return *count
+	}
 
 	type cbReq struct {
 		path   string
@@ -567,9 +572,10 @@ targets:
 	if ttlAfter.Status != "expired" {
 		t.Fatalf("ttl watch status = %q, want expired", ttlAfter.Status)
 	}
-	mu.Lock()
-	frozenTTLPolls := ttlPolls
-	mu.Unlock()
+	frozenTTLPolls := polls(&ttlPolls)
+	if frozenTTLPolls == 0 {
+		t.Fatal("ttl watch never polled")
+	}
 
 	// Verify captured callbacks.
 	cbMu.Lock()
@@ -596,16 +602,10 @@ targets:
 
 	// This watch polls as often as the expired one did, so five polls of it give
 	// a poller that did not stop time to show. One poll may have been in flight.
-	waitFor("cancel watch polling", func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		return cancelPolls >= 5
-	})
-	mu.Lock()
-	if ttlPolls > frozenTTLPolls+1 {
-		t.Fatalf("ttl watch kept polling after expiry: %d -> %d", frozenTTLPolls, ttlPolls)
+	waitFor("cancel watch polling", func() bool { return polls(&cancelPolls) >= 5 })
+	if now := polls(&ttlPolls); now > frozenTTLPolls+1 {
+		t.Fatalf("ttl watch kept polling after expiry: %d -> %d", frozenTTLPolls, now)
 	}
-	mu.Unlock()
 	var listed []api.Watch
 	json.Unmarshal([]byte(must("list", "--ref", "cancel-303", "--json")), &listed)
 	if len(listed) != 1 || listed[0].Ref != "cancel-303" {
@@ -621,25 +621,17 @@ targets:
 	if c2.Cancelled != 0 || len(c2.IDs) != 0 {
 		t.Fatalf("second unwatch --ref = %+v, want cancelled=0", c2)
 	}
-	mu.Lock()
-	frozenCancelPolls := cancelPolls
-	mu.Unlock()
+	frozenCancelPolls := polls(&cancelPolls)
 	must("watch", "http", src.URL+"/control",
 		"--field", "status=status",
 		"--ref", "control",
 		"--interval", "30ms",
 		"--webhook-target", "bearer_cb",
 		"--webhook-url", cb.URL+"/bearer/control")
-	waitFor("control watch polling", func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		return controlPolls >= 5
-	})
-	mu.Lock()
-	if cancelPolls > frozenCancelPolls+1 {
-		t.Fatalf("cancelled watch kept polling: %d -> %d", frozenCancelPolls, cancelPolls)
+	waitFor("control watch polling", func() bool { return polls(&controlPolls) >= 5 })
+	if now := polls(&cancelPolls); now > frozenCancelPolls+1 {
+		t.Fatalf("cancelled watch kept polling: %d -> %d", frozenCancelPolls, now)
 	}
-	mu.Unlock()
 	must("unwatch", "--ref", "control")
 
 	// unwatch <id> --if-exists exits 0 on missing watch.

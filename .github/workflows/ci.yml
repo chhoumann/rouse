@@ -23,12 +23,19 @@ jobs:
           # A pull request is checked out as a merge commit, whose first parent is the base.
           BASE: ${{ github.event_name == 'push' && github.event.before || 'HEAD^' }}
         run: |
-          files=$(git diff --name-only --no-renames "$BASE" HEAD)
-          echo "$files"
-          changed() { grep -qE "$1" <<<"$files" && echo true || echo false; }
-          # The Go tests load the example configs.
-          echo "go=$(changed '\.go$|^go\.(mod|sum)$|^(cmd|internal|spec|examples|\.github/workflows)/')" >> "$GITHUB_OUTPUT"
-          echo "spock=$(changed '\.go$|^go\.(mod|sum)$|^(cmd|internal|spec|\.github/workflows)/')" >> "$GITHUB_OUTPUT"
+          go=false spock=false
+          if git diff --name-only --no-renames -z "$BASE" HEAD >"$RUNNER_TEMP/changed"; then
+            while IFS= read -r -d '' path; do
+              case $path in
+                *.go | go.mod | go.sum | go.work | go.work.sum | cmd/* | internal/* | spec/* | .github/workflows/*) go=true spock=true ;;
+                examples/*) go=true ;; # The Go tests load the example configs.
+              esac
+            done <"$RUNNER_TEMP/changed"
+          else
+            # A new branch or a force push has no base to compare with, so run everything.
+            go=true spock=true
+          fi
+          printf '%s\n' "go=$go" "spock=$spock" | tee -a "$GITHUB_OUTPUT"
 
   # A job skipped by its `if` still satisfies a required check.
   test:

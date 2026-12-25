@@ -188,7 +188,7 @@ func TestPruneToSize(t *testing.T) {
 		t.Fatalf("under the budget: %+v, %d used, %v", st, full, err)
 	}
 	st, used, err := s.PruneToSize(ctx, full/2)
-	if err != nil || used > full/2 || used < full/2-400_000 {
+	if err != nil || used > full/2 || used < full/2-20_000 {
 		t.Fatalf("pruned to %d of %d, want %d: %v", used, full, full/2, err)
 	}
 	left, err := s.Events(ctx, "", 0)
@@ -309,6 +309,43 @@ func TestPollErrorsKeepTheSharedDiagnosticBound(t *testing.T) {
 	}
 	if w, _ := s.Watch(ctx, "w"); w.LastError != diagnostic.Truncate(msg) || !strings.HasSuffix(w.LastError, diagnostic.Truncated) || len(w.LastError) < 4000 {
 		t.Errorf("last_error keeps %d bytes", len(w.LastError))
+	}
+}
+
+// A database one page over its budget loses its oldest event and no other.
+func TestPruneToSizeStopsAtTheFirstEventThatFits(t *testing.T) {
+	t.Parallel()
+	s := open(t, tempDB(t))
+	const n = 20
+	seedHistory(t, s, n, strings.Repeat("x", 100_000))
+	_, full, err := s.PruneToSize(ctx, 1<<40)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var page int64
+	if err := s.db.QueryRow(`PRAGMA page_size`).Scan(&page); err != nil {
+		t.Fatal(err)
+	}
+	st, used, err := s.PruneToSize(ctx, full-page)
+	if err != nil || st != (PruneStats{Outbox: 1, Events: 1}) || used > full-page {
+		t.Errorf("one page over the budget: %+v, %d of %d used, %v; want one event and its wake gone", st, used, full, err)
+	}
+	events, err := s.Events(ctx, "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wakes, err := s.Outbox(ctx, "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != n-1 || len(wakes) != n-1 {
+		t.Fatalf("%d events and %d wakes left, want %d of each", len(events), len(wakes), n-1)
+	}
+	slices.SortFunc(wakes, func(a, b OutboxRow) int { return int(b.EventID - a.EventID) })
+	for i := range events {
+		if want := int64(n - i); events[i].ID != want || wakes[i].EventID != want {
+			t.Errorf("event %d and a wake for %d left, want %d", events[i].ID, wakes[i].EventID, want)
+		}
 	}
 }
 

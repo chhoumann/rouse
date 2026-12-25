@@ -150,6 +150,48 @@ func TestAcceptedWakeDoesNotWaitForTheBody(t *testing.T) {
 	}
 }
 
+// After a 101 the body is the connection itself, which no context interrupts.
+func TestSwitchingProtocolsFailsWithoutReading(t *testing.T) {
+	for name, body := range map[string]string{"empty": "", "8192 bytes": strings.Repeat("x", 8192)} {
+		t.Run(name, func(t *testing.T) {
+			hungUp := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				io.Copy(io.Discard, r.Body)
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer conn.Close()
+				io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n"+body)
+				conn.Read(make([]byte, 1)) // Held open until the client closes it.
+				close(hungUp)
+			}))
+			defer srv.Close()
+			tg, err := New("bot", Config{Type: "webhook", URL: srv.URL, DeliveryConfig: DeliveryConfig{Timeout: "1m"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			hop := &Hop{}
+			done := make(chan error, 1)
+			go func() { done <- tg.Deliver(WithHop(context.Background(), hop), env) }()
+			select {
+			case err = <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("Deliver waits for the receiver to close the connection")
+			}
+			if _, permanent := errors.AsType[*PermanentError](err); err == nil || permanent || hop.HTTPStatus != 101 || !strings.HasSuffix(err.Error(), ": 101 Switching Protocols") {
+				t.Errorf("err = %v, permanent %v, status %d, want a 101 to retry", err, permanent, hop.HTTPStatus)
+			}
+			select {
+			case <-hungUp:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the connection is still open")
+			}
+		})
+	}
+}
+
 // An answer without end is not read to its end.
 func TestAcceptedWakeDropsAnEndlessBody(t *testing.T) {
 	hungUp := make(chan struct{})

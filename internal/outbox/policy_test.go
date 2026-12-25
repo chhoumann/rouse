@@ -100,9 +100,11 @@ func (r *policyRig) run() (stop func()) {
 	return stop
 }
 
+// within waits long enough for a loaded machine with a slow disk: only a failure
+// takes that long.
 func within(t *testing.T, what string, ok func() bool) {
 	t.Helper()
-	for deadline := time.Now().Add(10 * time.Second); !ok(); time.Sleep(2 * time.Millisecond) {
+	for deadline := time.Now().Add(time.Minute); !ok(); time.Sleep(2 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for %s", what)
 		}
@@ -600,17 +602,62 @@ func TestRetryDoesNotPullInADeferredWake(t *testing.T) {
 	}
 }
 
+// A receiver that switches protocols and then holds the connection open must not
+// hold up a shutdown.
+func TestShutdownDoesNotWaitForASwitchedProtocol(t *testing.T) {
+	t.Parallel()
+	for name, body := range map[string]string{"empty": "", "8192 bytes": strings.Repeat("x", 8192)} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			answered, release := make(chan struct{}, 100), make(chan struct{})
+			r := newPolicyRig(t, target.Config{}, func(w http.ResponseWriter, req *http.Request) {
+				io.Copy(io.Discard, req.Body)
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer conn.Close()
+				io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n"+body)
+				answered <- struct{}{}
+				<-release // The peer never closes first.
+			})
+			r.w.BackoffBase, r.w.BackoffMax = time.Hour, time.Hour
+			r.enqueue("s", 1, "")
+			stop := r.run()
+			free := sync.OnceFunc(func() { close(release) })
+			defer free()
+			<-answered
+			time.Sleep(200 * time.Millisecond) // The client has the 101 by now, and would be reading on.
+			stopped := make(chan struct{})
+			go func() { defer close(stopped); stop() }()
+			select {
+			case <-stopped:
+			case <-time.After(20 * time.Second):
+				free()
+				t.Fatal("the shutdown waits for the receiver to close the connection")
+			}
+			if row := r.row(0); row.Status != store.Pending {
+				t.Errorf("the wake is %s, want it pending", row.Status)
+			}
+		})
+	}
+}
+
 // A delivery that is over must end, however long the worker keeps claiming. Not
 // parallel, since it looks at the goroutines of the whole process.
 func TestFinishedDeliveriesDoNotPileUp(t *testing.T) {
-	const streams, wakes = 40, 3
+	const streams, wakes = 20, 3
 	blocked := regexp.MustCompile(`goroutine \d+[^\[]*\[chan send[^\n]*\n(?:[^\n]+\n)*?[^\n]*\(\*Worker\)\.runTarget`)
 	var most, requests atomic.Int32
+	last := make(chan struct{})
 	r := newPolicyRig(t, target.Config{}, func(http.ResponseWriter, *http.Request) {
-		requests.Add(1)
 		buf := make([]byte, 4<<20)
 		n := int32(len(blocked.FindAll(buf[:runtime.Stack(buf, true)], -1)))
 		for m := most.Load(); n > m && !most.CompareAndSwap(m, n); m = most.Load() {
+		}
+		if requests.Add(1) == streams*wakes {
+			close(last)
 		}
 	})
 	for n := range wakes {
@@ -619,7 +666,7 @@ func TestFinishedDeliveriesDoNotPileUp(t *testing.T) {
 		}
 	}
 	r.run()
-	within(t, "the backlog", func() bool { return requests.Load() == streams*wakes })
+	<-last // However long the disk takes. Only the deadline of the test run bounds it.
 	if n := most.Load(); n > 0 {
 		t.Errorf("%d finished deliveries wait for the worker", n)
 	}

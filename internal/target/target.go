@@ -1390,8 +1390,13 @@ func sendWebhook(ctx context.Context, cfg webhookRequest, payload []byte, env En
 		return fmt.Errorf("%s %s: %s", method, shown, redact.Secrets(err.Error(), cfg.secrets...))
 	}
 	defer resp.Body.Close()
-	defer drain(resp.Body, cancel)
 	hop.HTTPStatus = resp.StatusCode
+	if resp.StatusCode == http.StatusSwitchingProtocols {
+		// The body is now the bare connection. Reads of it outlast ctx, and it may
+		// never end, so only close it.
+		return errors.New(Truncate(fmt.Sprintf("%s %s: %s", method, shown, redact.Secrets(resp.Status, cfg.secrets...))))
+	}
+	defer drain(resp.Body, cancel)
 	if resp.StatusCode/100 == 2 {
 		return nil
 	}

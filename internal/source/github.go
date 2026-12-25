@@ -167,15 +167,10 @@ func (p *poll) get(url string) (response, error) {
 func (p *poll) getAt(url, version string) (response, error) {
 	if e, ok := p.cache.load(url); ok && version != "" && e.version == version {
 		p.cache.store(url, e)
-		return response{body: e.body, fresh: e.unreported, link: e.link}, nil
+		// As with a 304, a page may follow that the link does not name.
+		return response{body: e.body, fresh: e.unreported, notModified: true, link: e.link}, nil
 	}
-	resp, err := p.get(url)
-	if err == nil && version != "" {
-		e, _ := p.cache.load(url)
-		e.version = version
-		p.cache.store(url, e)
-	}
-	return resp, err
+	return p.get(url)
 }
 
 func (p *poll) object(url string, out any) {
@@ -184,7 +179,9 @@ func (p *poll) object(url string, out any) {
 	}
 	resp, err := p.get(url)
 	if err == nil {
-		err = transition.Decode(resp.body, out)
+		if err = transition.Decode(resp.body, out); err != nil {
+			p.cache.drop(url)
+		}
 	}
 	p.note(resp.fresh, err)
 }
@@ -218,29 +215,51 @@ func (l *pager) read(optional bool) []any {
 	at := l.next
 	l.next = ""
 	l.page++
-	if l.done[at] {
-		l.p.note(false, fmt.Errorf("GET %s: page %d links back to a page before it", redact.URL(l.url), l.page-1))
+	resp, err := l.p.getAt(at, l.version)
+	if optional && l.page == 1 && isNotFound(err) {
+		l.p.noteNotFound(at, l.url)
+		return nil
+	}
+	if err != nil {
+		l.fail(err)
 		return nil
 	}
 	l.done[at] = true
-	resp, err := l.p.getAt(at, l.version)
-	if optional && l.page == 1 && isNotFound(err) {
-		l.p.noteNotFound(at)
-		return nil
-	}
-	var batch []any
+	batch, err := l.decode(resp.body)
+	next := ""
 	if err == nil {
-		batch, err = l.decode(resp.body)
+		next, err = l.after(at, resp, len(batch) >= perPage)
 	}
-	l.p.note(resp.fresh, err)
 	if err != nil {
+		l.fail(err)
 		return nil
 	}
+	// Only now is the page good enough to go on from.
+	e, _ := l.p.cache.load(at)
+	e.list, e.version = l.url, l.version
+	l.p.cache.store(at, e)
+	if !resp.notModified {
+		l.p.cache.readAnew(l.url)
+	}
+	l.p.note(resp.fresh, nil)
 	if l.page == 1 {
 		l.date = resp.header.Get("Date")
 	}
-	l.next = l.after(at, resp, len(batch) >= perPage)
+	l.next = next
 	return batch
+}
+
+// fail ends the poll. Unless the list only has to wait, or stopped for another
+// request's error, one of the pages read may have led to err with a bad link or
+// body, so the next poll reads them all anew.
+func (l *pager) fail(err error) {
+	if !errors.As(err, new(*RateLimitError)) && !errors.Is(err, context.Canceled) && len(l.done) > 0 {
+		for at := range l.done {
+			l.p.cache.drop(at)
+		}
+		l.p.cache.readAnew(l.url)
+	}
+	l.p.note(false, err)
 }
 
 func (l *pager) decode(body []byte) ([]any, error) {
@@ -261,19 +280,26 @@ func (l *pager) decode(body []byte) ([]any, error) {
 // is worth a look, as is a full page from a server that sends no links. A link to
 // another origin, as behind a proxy, says there is a page but never gets the
 // token.
-func (l *pager) after(at string, resp response, full bool) string {
+func (l *pager) after(at string, resp response, full bool) (string, error) {
 	base, err := url.Parse(at)
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("GET %s: bad request", redact.URL(l.url))
 	}
-	next := nextLink(resp.link, base)
+	link, err := nextLink(resp.link, base)
+	if err != nil {
+		return "", fmt.Errorf("GET %s: page %d: %w", redact.URL(l.url), l.page, err)
+	}
+	next := ""
 	switch {
-	case next != nil && sameOrigin(next, base):
-		return next.String()
-	case next != nil || full && (resp.link == "" || resp.notModified && !l.capped):
-		return pageURL(l.url, perPage, l.page+1)
+	case link != nil && sameOrigin(link, base):
+		next = link.String()
+	case link != nil || full && (resp.link == "" || resp.notModified && !l.capped):
+		next = pageURL(l.url, perPage, l.page+1)
 	}
-	return ""
+	if l.done[next] {
+		return "", fmt.Errorf("GET %s: page %d links back to a page before it", redact.URL(l.url), l.page)
+	}
+	return next, nil
 }
 
 func pageURL(url string, perPage, page int) string {
@@ -300,10 +326,10 @@ func isNotFound(err error) bool {
 	return errors.As(err, &se) && se.Code == http.StatusNotFound
 }
 
-func (p *poll) noteNotFound(url string) {
+func (p *poll) noteNotFound(url, list string) {
 	prev, cached := p.cache.load(url)
 	fresh := !cached || !prev.notFound || prev.unreported
-	p.cache.store(url, entry{notFound: true, unreported: fresh})
+	p.cache.store(url, entry{notFound: true, unreported: fresh, list: list})
 	if fresh {
 		p.note(true, nil)
 	}
@@ -437,24 +463,30 @@ func (g *GitHub) PR(ctx context.Context, cache *Cache, r Ref) (transition.Observ
 	if p.failed() {
 		return p.result(nil)
 	}
-	sha := pull.Head.SHA
+	checkRunsURL := g.repoURL(r, "/commits/%s/check-runs", pull.Head.SHA)
+	statusURL := g.repoURL(r, "/commits/%s/status", pull.Head.SHA)
+	workflowsURL := g.repoURL(r, "/actions/runs?head_sha=%s", pull.Head.SHA)
+	reviewsURL := g.repoURL(r, "/pulls/%d/reviews", r.Number)
+	issueCommentsURL := g.repoURL(r, "/issues/%d/comments", r.Number)
+	reviewCommentsURL := g.repoURL(r, "/pulls/%d/comments", r.Number)
+	cache.expect([]string{checkRunsURL, statusURL, workflowsURL, reviewsURL, issueCommentsURL, reviewCommentsURL})
 
 	var (
 		runs, statuses, workflows              []any
 		reviews, issueComments, reviewComments []any
 	)
 	p.parallel(
-		func() { runs = p.list(g.repoURL(r, "/commits/%s/check-runs", sha), "check_runs") },
-		func() { statuses = p.list(g.repoURL(r, "/commits/%s/status", sha), "statuses") },
+		func() { runs = p.list(checkRunsURL, "check_runs") },
+		func() { statuses = p.list(statusURL, "statuses") },
 		func() {
 			// Workflow runs from forks that wait for maintainer approval show up only
 			// here, as conclusion action_required, before any check run exists. With
 			// Actions disabled, this endpoint answers 404.
-			workflows = p.optionalList(g.repoURL(r, "/actions/runs?head_sha=%s", sha), "workflow_runs")
+			workflows = p.optionalList(workflowsURL, "workflow_runs")
 		},
-		func() { reviews = p.list(g.repoURL(r, "/pulls/%d/reviews", r.Number), "") },
-		func() { issueComments = p.list(g.repoURL(r, "/issues/%d/comments", r.Number), "") },
-		func() { reviewComments = p.list(g.repoURL(r, "/pulls/%d/comments", r.Number), "") },
+		func() { reviews = p.list(reviewsURL, "") },
+		func() { issueComments = p.list(issueCommentsURL, "") },
+		func() { reviewComments = p.list(reviewCommentsURL, "") },
 	)
 	if p.failed() {
 		return p.result(nil)
@@ -491,7 +523,7 @@ func (g *GitHub) PR(ctx context.Context, cache *Cache, r Ref) (transition.Observ
 	}
 	return p.result(transition.Observation{
 		"state":           state,
-		"head_sha":        sha,
+		"head_sha":        pull.Head.SHA,
 		"mergeable_state": pull.MergeableState,
 		"checks":          checks,
 		"reviews":         reviewStates,
@@ -827,10 +859,14 @@ func (p *poll) pullsSince(r Ref, pulls []any, asOf string, cursor RepoCursor, ne
 	// Pre-sized slots keep the order deterministic, whichever finishes first.
 	paths := []string{"/pulls/%d/reviews", "/pulls/%d/comments"}
 	lists := make([][]any, len(paths)*len(dirty))
+	urls := make([]string, len(lists))
+	for i := range urls {
+		urls[i] = p.g.repoURL(r, paths[i%len(paths)], num(dirty[i/len(paths)], "number"))
+	}
+	p.cache.expect(urls)
 	p.forEach(len(lists), func(i int) {
-		n := num(dirty[i/len(paths)], "number")
-		list := p.pager(p.g.repoURL(r, paths[i%len(paths)], n), "")
-		list.version = next.PRUpdatedAt[n]
+		list := p.pager(urls[i], "")
+		list.version = next.PRUpdatedAt[num(dirty[i/len(paths)], "number")]
 		lists[i] = list.rest(false)
 	})
 	if p.failed() {

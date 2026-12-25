@@ -34,6 +34,10 @@ const MaxBody = 25 << 20
 type Cache struct {
 	mu            sync.Mutex
 	prev, entries map[string]entry
+	// What Keep leaves out of prev: the pages of lists read anew, and, once the
+	// poll knows which lists it still has to read, all but theirs.
+	anew    map[string]bool
+	pending map[string]bool // nil while unknown
 }
 
 type entry struct {
@@ -47,6 +51,8 @@ type entry struct {
 	// version is what the resource was known to be at when it was read, or "".
 	// It answers for that version without a request.
 	version string
+	list    string // the list this is a page of, or ""
+	dropped bool   // the response was no good, so the next poll asks anew
 }
 
 // Next starts a poll that reads c, which may be nil.
@@ -73,21 +79,47 @@ func (c *Cache) Seal() {
 }
 
 // Keep returns what a failed poll leaves the next one: all it read, and the
-// entries before it that it did not get to.
+// entries before it that it did not get to but another poll still would.
 func (c *Cache) Keep() *Cache {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	entries := make(map[string]entry, len(c.prev)+len(c.entries))
-	maps.Copy(entries, c.prev)
+	for url, e := range c.prev {
+		if !c.anew[e.list] && (c.pending == nil || c.pending[e.list]) {
+			entries[url] = e
+		}
+	}
 	maps.Copy(entries, c.entries)
+	maps.DeleteFunc(entries, func(_ string, e entry) bool { return e.dropped })
 	return &Cache{entries: entries}
 }
+
+// expect says that from here on the poll reads only the given lists.
+func (c *Cache) expect(lists []string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pending = set(lists)
+}
+
+// readAnew says the pages after this one are not the ones the last poll knew.
+func (c *Cache) readAnew(list string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.anew == nil {
+		c.anew = map[string]bool{}
+	}
+	c.anew[list] = true
+}
+
+// drop forgets the response for url, so the next request for it is not
+// conditional.
+func (c *Cache) drop(url string) { c.store(url, entry{dropped: true}) }
 
 func (c *Cache) load(url string) (entry, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if e, ok := c.entries[url]; ok {
-		return e, true
+		return e, !e.dropped
 	}
 	e, ok := c.prev[url]
 	return e, ok
@@ -372,15 +404,15 @@ func quotaReset(h http.Header) (time.Time, bool) {
 
 // nextLink is the target of the rel="next" link in a Link header (RFC 8288),
 // resolved against base, or nil without one.
-func nextLink(link string, base *url.URL) *url.URL {
+func nextLink(link string, base *url.URL) (*url.URL, error) {
 	for link != "" {
 		_, rest, ok := strings.Cut(link, "<")
 		if !ok {
-			return nil
+			return nil, nil
 		}
 		target, rest, ok := strings.Cut(rest, ">")
 		if !ok {
-			return nil
+			return nil, nil
 		}
 		var params []string
 		params, link = linkParams(rest)
@@ -392,14 +424,16 @@ func nextLink(link string, base *url.URL) *url.URL {
 			// rel holds one or more relation types.
 			rels := strings.Fields(strings.Trim(strings.TrimSpace(value), `"`))
 			if slices.ContainsFunc(rels, func(rel string) bool { return strings.EqualFold(rel, "next") }) {
-				if u, err := base.Parse(target); err == nil {
-					return u
+				u, err := base.Parse(target)
+				if err != nil {
+					return nil, errors.New("the next link is no URL") // It may hold credentials.
 				}
+				return u, nil
 			}
 			break // Only the first rel of a link counts.
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 // linkParams splits off the parameters of the first link in s. A comma or a

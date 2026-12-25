@@ -774,7 +774,7 @@ func TestRepoWithActionsDisabledStabilizesAndDetectsTransition(t *testing.T) {
 	}
 }
 
-func TestOptionalListPage2NotFoundFailsAndPreservesPage1Cache(t *testing.T) {
+func TestOptionalListPage2NotFoundFailsAndReadsPage1Again(t *testing.T) {
 	page1Body := `{"workflow_runs":[` + strings.TrimSuffix(strings.Repeat(`{"id":1},`, perPage), ",") + `]}`
 	page2Status := http.StatusNotFound
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -808,9 +808,10 @@ func TestOptionalListPage2NotFoundFailsAndPreservesPage1Cache(t *testing.T) {
 	if items != nil {
 		t.Fatalf("page 2 404: items = %v, want nil", items)
 	}
-	p1, ok := c.load(pageURL(u, perPage, 1))
-	if !ok || p1.notFound || p1.etag != `"p1"` {
-		t.Fatalf("page 1 cache entry = %+v (ok=%v), want preserved ETag \"p1\" and notFound=false", p1, ok)
+	// Page 1 may have linked to a page that never was, so the next poll reads it
+	// again, and never takes the list for missing.
+	if p1, ok := c.Keep().load(pageURL(u, perPage, 1)); ok {
+		t.Fatalf("page 1 cache entry = %+v, want none", p1)
 	}
 
 	// When page 2 succeeds, both pages are returned.

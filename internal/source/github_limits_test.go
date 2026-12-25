@@ -410,6 +410,274 @@ func TestKeptResponsesStayFreshUntilReported(t *testing.T) {
 	}
 }
 
+// flaky wraps srv so that intercept can answer a request in its place.
+func flaky(srv *fakegithub.Server, intercept func(w http.ResponseWriter, r *http.Request) bool) {
+	next := srv.Config.Handler
+	srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !intercept(w, r) {
+			next.ServeHTTP(w, r)
+		}
+	})
+}
+
+// failing polls once, wants an error, and keeps what the poll read.
+func (rp *repoPoller) failing() error {
+	rp.t.Helper()
+	next := rp.cache.Next()
+	_, _, _, err := rp.g.Repo(ctx, next, rp.cur, acmeApp, rp.keeps)
+	if err == nil {
+		rp.t.Fatal("the poll succeeded, want an error")
+	}
+	rp.cache = next.Keep()
+	return err
+}
+
+// A list of exactly two full pages grows by one, and GitHub refuses the page
+// that holds it. The poll that goes on from the two must still ask for it.
+func TestResumedListStillLooksPastAFullLastPage(t *testing.T) {
+	for field, list := range map[string]func(*fakegithub.PR) *[]fakegithub.Comment{
+		"reviews":  func(p *fakegithub.PR) *[]fakegithub.Comment { return &p.Reviews },
+		"comments": func(p *fakegithub.PR) *[]fakegithub.Comment { return &p.ReviewComments },
+	} {
+		t.Run(field, func(t *testing.T) {
+			srv := fakegithub.New()
+			defer srv.Close()
+			path := "/pulls/1/" + field
+			var refuse atomic.Bool
+			flaky(srv, func(w http.ResponseWriter, r *http.Request) bool {
+				if !strings.HasSuffix(r.URL.Path, path) || r.URL.Query().Get("page") != "3" || !refuse.CompareAndSwap(true, false) {
+					return false
+				}
+				w.Header().Set("Retry-After", "0")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return true
+			})
+			srv.SetRepo("acme/app", func(*fakegithub.Repo) {})
+			add := func(from, n int64) {
+				srv.SetPR("acme/app#1", func(p *fakegithub.PR) {
+					p.HeadSHA = "s"
+					for id := from; id < from+n; id++ {
+						*list(p) = append(*list(p), fakegithub.Comment{ID: id, User: "bob", State: "APPROVED", Body: "x"})
+					}
+				})
+			}
+			add(1000, 200)
+			rp := &repoPoller{t: t, g: githubFor(srv)}
+			rp.poll()
+			add(10, 1) // Older than any other, so the repository's list hides it.
+			refuse.Store(true)
+			var rl *RateLimitError
+			if err := rp.failing(); !errors.As(err, &rl) || refuse.Load() {
+				t.Fatalf("err = %v, want page 3 refused", err)
+			}
+			if obs, _ := rp.poll(); ids(obs[field]) != "10" {
+				t.Fatalf("%s = %s, want the 201st", field, ids(obs[field]))
+			}
+		})
+	}
+}
+
+// A page that is no good is read again once GitHub has recovered, though the
+// pull request has not changed, and so are the pages that led to it.
+func TestBadPageIsNeverResumed(t *testing.T) {
+	for name, tc := range map[string]struct {
+		page, body, link string
+		status           int
+	}{
+		"malformed":            {page: "1", body: `[{"id":`},
+		"not a list":           {page: "1", body: `{"message":"oops"}`},
+		"malformed later":      {page: "2", body: `<html>`},
+		"link to itself":       {page: "1", body: `[]`, link: `<%s>; rel="next"`},
+		"link that is no URL":  {page: "1", body: `[]`, link: `<http://[bad>; rel="next"`},
+		"link to nothing":      {page: "1", body: `[]`, link: `</gone?page=2>; rel="next"`},
+		"link to another list": {page: "1", body: `[]`, link: `</repos/acme/app?page=2>; rel="next"`},
+	} {
+		for _, path := range []string{"/pulls/1/reviews", "/pulls/1/comments", "/issues"} {
+			t.Run(name+path, func(t *testing.T) {
+				srv := fakegithub.New()
+				defer srv.Close()
+				var broken atomic.Bool
+				broken.Store(true)
+				flaky(srv, func(w http.ResponseWriter, r *http.Request) bool {
+					if !broken.Load() || !strings.HasSuffix(r.URL.Path, "/app"+path) || r.URL.Query().Get("page") != tc.page {
+						return false
+					}
+					w.Header().Set("ETag", `"bad"`)
+					if link := tc.link; link != "" {
+						w.Header().Set("Link", strings.ReplaceAll(link, "%s", r.URL.RequestURI()))
+					}
+					w.Write([]byte(tc.body))
+					return true
+				})
+				srv.SetRepo("acme/app", func(*fakegithub.Repo) {})
+				srv.SetPR("acme/app#1", func(p *fakegithub.PR) {
+					p.HeadSHA = "s"
+					for id := range int64(120) {
+						p.Reviews = append(p.Reviews, fakegithub.Comment{ID: id + 1, User: "bob", State: "APPROVED"})
+						p.ReviewComments = append(p.ReviewComments, fakegithub.Comment{ID: id + 1, User: "bob", Body: "x"})
+					}
+				})
+				for n := range 120 {
+					srv.SetIssue(fmt.Sprintf("acme/app#%d", n+2), func(i *fakegithub.Issue) { i.Title = "t" })
+				}
+				rp := &repoPoller{t: t, g: githubFor(srv)}
+				rp.failing()
+				rp.failing()
+				broken.Store(false)
+				obs, _ := rp.poll()
+				if r, i, c := len(obs["reviews"].([]any)), len(obs["issues"].(map[string]any)), len(rp.cur.PRComments[1]); r != 120 || i != 120 || c != 120 {
+					t.Fatalf("once healthy read %d reviews, %d issues and %d review comments, want 120 of each", r, i, c)
+				}
+			})
+		}
+	}
+}
+
+func TestPollJSONReadsAMalformedDocumentAgain(t *testing.T) {
+	body := `{"a":`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") != "" {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", `"v"`)
+		w.Write([]byte(body))
+	}))
+	defer srv.Close()
+	c := (*Cache)(nil).Next()
+	if _, _, err := PollJSON(ctx, fetcher(), c, srv.URL, nil, map[string]string{"a": "a"}); err == nil {
+		t.Fatal("a malformed document was accepted")
+	}
+	body = `{"a":"b"}`
+	if obs, _, err := PollJSON(ctx, fetcher(), c.Keep().Next(), srv.URL, nil, map[string]string{"a": "a"}); err != nil || obs["a"] != "b" {
+		t.Fatalf("obs = %v, err %v; want the recovered document", obs, err)
+	}
+}
+
+// Polls that keep failing hold on to what the next one can use, not to every
+// head or pull request they ever saw.
+func TestFailingPollsKeepOnlyTheCurrentSubject(t *testing.T) {
+	srv := fakegithub.New()
+	defer srv.Close()
+	srv.SetRepo("acme/app", func(*fakegithub.Repo) {})
+	var last atomic.Value // the reviews request fails once the other lists are in
+	last.Store("")
+	flaky(srv, func(w http.ResponseWriter, r *http.Request) bool {
+		if !strings.HasSuffix(r.URL.Path, last.Load().(string)+"/reviews") {
+			return false
+		}
+		time.Sleep(50 * time.Millisecond)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return true
+	})
+	push := func(n, head int) {
+		srv.SetPR(fmt.Sprintf("acme/app#%d", n), func(p *fakegithub.PR) { p.State, p.HeadSHA = "open", fmt.Sprintf("head%d", head) })
+	}
+
+	t.Run("pushes to a pull request", func(t *testing.T) {
+		g, c := githubFor(srv), (*Cache)(nil)
+		for head := range 10 {
+			push(7, head)
+			next := c.Next()
+			if _, _, err := g.PR(ctx, next, Ref{Owner: "acme", Repo: "app", Number: 7}); err == nil {
+				t.Fatal("a poll with failing reviews succeeded")
+			}
+			c = next.Keep()
+			for url := range c.entries {
+				if strings.Contains(url, "head") && !strings.Contains(url, fmt.Sprintf("head%d", head)) {
+					t.Fatalf("after head%d the cache still holds %s", head, url)
+				}
+			}
+			// The pull request and its lists but the reviews.
+			if len(c.entries) != 6 {
+				t.Fatalf("after %d failures the cache holds %d entries, want 6", head+1, len(c.entries))
+			}
+		}
+	})
+	t.Run("pull requests that come and go", func(t *testing.T) {
+		srv.SetPR("acme/app#7", func(p *fakegithub.PR) { p.State = "closed" })
+		rp := &repoPoller{t: t, g: githubFor(srv)}
+		size := 0
+		for n := 10; n < 20; n++ {
+			push(n, 0)
+			rp.failing()
+			if size == 0 {
+				size = len(rp.cache.entries)
+			}
+			if got := len(rp.cache.entries); got != size {
+				t.Fatalf("with one pull request open the cache went from %d entries to %d", size, got)
+			}
+			srv.SetPR(fmt.Sprintf("acme/app#%d", n), func(p *fakegithub.PR) { p.State = "closed" })
+		}
+	})
+	t.Run("cursors into a list", func(t *testing.T) {
+		n := 0
+		pages := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch after := r.URL.Query().Get("after"); {
+			case after == "":
+				n++
+				w.Header().Set("Link", fmt.Sprintf(`</list?after=a%d>; rel="next"`, n))
+			case strings.HasPrefix(after, "a"):
+				w.Header().Set("Link", fmt.Sprintf(`</list?after=b%d>; rel="next"`, n))
+			default:
+				w.Header().Set("Retry-After", "0")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			fmt.Fprintf(w, `[%d]`, n)
+		}))
+		defer pages.Close()
+		g, c := &GitHub{BaseURL: pages.URL, Fetcher: fetcher(), Token: &Token{token: "t"}}, (*Cache)(nil)
+		for range 5 {
+			next := c.Next()
+			p := g.start(ctx, next)
+			if p.list(pages.URL+"/list", ""); p.err == nil {
+				t.Fatal("a refused page was no error")
+			}
+			if c = next.Keep(); len(c.entries) != 2 {
+				t.Fatalf("the cache holds %d pages, want the 2 of this poll", len(c.entries))
+			}
+		}
+	})
+}
+
+// A poll refused before it gets to the pull requests loses nothing an earlier one
+// read of them.
+func TestProgressSurvivesAPollRefusedEarly(t *testing.T) {
+	srv := fakegithub.New()
+	defer srv.Close()
+	var refused atomic.Value
+	refused.Store("/pulls/9/reviews")
+	flaky(srv, func(w http.ResponseWriter, r *http.Request) bool {
+		if path := refused.Load().(string); path == "" || !strings.HasSuffix(r.URL.Path, path) {
+			return false
+		}
+		time.Sleep(50 * time.Millisecond) // The others are in by then.
+		w.Header().Set("Retry-After", "0")
+		w.WriteHeader(http.StatusTooManyRequests)
+		return true
+	})
+	srv.SetRepo("acme/app", func(*fakegithub.Repo) {})
+	for n := 1; n <= 9; n++ {
+		srv.SetPR(fmt.Sprintf("acme/app#%d", n), func(p *fakegithub.PR) {
+			p.HeadSHA, p.Reviews = "s", []fakegithub.Comment{{ID: int64(n), User: "bob", State: "APPROVED"}}
+		})
+	}
+	rp := &repoPoller{t: t, g: githubFor(srv)}
+	rp.failing()
+	refused.Store("/app/issues")
+	rp.failing()
+	refused.Store("")
+	before := srv.Requests("/reviews")
+	obs, _ := rp.poll()
+	if got := ids(obs["reviews"]); got != "9 8 7 6 5 4 3 2 1" {
+		t.Errorf("reviews = %s, want all nine", got)
+	}
+	if got := srv.Requests("/reviews") - before; got != 1 {
+		t.Errorf("sent %d review requests, want the refused one alone", got)
+	}
+}
+
 // A redirect is a request of its own to GitHub: it spends a point, without a
 // second slot, and the wait for one does not count as the server's time.
 func TestRedirectsSpendPoints(t *testing.T) {
@@ -466,7 +734,11 @@ func TestNextLink(t *testing.T) {
 		`<https://api.github.com/x`:                             "",
 	} {
 		got := ""
-		if u := nextLink(link, base); u != nil {
+		u, err := nextLink(link, base)
+		if err != nil {
+			t.Errorf("nextLink(%s): %v", link, err)
+		}
+		if u != nil {
 			got = u.String()
 		}
 		if got != want {

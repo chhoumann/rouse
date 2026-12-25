@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -47,7 +50,7 @@ func TestOnlyTheCallersContextEndsARequest(t *testing.T) {
 func TestRedirectsEndAtALoopNotACount(t *testing.T) {
 	t.Parallel()
 	hits := 0
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits++
 		n, _ := strconv.Atoi(r.URL.Query().Get("n"))
 		switch {
@@ -55,6 +58,8 @@ func TestRedirectsEndAtALoopNotACount(t *testing.T) {
 			http.Redirect(w, r, "/loop", http.StatusTemporaryRedirect)
 		case r.URL.Path == "/loop":
 			http.Redirect(w, r, "/api/v1/routes", http.StatusTemporaryRedirect)
+		case r.Method == http.MethodDelete:
+			http.Redirect(w, r, "http://other.invalid/", http.StatusTemporaryRedirect)
 		case r.Method == http.MethodPost: // See the answer at the same URL.
 			http.Redirect(w, r, r.URL.Path, http.StatusSeeOther)
 		case n < 15 && r.URL.Path == "/api/v1/status":
@@ -62,18 +67,36 @@ func TestRedirectsEndAtALoopNotACount(t *testing.T) {
 		default:
 			io.WriteString(w, `{"version":"end","id":"w_1"}`)
 		}
-	}))
+	})
+	srv := httptest.NewServer(handler)
 	defer srv.Close()
-	c := NewClient(srv.URL, "", "")
-	if st, err := c.Status(t.Context()); err != nil || st.Version != "end" {
-		t.Errorf("15 redirects: %+v, %v", st, err)
+	dir, err := os.MkdirTemp("", "rouse") // A socket's path must be short.
+	if err != nil {
+		t.Fatal(err)
 	}
-	hits = 0
-	if _, err := c.Routes(t.Context()); err == nil || !strings.Contains(err.Error(), "loop") || hits != 2 {
-		t.Errorf("a loop took %d requests: %v", hits, err)
+	defer os.RemoveAll(dir)
+	socket := filepath.Join(dir, "s")
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if w, err := c.AddWatch(t.Context(), WatchSpec{}, AddWatchOptions{}); err != nil || w.ID != "w_1" {
-		t.Errorf("a POST answered at its own URL: %+v, %v", w, err)
+	unix := &http.Server{Handler: handler}
+	go unix.Serve(ln)
+	defer unix.Close()
+	for name, c := range map[string]*Client{"url": NewClient(srv.URL, "", ""), "socket": NewClient("", "", socket)} {
+		if st, err := c.Status(t.Context()); err != nil || st.Version != "end" {
+			t.Errorf("%s: 15 redirects: %+v, %v", name, st, err)
+		}
+		hits = 0
+		if _, err := c.Routes(t.Context()); err == nil || !strings.Contains(err.Error(), "loop") || hits != 2 {
+			t.Errorf("%s: a loop took %d requests: %v", name, hits, err)
+		}
+		if w, err := c.AddWatch(t.Context(), WatchSpec{}, AddWatchOptions{}); err != nil || w.ID != "w_1" {
+			t.Errorf("%s: a POST answered at its own URL: %+v, %v", name, w, err)
+		}
+		if err := c.DeleteWatch(t.Context(), "w_1"); err == nil || !strings.Contains(err.Error(), "another origin") {
+			t.Errorf("%s: a redirect to another origin: %v", name, err)
+		}
 	}
 }
 

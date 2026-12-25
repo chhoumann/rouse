@@ -328,7 +328,11 @@ func TestOutagePolicyOfAWatch(t *testing.T) {
 // neither at once nor an hour later, and an expiry that fails holds up no poll.
 func TestPollLoopBacksOffOnErrors(t *testing.T) {
 	t.Parallel()
-	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`{"s":1}`)) }))
+	var hits atomic.Int64
+	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Write([]byte(`{"s":1}`))
+	}))
 	defer src.Close()
 	var logs syncBuffer
 	opts := quiet()
@@ -349,6 +353,20 @@ func TestPollLoopBacksOffOnErrors(t *testing.T) {
 	eventually(t, "the bad watch to fail to expire", func() bool { return strings.Contains(logs.String(), "expire watches") })
 	h.polled(w.ID)
 	h.polled(w.ID)
+
+	// The healthy watch wakes the loop all the time. The bad one waits its turn.
+	tries := func() int { return strings.Count(logs.String(), "expire watches") }
+	before, polls := tries(), hits.Load()
+	for range 200 {
+		signal(h.d.pollWake)
+		time.Sleep(5 * time.Millisecond)
+	}
+	if n := tries() - before; n < 2 || n > 15 { // Each 100 to 200 ms.
+		t.Errorf("%d tries to expire the watch in a second", n)
+	}
+	if hits.Load() == polls {
+		t.Error("the healthy watch was not polled")
+	}
 }
 
 // pipeDaemon serves a daemon with a token in a synctest bubble. Its route takes
@@ -513,5 +531,105 @@ routes:
 	eventually(t, "both wakes", func() bool { return len(bot.got()) == 2 })
 	if got := bot.got()[1].Summary; got != "s: m changed ("+strings.Join(want, ", ")+")" {
 		t.Errorf("the summary has %d bytes", len(got))
+	}
+}
+
+// The limit is for the whole body, also for what follows the watch in it.
+func TestAPIBodyIsReadToItsEnd(t *testing.T) {
+	t.Parallel()
+	const limit = 256
+	h := start(t, fmt.Sprintf("max_body_bytes: %d\ntargets:\n  a: {type: exec, command: [\"true\"]}\n", limit))
+	srv := httptest.NewServer(h.d.handler(false))
+	defer srv.Close()
+	const watch = `{"kind":"http.json","ref":"http://127.0.0.1:1/x","fields":{"s":"s"},"target":"a","interval":"24h"}`
+	pad := func(n int) string { return watch + strings.Repeat(" ", n-len(watch)) }
+	stored := 0
+	for _, tc := range []struct {
+		name, body string
+		want       int
+	}{
+		{"short", watch, http.StatusCreated},
+		{"newline", watch + "\n", http.StatusCreated},
+		{"at the limit", pad(limit), http.StatusCreated},
+		{"one over", pad(limit + 1), http.StatusRequestEntityTooLarge},
+		{"far over", pad(3000), http.StatusRequestEntityTooLarge},
+		{"second value", watch + " {}", http.StatusBadRequest},
+		{"garbage", watch + "x", http.StatusBadRequest},
+		{"stray brace", watch + "}", http.StatusBadRequest},
+	} {
+		for _, chunked := range []bool{false, true} {
+			var body io.Reader = strings.NewReader(tc.body)
+			if chunked {
+				body = io.MultiReader(body) // Of unknown length.
+			}
+			resp, err := http.Post(srv.URL+"/api/v1/watches?no_verify=true", "application/json", body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if tc.want == http.StatusCreated {
+				stored++
+			}
+			ws, err := h.client.WatchesFiltered(t.Context(), api.WatchListOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode != tc.want || len(ws) != stored {
+				t.Errorf("%s, chunked %v: %d with %d watches stored, want %d with %d", tc.name, chunked, resp.StatusCode, len(ws), tc.want, stored)
+				stored = len(ws)
+			}
+		}
+	}
+}
+
+// Once a shutdown begins, no listener takes a request, whichever one still
+// serves its last.
+func TestShutdownClosesEveryListenerAtOnce(t *testing.T) {
+	t.Parallel()
+	for _, held := range []string{"unix", "tcp"} {
+		t.Run(held, func(t *testing.T) {
+			t.Parallel()
+			h := start(t, `
+hook_read_timeout: 1m
+targets:
+  a: {type: exec, command: ["true"]}
+routes:
+  - {name: r, auth: {type: none}, subject: s, fields: {n: n}, targets: [a]}
+`)
+			addr := map[string]string{"unix": h.d.cfg.UnixSocket, "tcp": h.d.HTTPAddr()}
+			conn, err := net.Dial(held, addr[held])
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			fmt.Fprintf(conn, "POST /hooks/r HTTP/1.1\r\nHost: rouse\r\nExpect: 100-continue\r\nContent-Length: 7\r\n\r\n")
+			answer := bufio.NewReader(conn)
+			if line, err := answer.ReadString('\n'); err != nil || !strings.Contains(line, "100") {
+				t.Fatalf("%q, %v", line, err) // The handler now reads the body.
+			}
+			answer.ReadString('\n')
+
+			stopped := make(chan struct{})
+			go func() { defer close(stopped); h.stop() }()
+			for network, a := range addr {
+				eventually(t, "the "+network+" listener to close", func() bool {
+					c, err := net.Dial(network, a)
+					if err == nil {
+						c.Close()
+					}
+					return err != nil
+				})
+			}
+			select {
+			case <-stopped:
+				t.Fatal("the shutdown did not wait for the request under way")
+			default:
+			}
+			io.WriteString(conn, `{"n":1}`)
+			if resp, err := http.ReadResponse(answer, nil); err != nil || resp.StatusCode != http.StatusAccepted {
+				t.Errorf("the request under way got %+v, %v", resp, err)
+			}
+			<-stopped
+		})
 	}
 }

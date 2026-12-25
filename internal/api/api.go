@@ -320,7 +320,7 @@ func NewClient(baseURL, token, socket string) *Client {
 		var d net.Dialer
 		return d.DialContext(ctx, "unix", socket)
 	}}
-	return &Client{base: "http://rouse", endpoint: socket, http: &http.Client{Transport: tr}}
+	return &Client{base: "http://rouse", endpoint: socket, http: &http.Client{Transport: tr, CheckRedirect: checkRedirect}}
 }
 
 // checkRedirect follows a redirect only on the same host and port, or from http

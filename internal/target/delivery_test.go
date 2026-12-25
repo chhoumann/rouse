@@ -476,3 +476,59 @@ func TestExecCutsAnOverlongSummaryArgument(t *testing.T) {
 		t.Errorf("stdin does not carry the whole summary: %v", err)
 	}
 }
+
+// However the template spends the summary, the command starts, and the rest of its
+// arguments and its stdin are whole.
+func TestExecShrinksTheSummaryUntilTheCommandStarts(t *testing.T) {
+	repeat := func(arg string, n int) []string { return slices.Repeat([]string{arg}, n) }
+	for name, tc := range map[string]struct {
+		args    []string
+		summary string
+	}{
+		"quoting expands it":        {[]string{`{{printf "%q" .Summary}}`}, strings.Repeat(`"`, 100_000)},
+		"only a part expands":       {[]string{`{{printf "%q" .Summary}}`}, strings.Repeat("a", 60_000) + strings.Repeat("\x01", 60_000)},
+		"many arguments":            {repeat("{{.Summary}}", 16), strings.Repeat("é", 100_000)},
+		"more than the total limit": {repeat("{{.Summary}}", 100), strings.Repeat("x", 1<<20)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out := filepath.Join(t.TempDir(), "record.json")
+			t.Setenv("HELPER_OUT", out)
+			tg, err := New("agent", Config{Type: "exec", Command: append([]string{os.Args[0], "--to={{.Args.session}}"}, tc.args...)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			long := env
+			long.Summary = tc.summary
+			if err := tg.Deliver(context.Background(), long); err != nil {
+				t.Fatalf("%.200v", err)
+			}
+			var rec struct {
+				Argv  []string
+				Stdin string
+			}
+			data, _ := os.ReadFile(out)
+			if err := json.Unmarshal(data, &rec); err != nil {
+				t.Fatal(err)
+			}
+			if len(rec.Argv) != 1+len(tc.args) || rec.Argv[0] != "--to="+env.Args["session"] {
+				t.Fatalf("%d arguments, the first %.100q", len(rec.Argv), rec.Argv[0])
+			}
+			total := 0
+			for _, arg := range rec.Argv[1:] {
+				total += len(arg)
+				if len(arg) > maxArgString() || !utf8.ValidString(arg) || !strings.Contains(arg, diagnostic.Truncated) {
+					t.Errorf("an argument of %d bytes ends in %q", len(arg), arg[max(len(arg)-20, 0):])
+				}
+			}
+			// No more is lost than it takes: one argument fills up, and all of them
+			// together take a good part of the usual 2 MiB.
+			if want := min(maxArgString()-10, 500_000); total < want {
+				t.Errorf("the arguments keep %d bytes, want at least %d", total, want)
+			}
+			var got Envelope
+			if err := json.Unmarshal([]byte(rec.Stdin), &got); err != nil || got.Summary != long.Summary {
+				t.Errorf("stdin does not carry the whole summary: %v", err)
+			}
+		})
+	}
+}

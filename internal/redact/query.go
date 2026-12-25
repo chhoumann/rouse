@@ -32,7 +32,11 @@ func SensitiveParam(name string) bool {
 	if slices.ContainsFunc(sensitiveParts, func(part string) bool { return strings.Contains(lower, part) }) {
 		return true
 	}
-	words := nameWords(name)
+	// A capital may start a word, as in userPass, or mean nothing, as in kEy.
+	return sensitiveWord(nameWords(name)) || sensitiveWord(nameWords(lower))
+}
+
+func sensitiveWord(words []string) bool {
 	for i, word := range words {
 		if word == "code" && i > 0 && slices.Contains(notSecretCodes, words[i-1]) {
 			continue
@@ -84,9 +88,10 @@ func params(query string) []param {
 		name, value, named := strings.Cut(p.raw, "=")
 		p.value = value
 		if !named {
-			p.value = p.raw
+			p.value = p.raw // Without a "=", all of it is the value.
 		}
 		decodedName, nameErr := url.QueryUnescape(name)
+		named = named && strings.TrimSpace(decodedName) != ""
 		decoded, valueErr := url.QueryUnescape(value)
 		p.secret = p.value != "" && (!named || nameErr != nil || valueErr != nil || SensitiveParam(decodedName) || quotesSecretURL(decoded))
 		out = append(out, p)

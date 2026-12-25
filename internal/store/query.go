@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 )
@@ -176,20 +178,22 @@ func (s *Store) Counts(ctx context.Context) (Counts, error) {
 	return c, err
 }
 
-func (s *Store) PruneDeliveries(ctx context.Context, cutoff time.Time) (int64, error) {
-	res, err := s.execWrite(ctx, `DELETE FROM seen_deliveries WHERE seen_at < ?`, ms(cutoff))
-	if err != nil {
-		return 0, err
-	}
-	return res.RowsAffected()
+// PruneDeliveries forgets the delivery IDs seen before cutoff.
+func (s *Store) PruneDeliveries(ctx context.Context, cutoff time.Time) (deleted int64, err error) {
+	err = s.pruneRows(ctx, func(tx *sql.Tx, keys string) (bool, error) {
+		n, err := deleteRows(ctx, tx, `DELETE FROM seen_deliveries WHERE rowid IN (SELECT value FROM json_each(?2)) AND seen_at < ?1`, ms(cutoff), keys)
+		deleted += n
+		return true, err
+	}, `SELECT rowid FROM seen_deliveries WHERE seen_at < ?1`, ms(cutoff))
+	return deleted, err
 }
 
-// pruneTurn is how long pruning keeps the write lock before it commits and queues
-// for it again. Writers take the lock in turn, so one that waits goes next, and
-// without one pruning goes on at once. It is as long as a commit took on a busy
-// disk, 20 ms, where deleting a row took some 50us: a shorter turn spends most of
-// its time on the commit, and a longer one only makes writers wait.
-const pruneTurn = 20 * time.Millisecond
+// pruneBatch is how many rows pruning deletes before it commits and queues for the
+// write lock again. Writers take the lock in turn, so one that waits goes next,
+// and without one pruning goes on at once. Deleting this many took
+// 2 ms from the outbox and 7 ms from the events, and the commit another 7 to 9:
+// far fewer spend their time on commits, and far more make writers wait.
+const pruneBatch = 1000
 
 // PruneStats reports the number of rows a prune deleted, by table.
 type PruneStats struct {
@@ -263,12 +267,15 @@ func (s *Store) PruneHistory(ctx context.Context, cutoff time.Time) (PruneStats,
 		{"snapshots", "stream", orphanSnapshots, &st.Snapshots},
 		{"snapshots", "stream", idleRouteSnapshots, &st.Snapshots},
 	} {
-		remove := `DELETE FROM ` + p.table + ` WHERE ` + p.key + ` = ?2 AND ` + p.aged
-		err := s.pruneRows(ctx, func(tx *sql.Tx, key any) (bool, error) {
-			n, err := deleteRows(ctx, tx, remove, ms(cutoff), key)
+		remove := `DELETE FROM ` + p.table + ` WHERE ` + p.key + ` IN (SELECT value FROM json_each(?2)) AND ` + p.aged
+		err := s.pruneRows(ctx, func(tx *sql.Tx, keys string) (bool, error) {
+			n, err := deleteRows(ctx, tx, remove, ms(cutoff), keys)
 			*p.deleted += n
-			if err == nil && n > 0 && p.table == "watches" {
-				n, err = deleteRows(ctx, tx, `DELETE FROM snapshots WHERE stream = ?`, WatchStream(key.(string)))
+			if err == nil && p.table == "watches" {
+				n, err = deleteRows(ctx, tx, `
+					DELETE FROM snapshots WHERE stream IN (
+						SELECT json_array('watch', value) FROM json_each(?)
+						WHERE NOT EXISTS (SELECT 1 FROM watches WHERE id = value))`, keys)
 				st.Snapshots += n
 			}
 			return true, err
@@ -291,22 +298,27 @@ func (s *Store) PruneToSize(ctx context.Context, maxBytes int64) (st PruneStats,
 		return st, used, err
 	}
 	const settled = `NOT EXISTS (SELECT 1 FROM outbox o WHERE o.event_id = events.id AND o.` + activeOutbox + `)`
-	err = s.pruneRows(ctx, func(tx *sql.Tx, id any) (bool, error) {
-		var free bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM events WHERE id = ? AND `+settled+`)`, id).Scan(&free); err != nil || !free {
-			return true, err
+	err = s.pruneRows(ctx, func(tx *sql.Tx, keys string) (bool, error) {
+		// A few at a time, so as not to delete far more than it takes.
+		const few = 20
+		for from := 0; from < pruneBatch; from += few {
+			ids := fmt.Sprintf(`SELECT id FROM events WHERE id IN (SELECT value FROM json_each(?) WHERE key >= %d AND key < %d) AND `, from, from+few) + settled
+			// Without the wakes that still need their event, none of these is active.
+			outbox, err := deleteRows(ctx, tx, `DELETE FROM outbox WHERE event_id IN (`+ids+`)`, keys)
+			if err != nil {
+				return false, err
+			}
+			events, err := deleteRows(ctx, tx, `DELETE FROM events WHERE id IN (`+ids+`)`, keys)
+			if err != nil {
+				return false, err
+			}
+			st.Outbox += outbox
+			st.Events += events
+			if err := tx.QueryRowContext(ctx, usedQuery).Scan(&used); err != nil || used <= maxBytes {
+				return false, err
+			}
 		}
-		n, err := deleteRows(ctx, tx, `DELETE FROM outbox WHERE event_id = ?`, id)
-		if err != nil {
-			return false, err
-		}
-		st.Outbox += n
-		if n, err = deleteRows(ctx, tx, `DELETE FROM events WHERE id = ?`, id); err != nil {
-			return false, err
-		}
-		st.Events += n
-		err = tx.QueryRowContext(ctx, usedQuery).Scan(&used)
-		return used > maxBytes, err
+		return true, nil
 	}, `SELECT id FROM events WHERE `+settled+` ORDER BY id`)
 	return st, used, err
 }
@@ -319,43 +331,47 @@ func deleteRows(ctx context.Context, tx *sql.Tx, query string, args ...any) (int
 	return res.RowsAffected()
 }
 
-// pruneRows calls remove with each key that the query lists, until it reports
-// that enough is gone. Listing them takes no write lock.
-func (s *Store) pruneRows(ctx context.Context, remove func(tx *sql.Tx, key any) (more bool, err error), query string, args ...any) error {
-	rows, err := s.db.QueryContext(ctx, query, args...)
+// pruneRows calls remove with the keys that the query lists, as JSON arrays of at
+// most pruneBatch, until it reports that enough is gone. Each call has a
+// transaction of its own. Listing the keys takes no write lock, so remove must
+// check again that each row is one to delete.
+func (s *Store) pruneRows(ctx context.Context, remove func(tx *sql.Tx, keys string) (more bool, err error), query string, args ...any) error {
+	keys, err := listKeys(ctx, s.db, query, args...)
 	if err != nil {
 		return err
+	}
+	for batch := range slices.Chunk(keys, pruneBatch) {
+		raw, err := json.Marshal(batch)
+		if err != nil {
+			return err
+		}
+		more := false
+		err = s.tx(ctx, func(tx *sql.Tx) error {
+			more, err = remove(tx, string(raw))
+			return err
+		})
+		if err != nil || !more {
+			return err
+		}
+	}
+	return nil
+}
+
+func listKeys(ctx context.Context, db *sql.DB, query string, args ...any) ([]any, error) {
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
 	}
 	defer rows.Close()
 	var keys []any
 	for rows.Next() {
 		var key any
 		if err := rows.Scan(&key); err != nil {
-			return err
+			return nil, err
 		}
 		keys = append(keys, key)
 	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	for len(keys) > 0 {
-		err := s.tx(ctx, func(tx *sql.Tx) error {
-			for began := time.Now(); len(keys) > 0 && time.Since(began) < pruneTurn; {
-				more, err := remove(tx, keys[0])
-				if err != nil {
-					return err
-				}
-				if keys = keys[1:]; !more {
-					keys = nil
-				}
-			}
-			return nil
-		})
-		if err != nil {
-			return err
-		}
-	}
-	return nil
+	return keys, rows.Err()
 }
 
 // Optimize asks SQLite to refresh query planner statistics for tables whose

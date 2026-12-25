@@ -317,7 +317,16 @@ func (d *Daemon) apiAddWatch(w http.ResponseWriter, r *http.Request) {
 	}
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&spec); err != nil {
+	err = dec.Decode(&spec)
+	if err == nil {
+		// The limit is for all of the body, so read it to its end.
+		if _, err = dec.Token(); err == nil {
+			err = errors.New("the body holds more than one JSON value")
+		} else if err == io.EOF {
+			err = nil
+		}
+	}
+	if err != nil {
 		code := http.StatusBadRequest
 		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			code = http.StatusRequestEntityTooLarge

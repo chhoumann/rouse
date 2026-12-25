@@ -840,11 +840,16 @@ func (d *Daemon) Serve(ctx context.Context) error {
 		drain, done = context.WithTimeout(drain, d.shutdownTimeout)
 		defer done()
 	}
+	// All at once: a listener must not take requests while another one drains.
+	var draining sync.WaitGroup
 	for _, srv := range servers {
-		if srv.Shutdown(drain) != nil {
-			srv.Close()
-		}
+		draining.Go(func() {
+			if srv.Shutdown(drain) != nil {
+				srv.Close()
+			}
+		})
 	}
+	draining.Wait()
 	loops.Wait()
 	d.polls.Wait()
 	d.log.Info("rouse stopped")
@@ -852,20 +857,10 @@ func (d *Daemon) Serve(ctx context.Context) error {
 }
 
 func (d *Daemon) pollLoop(ctx context.Context) {
-	failures := 0
+	expiry := chore{name: "expire watches", run: d.expireDue}
+	polls := chore{name: "claim polls", run: d.claimDue}
 	for {
-		next, err := d.pollDue(ctx)
-		if ctx.Err() != nil {
-			return
-		}
-		if err != nil {
-			d.log.Error("schedule polls", "err", err)
-			failures++
-			retry := d.now().Add(outbox.Backoff(cmp.Or(d.opts.BackoffBase, outbox.DefaultBackoffBase), cmp.Or(d.opts.BackoffMax, outbox.DefaultBackoffMax), failures))
-			next = earliest(next, retry)
-		} else {
-			failures = 0
-		}
+		next := earliest(d.attempt(ctx, &expiry), d.attempt(ctx, &polls))
 		var due <-chan time.Time
 		if !next.IsZero() {
 			due = time.After(max(next.Sub(d.now()), 0))
@@ -879,32 +874,57 @@ func (d *Daemon) pollLoop(ctx context.Context) {
 	}
 }
 
-// pollDue retires the watches past their deadline, starts the polls that are due
-// and returns when the next of either is, or zero without one. One that fails
-// does not hold up the other, and has no part in next, as it is overdue.
-func (d *Daemon) pollDue(ctx context.Context) (next time.Time, err error) {
-	expireErr := d.expireDueWatches(ctx)
-	due, claimErr := d.store.ClaimDuePolls(ctx, d.now())
+// chore is a part of the poll loop that backs off on its own when it fails, so
+// that it neither holds up the other nor runs again each time the other is due.
+type chore struct {
+	name string
+	// run does what is due and returns when there is more, or zero for never.
+	run      func(context.Context) (time.Time, error)
+	failures int
+	retryAt  time.Time // by the real clock
+}
+
+// attempt runs c unless it is backing off, and returns when to attempt it again.
+func (d *Daemon) attempt(ctx context.Context, c *chore) time.Time {
+	if wait := time.Until(c.retryAt); wait > 0 {
+		return d.now().Add(wait)
+	}
+	next, err := c.run(ctx)
+	if err == nil {
+		c.failures, c.retryAt = 0, time.Time{}
+		return next
+	}
+	if ctx.Err() != nil {
+		return time.Time{}
+	}
+	d.log.Error(c.name, "err", err)
+	c.failures++
+	wait := outbox.Backoff(cmp.Or(d.opts.BackoffBase, outbox.DefaultBackoffBase), cmp.Or(d.opts.BackoffMax, outbox.DefaultBackoffMax), c.failures)
+	c.retryAt = time.Now().Add(wait)
+	return d.now().Add(wait)
+}
+
+// expireDue retires the watches past their deadline, and returns the next deadline.
+func (d *Daemon) expireDue(ctx context.Context) (time.Time, error) {
+	if err := d.expireDueWatches(ctx); err != nil {
+		return time.Time{}, err
+	}
+	next, _, err := d.store.NextExpiryAt(ctx)
+	return next, err
+}
+
+// claimDue starts the polls that are due, and returns when the next one is.
+func (d *Daemon) claimDue(ctx context.Context) (time.Time, error) {
+	now := d.now()
+	due, err := d.store.ClaimDuePolls(ctx, now)
+	if err != nil {
+		return time.Time{}, err
+	}
 	for _, w := range due {
 		d.startPoll(ctx, w)
 	}
-	if expireErr == nil {
-		var at time.Time
-		at, _, expireErr = d.store.NextExpiryAt(ctx)
-		next = earliest(next, at)
-	}
-	if claimErr == nil {
-		var at time.Time
-		at, _, claimErr = d.store.NextPollAt(ctx)
-		next = earliest(next, at)
-	}
-	if expireErr != nil {
-		expireErr = fmt.Errorf("expire watches: %w", expireErr)
-	}
-	if claimErr != nil {
-		claimErr = fmt.Errorf("claim polls: %w", claimErr)
-	}
-	return next, errors.Join(expireErr, claimErr)
+	next, _, err := d.store.NextPollAt(ctx, now)
+	return next, err
 }
 
 // earliest is the first of two times, either of which may be zero for never.

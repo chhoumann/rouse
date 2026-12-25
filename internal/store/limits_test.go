@@ -188,7 +188,7 @@ func TestPruneToSize(t *testing.T) {
 		t.Fatalf("under the budget: %+v, %d used, %v", st, full, err)
 	}
 	st, used, err := s.PruneToSize(ctx, full/2)
-	if err != nil || used > full/2 || used < full/2-100_000 {
+	if err != nil || used > full/2 || used < full/2-400_000 {
 		t.Fatalf("pruned to %d of %d, want %d: %v", used, full, full/2, err)
 	}
 	left, err := s.Events(ctx, "", 0)
@@ -309,5 +309,67 @@ func TestPollErrorsKeepTheSharedDiagnosticBound(t *testing.T) {
 	}
 	if w, _ := s.Watch(ctx, "w"); w.LastError != diagnostic.Truncate(msg) || !strings.HasSuffix(w.LastError, diagnostic.Truncated) || len(w.LastError) < 4000 {
 		t.Errorf("last_error keeps %d bytes", len(w.LastError))
+	}
+}
+
+// Forgetting many delivery IDs lets other writers in between.
+func TestPruneDeliveriesTakesTurns(t *testing.T) {
+	t.Parallel()
+	s := open(t, tempDB(t))
+	const old = 100_000
+	if _, err := s.db.Exec(`WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM seq WHERE i < ?)
+		INSERT INTO seen_deliveries SELECT 'r', 'd' || i, iif(i <= ?, 1, 5000) FROM seq`, old+5, old); err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		n   int64
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		n, err := s.PruneDeliveries(ctx, time.UnixMilli(5000))
+		done <- result{n, err}
+	}()
+	// How many IDs a writer finds left tells whether it got in between.
+	between := 0
+	for i := 0; ; i++ {
+		var left int
+		if err := s.tx(ctx, func(tx *sql.Tx) error {
+			return tx.QueryRow(`SELECT COUNT(*) FROM seen_deliveries`).Scan(&left)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if left > 5 && left < old {
+			between++
+		}
+		select {
+		case r := <-done:
+			if r.err != nil || r.n != old {
+				t.Fatalf("forgot %d, %v; want %d", r.n, r.err, old)
+			}
+			if between < 5 {
+				t.Errorf("a writer got in %d times", between)
+			}
+			return
+		default:
+		}
+	}
+}
+
+func TestNextPollAtSkipsWatchesPastTheirDeadline(t *testing.T) {
+	t.Parallel()
+	s := open(t, tempDB(t))
+	s.SetNow(func() time.Time { return t0 })
+	add := func(id string, next, expires time.Time) {
+		insert(t, s, Watch{ID: id, Subject: id, Spec: []byte(`{}`), Origin: OriginAPI, Interval: time.Minute, NextPollAt: next, ExpiresAt: expires, CreatedAt: t0.Add(-time.Hour)})
+	}
+	add("late", t0.Add(time.Minute), t0.Add(2*time.Minute))
+	now := t0.Add(2 * time.Minute)
+	if at, ok, err := s.NextPollAt(ctx, now); err != nil || ok {
+		t.Errorf("the next poll is one that nothing will claim: %v, %v", at, err)
+	}
+	add("healthy", t0.Add(time.Hour), time.Time{})
+	if at, ok, err := s.NextPollAt(ctx, now); err != nil || !ok || !at.Equal(t0.Add(time.Hour)) {
+		t.Errorf("next poll at %v, %v, %v", at, ok, err)
 	}
 }

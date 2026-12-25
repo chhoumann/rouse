@@ -125,3 +125,35 @@ func TestPollErrorKeepsTheSharedDiagnosticBound(t *testing.T) {
 		t.Errorf("%s: %d bytes: %.60s", se.URL, len(se.Body), se.Body)
 	}
 }
+
+type unread struct{ t *testing.T }
+
+func (u unread) Read([]byte) (int, error) { u.t.Error("the body was read"); return 0, io.EOF }
+
+// Anyone may post to a signed route. Only a request that carries what could be a
+// signature costs the memory to check it.
+func TestNoBodyIsReadWithoutASignature(t *testing.T) {
+	t.Setenv("HOOK_SECRET", "s3cret")
+	r, err := NewRoute(RouteSpec{Auth: Auth{Type: "hmac-sha256", Header: "X-Signature", Prefix: "sha256=", SecretEnv: "HOOK_SECRET"}, Subject: "x", Fields: map[string]string{"a": "a"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid := strings.Repeat("ab", 32)
+	for name, sig := range map[string]string{
+		"missing": "", "no prefix": valid, "another prefix": "sha1=" + valid, "prefix only": "sha256=", "not hex": "sha256=" + strings.Repeat("zz", 32),
+		"short": "sha256=" + valid[2:], "long": "sha256=" + valid + "ab", "odd": "sha256=" + valid[1:],
+	} {
+		req := httptest.NewRequest("POST", "/hooks/x", unread{t})
+		if sig != "" {
+			req.Header.Set("X-Signature", sig)
+		}
+		if _, err := r.ParseRequest(httptest.NewRecorder(), req); !errors.Is(err, ErrUnauthorized) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	req := httptest.NewRequest("POST", "/hooks/x", strings.NewReader("{}"))
+	req.Header.Set("X-Signature", "sha256="+valid)
+	if _, err := r.ParseRequest(httptest.NewRecorder(), req); !errors.Is(err, ErrUnauthorized) {
+		t.Errorf("a wrong signature: %v", err)
+	}
+}

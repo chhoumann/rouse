@@ -5,6 +5,7 @@ package target
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -23,6 +24,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -454,7 +456,8 @@ func execTarget(name string, cfg Config) (func(context.Context, []byte, Envelope
 		argv[i] = tmpl
 		errorArgv[i] = clone
 	}
-	render := func(env Envelope) ([]string, error) {
+	// render builds the arguments, with the summary cut to fit in room bytes.
+	render := func(env Envelope, room int) ([]string, error) {
 		lenientState := env.Kind == transition.Error || env.Kind == transition.Expired
 		if lenientState {
 			if err := validateArgs(name, argv, env.Args); err != nil {
@@ -477,51 +480,71 @@ func execTarget(name string, cfg Config) (func(context.Context, []byte, Envelope
 		args := make([]string, len(argv))
 		limit := maxArgString()
 		for i := range argv {
-			arg, err := renderArg(i, env)
+			at := func(room int) (string, error) {
+				short := env
+				short.Summary = diagnostic.TruncateTo(env.Summary, room)
+				return renderArg(i, short)
+			}
+			arg, err := at(room)
 			if err != nil {
 				return nil, err
 			}
-			// The OS refuses the whole command over one argument that is too long.
-			// The summary is text for people, and whole on stdin, so it can give way.
-			if len(arg) > limit && env.Summary != "" {
-				short := env
-				short.Summary = ""
-				rest, err := renderArg(i, short)
+			if len(arg) > limit {
+				// A template can repeat or escape the summary, so only rendering it
+				// tells how much of it fits. If none of it does, the OS says so.
+				room := sort.Search(min(room, limit), func(n int) bool {
+					arg, renderErr := at(n + 1)
+					err = cmp.Or(err, renderErr)
+					return len(arg) > limit
+				})
 				if err != nil {
 					return nil, err
 				}
-				if size := len(arg) - len(rest); size > 0 && len(rest) < limit {
-					room := int(int64(len(env.Summary)) * int64(limit-len(rest)) / int64(size))
-					short.Summary = diagnostic.TruncateTo(env.Summary, room)
-					if arg, err = renderArg(i, short); err != nil {
-						return nil, err
-					}
+				if arg, err = at(room); err != nil {
+					return nil, err
 				}
 			}
 			args[i] = arg
 		}
 		return args, nil
 	}
-	deliver := func(ctx context.Context, payload []byte, env Envelope) error {
-		args, err := render(env)
+	run := func(ctx context.Context, payload []byte, env Envelope, room int, out *tailWriter) error {
+		args, err := render(env, room)
 		if err != nil {
 			return &PermanentError{Err: err} // The same wake renders the same way each time.
 		}
 		cmd := exec.CommandContext(ctx, args[0], args[1:]...)
 		// A tracestate rouse inherited belongs to another trace.
 		cmd.Env = slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, "TRACESTATE=") })
+		env.Summary = diagnostic.TruncateTo(env.Summary, room)
 		cmd.Env = append(cmd.Env, envVars(env)...)
 		if tp := hopOf(ctx).Trace.Traceparent(); tp != "" {
 			cmd.Env = append(cmd.Env, "TRACEPARENT="+tp)
 		}
-		var out tailWriter
 		// One line per wake, so a command that appends stdin to a file writes JSONL.
-		err = runCommand(cmd, append(payload[:len(payload):len(payload)], '\n'), &out)
+		return runCommand(cmd, append(payload[:len(payload):len(payload)], '\n'), out)
+	}
+	deliver := func(ctx context.Context, payload []byte, env Envelope) error {
+		var out tailWriter
+		// The OS refuses a command over one argument that is too long, or over all of
+		// them and the environment together. The summary is text for people, and
+		// whole on stdin, so it gives way until the command starts. How much that
+		// takes depends on the OS and its settings, so ask it.
+		room := len(env.Summary)
+		err := run(ctx, payload, env, room, &out)
+		for room = min(room, maxArgString()); errors.Is(err, syscall.E2BIG) && room > 0; {
+			room /= 2
+			err = run(ctx, payload, env, room, &out)
+		}
 		if err == nil {
 			return nil
 		}
-		room := diagnostic.Max - len(args[0]) - len(err.Error()) - len(": : ")
-		failed := fmt.Errorf("%s: %w: %s", args[0], err, out.tail(room))
+		if _, ok := errors.AsType[*PermanentError](err); ok {
+			return err
+		}
+		program := cfg.Command[0]
+		left := diagnostic.Max - len(program) - len(err.Error()) - len(": : ")
+		failed := fmt.Errorf("%s: %w: %s", program, err, out.tail(left))
 		if errors.Is(err, syscall.E2BIG) {
 			return &PermanentError{Err: failed} // So are its arguments.
 		}

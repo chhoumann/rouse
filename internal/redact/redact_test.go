@@ -95,6 +95,10 @@ func TestURLKeepsHarmlessParameters(t *testing.T) {
 		"token=":                                                "token=",
 		"next=https%3A%2F%2Fh%2F%3Fsig%3Dx&n=1":                 "next=[redacted]&n=1",
 		"next=https%3A%2F%2Fh%2F%3Fq%3Dx":                       "next=https%3A%2F%2Fh%2F%3Fq%3Dx",
+		"AuTh=ab&kEy=cd&%73Ig=ef&CoDe=gh&page=2":                "AuTh=[redacted]&kEy=[redacted]&%73Ig=[redacted]&CoDe=[redacted]&page=2",
+		"=jk&q=1":                                               "=[redacted]&q=1",
+		"%20=jk":                                                "%20=[redacted]",
+		"Status_CoDe=404":                                       "Status_CoDe=404",
 		"a%zz=1":                                                "a%zz=[redacted]",
 	} {
 		got := URL("https://h/p?" + in)
@@ -115,12 +119,13 @@ func TestSensitiveParam(t *testing.T) {
 		"token", "key", "secret", "auth", "password", "passwd", "pwd", "sig", "signature", "apikey", "api_key", "access_token",
 		"refresh_token", "id_token", "client_secret", "private_token", "session", "jwt", "bearer", "credential", "X-Amz-Signature",
 		"X-Amz-Credential", "X-Amz-Security-Token", "code", "x-auth", "userPwd", "subscriptionkey", "GoogleAccessId_sig", "SESSIONID",
+		"AuTh", "kEy", "sIg", "CoDe", "PwD", "oTp", "x-aUTh", "ApI-kEY",
 	} {
 		if !SensitiveParam(name) {
 			t.Errorf("%s is not redacted", name)
 		}
 	}
-	for _, name := range []string{"q", "page", "limit", "author", "design", "keyword", "status_code", "errorCode", "assignee", "signal", ""} {
+	for _, name := range []string{"q", "page", "limit", "author", "design", "keyword", "status_code", "errorCode", "assignee", "signal", "", "STATUS_CODE", "Status_CoDe", "statusCode"} {
 		if SensitiveParam(name) {
 			t.Errorf("%s is redacted", name)
 		}
@@ -133,5 +138,19 @@ func TestURLSecretsGoByName(t *testing.T) {
 	got := Secrets("no page 2 for some-long-search-query with pwd ab+c or ab%2Bc", secrets...)
 	if want := "no page 2 for some-long-search-query with pwd [redacted] or [redacted]"; got != want {
 		t.Errorf("got  %q\nwant %q", got, want)
+	}
+}
+
+// A server may quote the values of any spelling, also in a URL of its own.
+func TestURLSecretsOfAnySpelling(t *testing.T) {
+	raw := "https://h/p?AuTh=s1&kEy=s2&%73Ig=s3&CoDe=s4&=s5&q=plain"
+	got := Secrets("bad s1 s2 s3 s4 s5 for plain at "+raw, URLSecrets(raw)...)
+	for _, secret := range []string{"s1", "s2", "s3", "s4", "s5"} {
+		if strings.Contains(got, secret) {
+			t.Errorf("%s leaked: %s", secret, got)
+		}
+	}
+	if strings.Count(got, "plain") != 2 {
+		t.Errorf("a harmless value was redacted: %s", got)
 	}
 }

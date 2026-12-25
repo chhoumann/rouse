@@ -422,11 +422,12 @@ func staggerOffset(i, count int, interval time.Duration) time.Duration {
 	return interval / time.Duration(count) * time.Duration(i)
 }
 
-// NextPollAt is when the earliest active watch is due. ok is false when no
-// watch is active.
-func (s *Store) NextPollAt(ctx context.Context) (at time.Time, ok bool, err error) {
+// NextPollAt is when the next watch is due, of those that ClaimDuePolls would claim
+// at now or later. One past its deadline waits for ExpireWatches instead. ok is
+// false without any.
+func (s *Store) NextPollAt(ctx context.Context, now time.Time) (at time.Time, ok bool, err error) {
 	var v sql.NullInt64
-	err = s.db.QueryRowContext(ctx, `SELECT MIN(next_poll_at) FROM watches WHERE status = ?`, Active).Scan(&v)
+	err = s.db.QueryRowContext(ctx, `SELECT MIN(next_poll_at) FROM watches WHERE status = ? AND (expires_at = 0 OR expires_at > ?)`, Active, ms(now)).Scan(&v)
 	return fromMS(v.Int64), v.Valid, err
 }
 

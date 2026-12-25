@@ -29,7 +29,7 @@ CONSTANTS
     Terminal,       \* substantive values that complete the subject (auto_complete)
     TerminalNoisy,  \* noisy values that complete the subject (auto_complete)
     EmitInitial,    \* emit_initial
-    MaxNoisy,       \* max_noisy_wakes
+    MaxNoisy,       \* max_noisy_wakes; one out of reach stands for none
     Deliveries,     \* webhook delivery IDs
     NoID,           \* a delivery without an ID
     Targets,        \* configured delivery targets

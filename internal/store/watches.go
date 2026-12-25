@@ -6,9 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
+	"github.com/chhoumann/rouse/internal/diagnostic"
 	"github.com/chhoumann/rouse/internal/trace"
 	"github.com/chhoumann/rouse/internal/transition"
 )
@@ -225,7 +225,7 @@ func reconcileWatch(ctx context.Context, tx *sql.Tx, w Watch, now time.Time) (bo
 		expires = ms(now.Add(w.TTL))
 	}
 	if _, err := tx.ExecContext(ctx, `
-		UPDATE watches SET subject = ?, reset_key = ?, ref = ?, spec = ?, interval_ms = ?, expires_at = ?, status = ?, next_poll_at = ?, hold_until = 0, last_poll_at = 0, last_error = '', consecutive_failures = 0, error_woken = 0, created_at = ?
+		UPDATE watches SET subject = ?, reset_key = ?, ref = ?, spec = ?, interval_ms = ?, expires_at = ?, status = ?, next_poll_at = ?, hold_until = 0, last_poll_at = 0, last_error = '', consecutive_failures = 0, error_woken = 0, failing_since = 0, created_at = ?
 		WHERE id = ?`,
 		w.Subject, w.ResetKey, w.Ref, string(w.Spec), w.Interval.Milliseconds(), expires, Active, ms(now), ms(now), w.ID); err != nil {
 		return false, err
@@ -408,7 +408,10 @@ func (s *Store) ClaimDuePolls(ctx context.Context, now time.Time) ([]Watch, erro
 		}
 		return nil
 	})
-	return due, err
+	if err != nil {
+		return nil, err
+	}
+	return due, nil
 }
 
 // staggerOffset spreads item i of count evenly across [0, interval).
@@ -419,11 +422,12 @@ func staggerOffset(i, count int, interval time.Duration) time.Duration {
 	return interval / time.Duration(count) * time.Duration(i)
 }
 
-// NextPollAt is when the earliest active watch is due. ok is false when no
-// watch is active.
-func (s *Store) NextPollAt(ctx context.Context) (at time.Time, ok bool, err error) {
+// NextPollAt is when the next watch is due, of those that ClaimDuePolls would claim
+// at now or later. One past its deadline waits for ExpireWatches instead. ok is
+// false without any.
+func (s *Store) NextPollAt(ctx context.Context, now time.Time) (at time.Time, ok bool, err error) {
 	var v sql.NullInt64
-	err = s.db.QueryRowContext(ctx, `SELECT MIN(next_poll_at) FROM watches WHERE status = ?`, Active).Scan(&v)
+	err = s.db.QueryRowContext(ctx, `SELECT MIN(next_poll_at) FROM watches WHERE status = ? AND (expires_at = 0 OR expires_at > ?)`, Active, ms(now)).Scan(&v)
 	return fromMS(v.Int64), v.Valid, err
 }
 
@@ -538,7 +542,7 @@ func (s *Store) RecordPoll(ctx context.Context, id string, started, after time.T
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE watches SET last_poll_at = ?, next_poll_at = MAX(next_poll_at, ?), hold_until = ?, last_error = ?
 			WHERE id = ? AND status = '`+Active+`' AND (expires_at = 0 OR expires_at > ?)`,
-			ms(started), ms(after), ms(after), truncate(errMsg), id, ms(commitAt)); err != nil {
+			ms(started), ms(after), ms(after), diagnostic.Truncate(errMsg), id, ms(commitAt)); err != nil {
 			return err
 		}
 		return s.releaseFolds(ctx, tx, commitAt)
@@ -554,9 +558,11 @@ type PollFailure struct {
 	Started   time.Time
 	ErrMsg    string
 	Permanent bool
-	// Threshold is the number of consecutive transient failures before emitting
-	// one kind:"error" wake. Non-positive disables threshold-based wakes.
-	Threshold int
+	// Threshold is how many transient failures in a row make an outage, and
+	// OutageAfter how long polls must have been failing, counted from the start of
+	// the first one. Either wakes, and 0 leaves it out.
+	Threshold   int
+	OutageAfter time.Duration
 	// Backoff computes the next-poll delay from the watch's interval and the
 	// incremented failure count. If nil, the next poll is not held back.
 	Backoff       func(interval time.Duration, failures int) time.Duration
@@ -571,7 +577,7 @@ type PollFailure struct {
 // poll back by Backoff once the error wake fires (until then it stays where
 // claiming this one put it, or where a fold nudged it since), and emits at most
 // one kind:"error" event and outbox wake per outage (on a permanent failure or
-// upon reaching Threshold consecutive failures). The error event carries the watch's last known snapshot state
+// once transient ones reach Threshold or OutageAfter). The error event carries the watch's last known snapshot state
 // when one exists. It samples s.now() inside the serialized write transaction
 // after BeginTx and is a no-op if the watch is no longer active or has already
 // reached expires_at. It reports whether an error wake was enqueued.
@@ -580,10 +586,10 @@ func (s *Store) RecordPollFailure(ctx context.Context, f PollFailure) (bool, err
 	err := s.tx(ctx, func(tx *sql.Tx) error {
 		commitAt := s.now()
 		var status string
-		var expiresMS, intervalMS int64
+		var expiresMS, intervalMS, since int64
 		var failures, errorWoken int
-		err := tx.QueryRowContext(ctx, `SELECT status, expires_at, interval_ms, consecutive_failures, error_woken FROM watches WHERE id = ?`, f.WatchID).
-			Scan(&status, &expiresMS, &intervalMS, &failures, &errorWoken)
+		err := tx.QueryRowContext(ctx, `SELECT status, expires_at, interval_ms, consecutive_failures, error_woken, failing_since FROM watches WHERE id = ?`, f.WatchID).
+			Scan(&status, &expiresMS, &intervalMS, &failures, &errorWoken, &since)
 		if errors.Is(err, sql.ErrNoRows) || (err == nil && status != Active) {
 			return nil
 		}
@@ -593,8 +599,11 @@ func (s *Store) RecordPollFailure(ctx context.Context, f PollFailure) (bool, err
 		if expiresMS > 0 && ms(commitAt) >= expiresMS {
 			return nil
 		}
-		failures++
-		triggered := f.Permanent || (f.Threshold > 0 && failures >= f.Threshold)
+		if failures++; failures == 1 {
+			since = ms(f.Started)
+		}
+		triggered := f.Permanent || (f.Threshold > 0 && failures >= f.Threshold) ||
+			(f.OutageAfter > 0 && commitAt.Sub(fromMS(since)) >= f.OutageAfter)
 		shouldWake := errorWoken == 0 && len(f.Targets) > 0 && triggered
 		// error_woken stores 0 before an outage triggers, or the failure count
 		// at which it triggered so exponential backoff starts at step 1 when
@@ -609,12 +618,12 @@ func (s *Store) RecordPollFailure(ctx context.Context, f PollFailure) (bool, err
 			step := max(1, failures-nextWoken+1)
 			after = commitAt.Add(f.Backoff(time.Duration(intervalMS)*time.Millisecond, step))
 		}
-		msg := truncate(f.ErrMsg)
+		msg := diagnostic.Truncate(f.ErrMsg)
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE watches
-			SET last_poll_at = ?, next_poll_at = MAX(next_poll_at, ?), hold_until = ?, last_error = ?, consecutive_failures = ?, error_woken = ?
+			SET last_poll_at = ?, next_poll_at = MAX(next_poll_at, ?), hold_until = ?, last_error = ?, consecutive_failures = ?, error_woken = ?, failing_since = ?
 			WHERE id = ?`,
-			ms(f.Started), ms(after), ms(after), msg, failures, nextWoken, f.WatchID); err != nil {
+			ms(f.Started), ms(after), ms(after), msg, failures, nextWoken, since, f.WatchID); err != nil {
 			return err
 		}
 		if shouldWake {
@@ -750,13 +759,4 @@ func RouteStream(route, subject string) string { return streamKey("route", route
 func streamKey(parts ...string) string {
 	b, _ := transition.Canonical(parts)
 	return string(b)
-}
-
-func truncate(s string) string {
-	const max = 2000
-	s = strings.ToValidUTF8(s, "?")
-	if len(s) <= max {
-		return s
-	}
-	return strings.ToValidUTF8(s[:max], "") + "..."
 }

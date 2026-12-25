@@ -5,6 +5,7 @@ package target
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -23,6 +24,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -31,6 +33,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/chhoumann/rouse/internal/diagnostic"
 	"github.com/chhoumann/rouse/internal/redact"
 	"github.com/chhoumann/rouse/internal/trace"
 	"github.com/chhoumann/rouse/internal/transition"
@@ -453,47 +456,95 @@ func execTarget(name string, cfg Config) (func(context.Context, []byte, Envelope
 		argv[i] = tmpl
 		errorArgv[i] = clone
 	}
-	render := func(env Envelope) ([]string, error) {
+	// render builds the arguments, with the summary cut to fit in room bytes.
+	render := func(env Envelope, room int) ([]string, error) {
 		lenientState := env.Kind == transition.Error || env.Kind == transition.Expired
 		if lenientState {
 			if err := validateArgs(name, argv, env.Args); err != nil {
 				return nil, err
 			}
 		}
-		args := make([]string, len(argv))
-		for i, tmpl := range argv {
+		renderArg := func(i int, env Envelope) (string, error) {
 			var b strings.Builder
+			var err error
 			if lenientState {
-				if err := errorArgv[i].Execute(&b, errorRenderEnvelope(env, tmpl.Tree.Root)); err != nil {
-					return nil, fmt.Errorf("command[%d]: %w", i, err)
-				}
-			} else if err := tmpl.Execute(&b, env); err != nil {
-				return nil, fmt.Errorf("command[%d]: %w", i, err)
+				err = errorArgv[i].Execute(&b, errorRenderEnvelope(env, argv[i].Tree.Root))
+			} else {
+				err = argv[i].Execute(&b, env)
 			}
-			args[i] = noNUL(b.String())
+			if err != nil {
+				return "", fmt.Errorf("command[%d]: %w", i, err)
+			}
+			return noNUL(b.String()), nil
+		}
+		args := make([]string, len(argv))
+		limit := maxArgString()
+		for i := range argv {
+			at := func(room int) (string, error) {
+				short := env
+				short.Summary = diagnostic.TruncateTo(env.Summary, room)
+				return renderArg(i, short)
+			}
+			arg, err := at(room)
+			if err != nil {
+				return nil, err
+			}
+			if len(arg) > limit {
+				// A template can repeat or escape the summary, so only rendering it
+				// tells how much of it fits. If none of it does, the OS says so.
+				room := sort.Search(min(room, limit), func(n int) bool {
+					arg, renderErr := at(n + 1)
+					err = cmp.Or(err, renderErr)
+					return len(arg) > limit
+				})
+				if err != nil {
+					return nil, err
+				}
+				if arg, err = at(room); err != nil {
+					return nil, err
+				}
+			}
+			args[i] = arg
 		}
 		return args, nil
 	}
-	deliver := func(ctx context.Context, payload []byte, env Envelope) error {
-		args, err := render(env)
+	run := func(ctx context.Context, payload []byte, env Envelope, room int, out *tailWriter) error {
+		args, err := render(env, room)
 		if err != nil {
 			return &PermanentError{Err: err} // The same wake renders the same way each time.
 		}
 		cmd := exec.CommandContext(ctx, args[0], args[1:]...)
 		// A tracestate rouse inherited belongs to another trace.
 		cmd.Env = slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, "TRACESTATE=") })
+		env.Summary = diagnostic.TruncateTo(env.Summary, room)
 		cmd.Env = append(cmd.Env, envVars(env)...)
 		if tp := hopOf(ctx).Trace.Traceparent(); tp != "" {
 			cmd.Env = append(cmd.Env, "TRACEPARENT="+tp)
 		}
-		var out tailWriter
 		// One line per wake, so a command that appends stdin to a file writes JSONL.
-		err = runCommand(cmd, append(payload[:len(payload):len(payload)], '\n'), &out)
+		return runCommand(cmd, append(payload[:len(payload):len(payload)], '\n'), out)
+	}
+	deliver := func(ctx context.Context, payload []byte, env Envelope) error {
+		var out tailWriter
+		// The OS refuses a command over one argument that is too long, or over all of
+		// them and the environment together. The summary is text for people, and
+		// whole on stdin, so it gives way until the command starts. How much that
+		// takes depends on the OS and its settings, so ask it.
+		room := len(env.Summary)
+		err := run(ctx, payload, env, room, &out)
+		for room = min(room, maxArgString()); errors.Is(err, syscall.E2BIG) && room > 0; {
+			room /= 2
+			err = run(ctx, payload, env, room, &out)
+		}
 		if err == nil {
 			return nil
 		}
-		room := MaxDiagnostic - len(args[0]) - len(err.Error()) - len(": : ")
-		failed := fmt.Errorf("%s: %w: %s", args[0], err, out.tail(room))
+		if _, ok := errors.AsType[*PermanentError](err); ok {
+			return err
+		}
+		program := cfg.Command[0]
+		left := diagnostic.Max - len(program) - len(err.Error()) - len(": : ")
+		failed := fmt.Errorf("%s: %w: %s", program, err, out.tail(left))
 		if errors.Is(err, syscall.E2BIG) {
 			return &PermanentError{Err: failed} // So are its arguments.
 		}
@@ -529,7 +580,7 @@ func envVars(env Envelope) []string {
 	for k, v := range env.Args {
 		vars = append(vars, "ROUSE_ARG_"+envName(k)+"="+v)
 	}
-	limit := maxEnvString()
+	limit := maxArgString()
 	fit := vars[:0]
 	for _, kv := range vars {
 		if kv, ok := fitEnv(noNUL(kv), limit); ok {
@@ -1394,7 +1445,7 @@ func sendWebhook(ctx context.Context, cfg webhookRequest, payload []byte, env En
 	if resp.StatusCode == http.StatusSwitchingProtocols {
 		// The body is now the bare connection. Reads of it outlast ctx, and it may
 		// never end, so only close it.
-		return errors.New(Truncate(fmt.Sprintf("%s %s: %s", method, shown, redact.Secrets(resp.Status, cfg.secrets...))))
+		return errors.New(diagnostic.Truncate(fmt.Sprintf("%s %s: %s", method, shown, redact.Secrets(resp.Status, cfg.secrets...))))
 	}
 	defer drain(resp.Body, cancel)
 	if resp.StatusCode/100 == 2 {
@@ -1403,7 +1454,7 @@ func sendWebhook(ctx context.Context, cfg webhookRequest, payload []byte, env En
 	if after, ok := parseRetryAfter(resp.Header.Get("Retry-After")); ok {
 		hop.RetryAfter = &after
 	}
-	err = errors.New(Truncate(fmt.Sprintf("%s %s: %s: %s", method, shown, redact.Secrets(resp.Status, cfg.secrets...), readErrorBody(resp.Body, cfg.secrets))))
+	err = errors.New(diagnostic.Truncate(fmt.Sprintf("%s %s: %s: %s", method, shown, redact.Secrets(resp.Status, cfg.secrets...), readErrorBody(resp.Body, cfg.secrets))))
 	if permanentStatus(resp.StatusCode, hop.RetryAfter != nil) {
 		return &PermanentError{Err: err}
 	}

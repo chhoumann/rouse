@@ -137,7 +137,7 @@ func TestWatchLifecycle(t *testing.T) {
 	if due, _ = s.ClaimDuePolls(ctx, t0); len(due) != 0 {
 		t.Fatal("a claimed poll was due again before its interval")
 	}
-	if at, ok, _ := s.NextPollAt(ctx); !ok || !at.Equal(t0.Add(time.Minute)) {
+	if at, ok, _ := s.NextPollAt(ctx, t0); !ok || !at.Equal(t0.Add(time.Minute)) {
 		t.Fatalf("next poll at %v %v", at, ok)
 	}
 
@@ -156,7 +156,7 @@ func TestWatchLifecycle(t *testing.T) {
 	if got, _ := s.Watch(ctx, "w1"); got.Status != Completed {
 		t.Fatalf("status = %s, want completed", got.Status)
 	}
-	if _, ok, _ := s.NextPollAt(ctx); ok {
+	if _, ok, _ := s.NextPollAt(ctx, t0); ok {
 		t.Fatal("a completed watch is still scheduled")
 	}
 

@@ -36,6 +36,23 @@ type RouteSpec struct {
 	Subject string `json:"subject"`
 	// Fields maps observation field names to dot paths in the item.
 	Fields map[string]string `json:"fields"`
+	// MaxBodyBytes bounds a delivery's body. Without it a route that GitHub
+	// delivers to takes what GitHub sends at most, and any other has no limit.
+	MaxBodyBytes *int64 `json:"max_body_bytes"`
+}
+
+// gitHubMaxBody is GitHub's documented cap on a webhook payload, 25 MB.
+const gitHubMaxBody = 25_000_000
+
+// maxBody is the most bytes to read of a delivery, or 0 for no limit.
+func (s RouteSpec) maxBody() int64 {
+	switch {
+	case s.MaxBodyBytes != nil:
+		return *s.MaxBodyBytes
+	case strings.EqualFold(s.DeliveryHeader, "X-GitHub-Delivery"):
+		return gitHubMaxBody
+	}
+	return 0
 }
 
 // Auth verifies a delivery.
@@ -99,6 +116,9 @@ func NewRoute(spec RouteSpec) (*Route, error) {
 	if spec.DeliveryHeader != "" && spec.DeliveryField != "" {
 		return nil, errors.New("set delivery_header or delivery_field, not both")
 	}
+	if spec.MaxBodyBytes != nil && *spec.MaxBodyBytes < 1 {
+		return nil, fmt.Errorf("max_body_bytes: want a positive number, got %d", *spec.MaxBodyBytes)
+	}
 	if spec.Subject == "" {
 		return nil, errors.New("subject is required")
 	}
@@ -124,14 +144,18 @@ func NewRoute(spec RouteSpec) (*Route, error) {
 // Open reports whether the route accepts deliveries without credentials.
 func (r *Route) Open() bool { return r.spec.Auth.Type == "none" }
 
-// ParseRequest authenticates req, reads and verifies its JSON body up to
-// MaxBody, and extracts its delivery ID and matched items. Header-based
-// credentials (bearer, header) are checked before the body is read.
+// ParseRequest authenticates req, reads and verifies its JSON body, and extracts
+// its delivery ID and matched items. What the headers alone can prove wrong is
+// refused before the body is read.
 func (r *Route) ParseRequest(w http.ResponseWriter, req *http.Request) (Delivery, error) {
 	if err := r.authorize(req.Header); err != nil {
 		return Delivery{}, err
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, req.Body, MaxBody))
+	reader := req.Body
+	if limit := r.spec.maxBody(); limit > 0 {
+		reader = http.MaxBytesReader(w, reader, limit)
+	}
+	body, err := io.ReadAll(reader)
 	if err != nil {
 		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			return Delivery{}, fmt.Errorf("%w: %w", ErrPayloadTooLarge, err)
@@ -153,13 +177,16 @@ func (r *Route) ParseRequest(w http.ResponseWriter, req *http.Request) (Delivery
 }
 
 // authorize checks credentials sent in headers (bearer, header) in constant
-// time, so a bad one is refused before the body is read. A route without
+// time, and that an hmac-sha256 signature is there to check the body against, so
+// a bad one is refused before the body is read. A route without
 // credentials relies on loopback to keep strangers out, but any web page can
 // make the user's browser post there. Browsers send Origin with every POST and
 // webhook senders do not.
 func (r *Route) authorize(h http.Header) error {
 	ok := true
 	switch r.spec.Auth.Type {
+	case "hmac-sha256":
+		_, ok = r.signature(h)
 	case "bearer":
 		got, found := strings.CutPrefix(h.Get("Authorization"), "Bearer ")
 		ok = found && subtle.ConstantTimeCompare([]byte(got), r.secret) == 1
@@ -174,16 +201,23 @@ func (r *Route) authorize(h http.Header) error {
 	return nil
 }
 
+// signature is the hmac-sha256 signature in h. ok is false if there is none or it
+// cannot be one.
+func (r *Route) signature(h http.Header) (sig []byte, ok bool) {
+	got, found := strings.CutPrefix(h.Get(r.spec.Auth.Header), r.spec.Auth.Prefix)
+	sig, err := hex.DecodeString(got)
+	return sig, found && err == nil && len(sig) == sha256.Size
+}
+
 // verify checks an hmac-sha256 signature over body in constant time.
 func (r *Route) verify(h http.Header, body []byte) error {
 	if r.spec.Auth.Type != "hmac-sha256" {
 		return nil
 	}
-	got, found := strings.CutPrefix(h.Get(r.spec.Auth.Header), r.spec.Auth.Prefix)
-	sig, err := hex.DecodeString(got)
+	sig, ok := r.signature(h)
 	mac := hmac.New(sha256.New, r.secret)
 	mac.Write(body)
-	if !found || err != nil || !hmac.Equal(sig, mac.Sum(nil)) {
+	if !ok || !hmac.Equal(sig, mac.Sum(nil)) {
 		return ErrUnauthorized
 	}
 	return nil

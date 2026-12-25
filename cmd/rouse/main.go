@@ -33,8 +33,8 @@ Usage:
   rouse status | routes [--json]
   rouse unwatch <id> [--if-exists] [--json]
   rouse unwatch --ref <key> [--json]
-  rouse events [--subject <subject>] [--limit N] [--json]
-  rouse outbox [list] [--status S] [--limit N] [--json]
+  rouse events [--subject <subject>] [--limit N | --all] [--before <id>] [--after <id>] [--json]
+  rouse outbox [list] [--status S] [--limit N | --all] [--before <id>] [--after <id>] [--json]
   rouse outbox retry <id> [--json]
   rouse version | help
 
@@ -45,7 +45,7 @@ Watch options:
   --ttl <duration>                auto-expire watch after duration (mutually exclusive with --expires-at)
   --expires-at <RFC3339>          auto-expire watch at timestamp (mutually exclusive with --ttl)
   --interval 60s                  poll interval
-  --max-noisy-wakes 3             noisy-only wakes allowed between substantive changes
+  --max-noisy-wakes N             noisy-only wakes allowed between substantive changes (default no limit)
   --noisy f1,f2                   fields whose changes are noisy (replaces default, "" for none)
   --quiet f1,f2                   fields whose changes never wake alone (replaces default, "" for none)
   --ignore f.path~re              drop items of list field f, or entries of map field f, whose path
@@ -65,6 +65,8 @@ Watch options:
   --webhook-body <json>           custom JSON callback body (supports {{delivery_id}}, {{event_id}},
                                   {{watch_id}}, {{ref}}, {{subject}}, {{kind}}, {{summary}}, {{at}})
   --webhook-expire-body <json>    custom JSON callback body used on kind:"expired"
+  --outage-after 5                poll failures in a row, or how long they go on (10m), before one error wake
+  --poll-backoff-max 1h           longest wait between polls during an outage
   --no-verify                     skip the initial poll and register immediately
   --json                          print the API response as JSON
 
@@ -178,6 +180,8 @@ func serve(args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// The first signal starts a graceful shutdown. A second one ends it at once.
+	context.AfterFunc(ctx, stop)
 	return d.Serve(ctx)
 }
 

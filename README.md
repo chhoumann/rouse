@@ -47,7 +47,7 @@ With rouse, the agent registers a watch and ends its turn. The daemon does the p
 Every field has a class, and the class decides who gets woken. For a pull request:
 
 - **Substantive** fields always wake: `checks_state`, `head_sha`, `mergeable_state`, `reviews`, `state`.
-- **Noisy** fields wake at most 3 times between substantive changes: `comments`.
+- **Noisy** fields wake too, and `--max-noisy-wakes` can cap how often between substantive changes: `comments`.
 - **Quiet** fields never wake alone. They ride along with the next wake: `checks`.
 
 You can move any field with `--noisy` and `--quiet`, and drop a bot or a broken check with `--ignore`.

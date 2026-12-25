@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chhoumann/rouse/internal/diagnostic"
 	"github.com/chhoumann/rouse/internal/store"
 	"github.com/chhoumann/rouse/internal/target"
 	"github.com/chhoumann/rouse/internal/transition"
@@ -276,7 +277,7 @@ func TestStoredErrorKeepsTheStartOfALongBody(t *testing.T) {
 	r.enqueue("s", 1, "")
 	r.attempt()
 	got := r.row(0).LastError
-	if !strings.Contains(got, ": 500 Internal Server Error: disk quota exceeded xxx") || !strings.HasSuffix(got, "x... [truncated]") || len(got) > target.MaxDiagnostic {
+	if !strings.Contains(got, ": 500 Internal Server Error: disk quota exceeded xxx") || !strings.HasSuffix(got, "x... [truncated]") || len(got) > diagnostic.Max {
 		t.Fatalf("stored %d bytes: %.100q ... %q", len(got), got, got[max(len(got)-30, 0):])
 	}
 }

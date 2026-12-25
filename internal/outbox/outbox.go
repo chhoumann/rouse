@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/chhoumann/rouse/internal/diagnostic"
 	"github.com/chhoumann/rouse/internal/store"
 	"github.com/chhoumann/rouse/internal/target"
 	"github.com/chhoumann/rouse/internal/trace"
@@ -364,7 +365,7 @@ func (w *Worker) deliver(ctx context.Context, claim *store.Claim) error {
 		if hop.HTTPStatus != 0 {
 			attrs = append(attrs, "http_status", hop.HTTPStatus)
 		}
-		msg := target.Truncate(err.Error())
+		msg := diagnostic.Truncate(err.Error())
 		w.log().Log(ctx, level, "delivery failed", append(attrs, "err", msg)...)
 		recordErr := w.record(ctx, func(ctx context.Context) error {
 			return w.Store.Failed(ctx, claim, retryAt, maxAttempts, queuedBefore, msg)
@@ -381,13 +382,13 @@ func (w *Worker) deliver(ctx context.Context, claim *store.Claim) error {
 	})
 }
 
-// record commits the outcome of a claim, past cancellation of ctx. Claimed
-// rows block their stream until it lands, so a write the database refuses (a
-// full disk, a lock another process holds) is retried until shutdown, after
-// which the next start returns the rows to pending.
+// record commits the outcome of a claim, also when ctx has ended. Claimed rows
+// block their stream until it lands, so a write the database refuses, as on a
+// full disk, is retried until shutdown, after which the next start returns the
+// rows to pending.
 func (w *Worker) record(ctx context.Context, write func(context.Context) error) error {
 	for attempt := 1; ; attempt++ {
-		err := write(context.WithoutCancel(ctx))
+		err := write(ctx)
 		if err == nil || ctx.Err() != nil {
 			return err
 		}
@@ -425,6 +426,11 @@ func (w *Worker) backoff(policy target.Delivery, attempt int) time.Duration {
 	if policy.BackoffBase > 0 && policy.BackoffMax == 0 {
 		limit = max(limit, base)
 	}
+	return Backoff(base, limit, attempt)
+}
+
+// Backoff is the wait after the nth failure in a row.
+func Backoff(base, limit time.Duration, attempt int) time.Duration {
 	d := min(base, limit)
 	for i := 1; i < attempt && d < limit; i++ {
 		if d > limit/2 {

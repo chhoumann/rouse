@@ -20,7 +20,7 @@ func TestParseRetention(t *testing.T) {
 		raw  string
 		want time.Duration
 	}{
-		{"", 30 * 24 * time.Hour},
+		{"", 0},
 		{"30d", 30 * 24 * time.Hour},
 		{"7d", 7 * 24 * time.Hour},
 		{"720h", 720 * time.Hour},
@@ -54,7 +54,7 @@ func TestLoadConfigRetentionValues(t *testing.T) {
 		want    time.Duration
 		wantErr bool
 	}{
-		{name: "omitted defaults to 30d", yaml: "dedupe_ttl: 24h\n", want: 30 * 24 * time.Hour},
+		{name: "omitted keeps history", yaml: "dedupe_ttl: 24h\n", want: 0},
 		{name: "unquoted zero disables", yaml: "retention: 0\n", want: 0},
 		{name: "off disables", yaml: "retention: off\n", want: 0},
 		{name: "0s disables", yaml: "retention: 0s\n", want: 0},

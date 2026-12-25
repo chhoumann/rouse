@@ -9,6 +9,8 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+
+	"github.com/chhoumann/rouse/internal/diagnostic"
 )
 
 // Unicode lowercases İ (U+0130) to a plain "i", but IDNA, which picks the host
@@ -158,11 +160,11 @@ func TestWebhookErrorNeverQuotesPartOfASecret(t *testing.T) {
 	for name, reply := range map[string]func(http.ResponseWriter){
 		"across the end of the excerpt": func(w http.ResponseWriter) {
 			w.WriteHeader(http.StatusUnauthorized)
-			io.WriteString(w, strings.Repeat("x", MaxDiagnostic-20)+secret+strings.Repeat("y", 100<<10))
+			io.WriteString(w, strings.Repeat("x", diagnostic.Max-20)+secret+strings.Repeat("y", 100<<10))
 		},
 		"across the end of what is read": func(w http.ResponseWriter) {
 			w.WriteHeader(http.StatusUnauthorized)
-			io.WriteString(w, strings.Repeat("x", MaxDiagnostic+len(secret)-20)+secret)
+			io.WriteString(w, strings.Repeat("x", diagnostic.Max+len(secret)-20)+secret)
 		},
 		"across the end of what is read, after redaction shrank it": func(w http.ResponseWriter) {
 			w.WriteHeader(http.StatusUnauthorized)
@@ -216,7 +218,7 @@ func TestInvalidSecretRefIsNotQuoted(t *testing.T) {
 // the read may not split one.
 func TestReadErrorBodyDropsASplitURL(t *testing.T) {
 	const cred = "ghp_0123456789abcdefghij"
-	for pad := MaxDiagnostic - 60; pad < MaxDiagnostic+30; pad++ {
+	for pad := diagnostic.Max - 60; pad < diagnostic.Max+30; pad++ {
 		got := readErrorBody(strings.NewReader(strings.Repeat("x", pad)+" https://"+cred+":pw@git.example.com/a "+strings.Repeat("y", 9000)), []string{"some-secret-of-30-bytes-length"})
 		if strings.Contains(got, cred[:8]) {
 			t.Fatalf("a URL that starts after %d bytes shows its credentials: %q", pad, got[len(got)-80:])
@@ -229,7 +231,7 @@ func TestReadErrorBodyDropsASplitURL(t *testing.T) {
 func TestReadErrorBodyWithNestedSecrets(t *testing.T) {
 	const inner = "abcdefghijkl"
 	const outer = "OUTERHEAD-" + inner + "-OUTERTAIL"
-	for pad := MaxDiagnostic - 80; pad < MaxDiagnostic+80; pad++ {
+	for pad := diagnostic.Max - 80; pad < diagnostic.Max+80; pad++ {
 		got := readErrorBody(strings.NewReader(strings.Repeat("x", pad)+outer+outer+strings.Repeat("y", 9000)), []string{inner, outer})
 		if strings.Contains(got, "OUTER") || strings.Contains(got, "abcd") {
 			t.Fatalf("after %d bytes: %q", pad, got[len(got)-80:])

@@ -10,6 +10,8 @@ A row that dies of its `retry_deadline` is a `Fail` to `dead`, and this model le
 
 The trace columns on events and folds, and the `fold_traces` table, are outside both models. No step reads them to decide anything.
 
+`MaxNoisy` is `max_noisy_wakes`. A watch without one has no cap, which a `MaxNoisy` that a behavior cannot reach stands in for, as in `TestSpockUncappedNoisyWakes`.
+
 Quiet fields are outside the model. They never wake and never touch the budget, like a noisy change past the budget. The subject completes when its substantive part is in `Terminal` or its noisy part is in `TerminalNoisy`. The second stands in for an `auto_complete` that reads a quiet or noisy field, so a change that would not wake on its own can complete the subject, and must still wake.
 
 Checked properties:

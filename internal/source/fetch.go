@@ -18,12 +18,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/chhoumann/rouse/internal/diagnostic"
 	"github.com/chhoumann/rouse/internal/redact"
 )
-
-// MaxBody bounds a polled response and a webhook payload: 25 MiB, GitHub's
-// documented webhook payload cap.
-const MaxBody = 25 << 20
 
 // Cache holds one subject's ephemeral HTTP conditional-GET validators and
 // bodies by URL. A poll works on the cache Next returns (safe for concurrent
@@ -158,6 +155,8 @@ func (e *StatusError) Error() string {
 type Fetcher struct {
 	Client *http.Client
 	Now    func() time.Time
+	// MaxBody bounds a response's body in bytes. 0 means no limit.
+	MaxBody int64
 }
 
 // NewFetcher returns a Fetcher whose client follows redirects only within
@@ -300,15 +299,15 @@ func (f *Fetcher) fetch(ctx context.Context, cache *Cache, url string, header ht
 		cache.store(url, prev)
 		return response{body: prev.body, fresh: prev.unreported, notModified: true, link: prev.link, header: resp.Header}, nil
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxBody+1))
+	body, err := readBody(resp.Body, f.MaxBody)
+	if tooLarge, ok := errors.AsType[*http.MaxBytesError](err); ok {
+		return response{}, fmt.Errorf("GET %s: body exceeds %d bytes", shown, tooLarge.Limit)
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			err = context.Cause(ctx)
 		}
 		return response{}, fmt.Errorf("GET %s: %w", shown, redactErr(err, url, header))
-	}
-	if len(body) > MaxBody {
-		return response{}, fmt.Errorf("GET %s: body exceeds %d bytes", shown, MaxBody)
 	}
 	if until, limited := f.rateLimit(resp, body); limited {
 		return response{}, &RateLimitError{Until: until}
@@ -319,6 +318,14 @@ func (f *Fetcher) fetch(ctx context.Context, cache *Cache, url string, header ht
 	link := strings.Join(resp.Header.Values("Link"), ", ")
 	cache.store(url, entry{etag: resp.Header.Get("ETag"), lastModified: resp.Header.Get("Last-Modified"), link: link, body: body, unreported: true})
 	return response{body: body, fresh: true, link: link, header: resp.Header}, nil
+}
+
+// readBody reads a whole body of at most limit bytes, or of any size if limit is 0.
+func readBody(r io.Reader, limit int64) ([]byte, error) {
+	if limit > 0 {
+		r = http.MaxBytesReader(nil, io.NopCloser(r), limit)
+	}
+	return io.ReadAll(r)
 }
 
 func unwrapURL(err error) error {
@@ -350,7 +357,7 @@ func redactErr(err error, url string, header http.Header) error {
 func excerpt(body []byte, url string, header http.Header) string {
 	secrets := append(redact.URLSecrets(url), redact.HeaderSecrets(header)...)
 	s := redact.Secrets(strings.TrimSpace(string(body)), secrets...)
-	return strings.TrimSpace(s[:min(len(s), 200)])
+	return diagnostic.Truncate(s)
 }
 
 // maxUnix is the last second of the year 9999, the last a JSON timestamp or an

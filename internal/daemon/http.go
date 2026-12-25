@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 
@@ -38,12 +40,87 @@ func (d *Daemon) handler(tcp bool) http.Handler {
 	apiMux.HandleFunc("POST /api/v1/outbox/{id}/retry", d.apiRetry)
 	apiMux.HandleFunc("GET /api/v1/status", d.apiStatus)
 
-	var apiHandler http.Handler = apiMux
+	apiHandler := pacedBody(apiMux)
 	if tcp {
-		apiHandler = d.requireToken(apiMux)
+		apiHandler = d.requireToken(apiHandler)
 	}
 	mux.Handle("/api/", d.traced(apiHandler))
-	return mux
+	return paced(mux)
+}
+
+const (
+	// headerTimeout is how long a request's header may take to arrive, and a body
+	// that nobody has vouched for yet. A connection may idle as long. No
+	// credentials are needed to open one.
+	headerTimeout = 10 * time.Second
+	// stallTimeout is how long a client may take over the next piece of a body or
+	// a response before it counts as gone. How long all of it takes, and the work
+	// in between, is up to the request's context.
+	stallTimeout = 30 * time.Second
+	// stallPiece is how much of a response one stallTimeout is for.
+	stallPiece = 32 << 10
+)
+
+// paced gives a client stallTimeout for each piece of the response, and
+// headerTimeout for a body, until the handler sets a deadline that suits it.
+func paced(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rc := http.NewResponseController(w)
+		rc.SetWriteDeadline(time.Time{}) // The last one was for the request before.
+		if r.Body != http.NoBody {
+			rc.SetReadDeadline(time.Now().Add(headerTimeout))
+		}
+		next.ServeHTTP(&pacedWriter{w, rc}, r)
+	})
+}
+
+type pacedWriter struct {
+	http.ResponseWriter
+	rc *http.ResponseController
+}
+
+func (w *pacedWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *pacedWriter) WriteHeader(code int) {
+	w.rc.SetWriteDeadline(time.Now().Add(stallTimeout))
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *pacedWriter) Write(p []byte) (n int, err error) {
+	for piece := range slices.Chunk(p, stallPiece) {
+		w.rc.SetWriteDeadline(time.Now().Add(stallTimeout))
+		m, err := w.ResponseWriter.Write(piece)
+		n += m
+		if err != nil {
+			return n, err
+		}
+	}
+	return n, nil
+}
+
+// pacedBody gives a client stallTimeout for each piece of the body.
+func pacedBody(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body != http.NoBody {
+			r.Body = &pacedReader{r.Body, http.NewResponseController(w)}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+type pacedReader struct {
+	io.ReadCloser
+	rc *http.ResponseController
+}
+
+func (r *pacedReader) Read(p []byte) (int, error) {
+	r.rc.SetReadDeadline(time.Now().Add(stallTimeout))
+	n, err := r.ReadCloser.Read(p)
+	if err == io.EOF {
+		// The server now reads on to learn whether the client leaves.
+		r.rc.SetReadDeadline(time.Time{})
+	}
+	return n, err
 }
 
 // ingress is the span of a request that may queue wakes.
@@ -149,11 +226,11 @@ func (w *statusWriter) Unwrap() http.ResponseWriter {
 // http.ResponseController it does not look for it through Unwrap.
 func serverWriter(w http.ResponseWriter) http.ResponseWriter {
 	for {
-		sw, ok := w.(*statusWriter)
+		wrapped, ok := w.(interface{ Unwrap() http.ResponseWriter })
 		if !ok {
 			return w
 		}
-		w = sw.ResponseWriter
+		w = wrapped.Unwrap()
 	}
 }
 
@@ -163,6 +240,8 @@ func (d *Daemon) hook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, errors.New("no such route"))
 		return
 	}
+	rc := http.NewResponseController(w)
+	rc.SetReadDeadline(time.Now().Add(d.hookReadTimeout))
 	del, err := rt.route.ParseRequest(serverWriter(w), r)
 	if err != nil {
 		code := http.StatusBadRequest
@@ -177,6 +256,7 @@ func (d *Daemon) hook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, code, err)
 		return
 	}
+	rc.SetReadDeadline(time.Time{}) // It is for the body, not for the work below.
 
 	in := ingressOf(r.Context())
 	now := d.now()
@@ -225,16 +305,6 @@ func (d *Daemon) routeUpdate(name, subject string, obs transition.Observation, a
 	}
 }
 
-const (
-	maxAPIBody = 1 << 20
-	maxLimit   = 1000
-)
-
-// writeTimeout bounds how long a response may take to write. The rouse client
-// gives up on a request after 30 seconds, so a response still being written
-// after that has no reader.
-const writeTimeout = 30 * time.Second
-
 func (d *Daemon) apiAddWatch(w http.ResponseWriter, r *http.Request) {
 	noVerify, err := boolParam(r, "no_verify")
 	if err != nil {
@@ -242,10 +312,21 @@ func (d *Daemon) apiAddWatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var spec api.WatchSpec
-	r.Body = http.MaxBytesReader(serverWriter(w), r.Body, maxAPIBody)
+	if limit := d.cfg.MaxBodyBytes; limit != nil {
+		r.Body = http.MaxBytesReader(serverWriter(w), r.Body, *limit)
+	}
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&spec); err != nil {
+	err = dec.Decode(&spec)
+	if err == nil {
+		// The limit is for all of the body, so read it to its end.
+		if _, err = dec.Token(); err == nil {
+			err = errors.New("the body holds more than one JSON value")
+		} else if err == io.EOF {
+			err = nil
+		}
+	}
+	if err != nil {
 		code := http.StatusBadRequest
 		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			code = http.StatusRequestEntityTooLarge
@@ -267,13 +348,7 @@ func (d *Daemon) apiAddWatch(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	// The server's write deadline runs from the request, and once past it cannot
-	// be extended. Verifying polls the source, which may take longer, so the
-	// deadline waits until there is a response to write.
-	rc := http.NewResponseController(w)
-	rc.SetWriteDeadline(time.Time{})
 	watch, err := d.addWatch(r.Context(), spec, prepared, noVerify)
-	rc.SetWriteDeadline(time.Now().Add(writeTimeout))
 	if err != nil {
 		var ve *verifyError
 		if errors.As(err, &ve) {
@@ -363,12 +438,12 @@ func (d *Daemon) apiDeleteWatchesByRef(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *Daemon) apiEvents(w http.ResponseWriter, r *http.Request) {
-	limit, err := limitParam(r, 20)
+	page, err := pageParam(r, defaultEvents)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	events, err := d.store.Events(r.Context(), r.URL.Query().Get("subject"), limit)
+	events, more, err := d.store.EventsPage(r.Context(), r.URL.Query().Get("subject"), page)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -377,6 +452,9 @@ func (d *Daemon) apiEvents(w http.ResponseWriter, r *http.Request) {
 	for _, e := range events {
 		out = append(out, api.Event{ID: e.ID, Subject: e.Subject, WatchID: e.WatchID, Ref: e.WatchRef, Route: e.Route, Kind: e.Kind,
 			Summary: e.Summary, Transition: e.Transition, CreatedAt: e.CreatedAt})
+	}
+	if more {
+		setNext(w, page, out[len(out)-1].ID)
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -400,7 +478,7 @@ func (d *Daemon) apiRoutes(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *Daemon) apiOutbox(w http.ResponseWriter, r *http.Request) {
-	limit, err := limitParam(r, 50)
+	page, err := pageParam(r, defaultOutbox)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
@@ -413,7 +491,7 @@ func (d *Daemon) apiOutbox(w http.ResponseWriter, r *http.Request) {
 			status, store.Pending, store.Delivering, store.Delivered, store.Dead))
 		return
 	}
-	rows, err := d.store.Outbox(r.Context(), status, limit)
+	rows, more, err := d.store.OutboxPage(r.Context(), status, page)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -423,6 +501,9 @@ func (d *Daemon) apiOutbox(w http.ResponseWriter, r *http.Request) {
 		out = append(out, api.OutboxRow{ID: o.ID, EventID: o.EventID, Subject: o.Subject, Target: o.Target, Status: o.Status,
 			Attempts: o.Attempts, NextAttemptAt: o.NextAttemptAt, LastError: o.LastError, Summary: o.Summary,
 			CreatedAt: o.CreatedAt, DeliveredAt: o.DeliveredAt})
+	}
+	if more {
+		setNext(w, page, out[len(out)-1].ID)
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -496,16 +577,50 @@ func boolParam(r *http.Request, name string) (bool, error) {
 	return v, nil
 }
 
-func limitParam(r *http.Request, fallback int) (int, error) {
-	s := r.URL.Query().Get("limit")
-	if s == "" {
-		return fallback, nil
+// Rows in a page whose request names no limit. The response says when there are
+// more.
+const (
+	defaultEvents = 20
+	defaultOutbox = 50
+)
+
+// pageParam reads limit, before_id and after_id. A limit of 0 asks for every row.
+func pageParam(r *http.Request, limit int) (store.Page, error) {
+	q := r.URL.Query()
+	page := store.Page{Limit: limit}
+	if q.Has("limit") && q.Get("limit") != "" {
+		n, err := strconv.Atoi(q.Get("limit"))
+		if err != nil || n < 0 {
+			return page, errors.New("limit must be a positive integer, or 0 for no limit")
+		}
+		page.Limit = n
 	}
-	n, err := strconv.Atoi(s)
-	if err != nil || n < 1 {
-		return 0, errors.New("limit must be a positive integer")
+	if q.Has("before_id") {
+		id, err := strconv.ParseInt(q.Get("before_id"), 10, 64)
+		if err != nil || id < 1 {
+			return page, errors.New("before_id must be a positive integer")
+		}
+		page.Before = id
 	}
-	return min(n, maxLimit), nil
+	if q.Has("after_id") {
+		id, err := strconv.ParseInt(q.Get("after_id"), 10, 64)
+		if err != nil || id < 0 {
+			return page, errors.New("after_id must be a non-negative integer")
+		}
+		page.After = &id
+	}
+	return page, nil
+}
+
+// setNext says that page left rows out after the one with the ID last. It goes in
+// headers, since the body is an array that clients already read.
+func setNext(w http.ResponseWriter, page store.Page, last int64) {
+	name := api.HeaderNextBeforeID
+	if page.After != nil {
+		name = api.HeaderNextAfterID
+	}
+	w.Header().Set(api.HeaderHasMore, "true")
+	w.Header().Set(name, strconv.FormatInt(last, 10))
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

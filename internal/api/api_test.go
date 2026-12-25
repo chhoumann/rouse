@@ -155,9 +155,9 @@ func TestResolveDefaultsAndValidation(t *testing.T) {
 		if err != nil || tr != nil {
 			t.Fatalf("baseline: tr=%+v err=%v, want silent baseline", tr, err)
 		}
-		// DefaultMaxNoisyWakes (3) noisy wakes allowed before capping.
+		// Nothing caps noisy wakes unless a layer does.
 		wakes := 0
-		for i := 1; i <= DefaultMaxNoisyWakes+2; i++ {
+		for i := 1; i <= 10; i++ {
 			snap, tr, err = transition.Evaluate(snap, transition.Observation{"n": i}, p, t0)
 			if err != nil {
 				t.Fatal(err)
@@ -166,8 +166,8 @@ func TestResolveDefaultsAndValidation(t *testing.T) {
 				wakes++
 			}
 		}
-		if wakes != DefaultMaxNoisyWakes {
-			t.Fatalf("noisy wakes = %d, want DefaultMaxNoisyWakes (%d)", wakes, DefaultMaxNoisyWakes)
+		if wakes != 10 {
+			t.Fatalf("%d of 10 noisy changes woke", wakes)
 		}
 	})
 

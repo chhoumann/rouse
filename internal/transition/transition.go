@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"sync"
 	"time"
@@ -69,8 +70,9 @@ type PolicyConfig struct {
 	Ignore []Filter
 	// EmitInitial wakes on the first observation instead of silently taking a baseline.
 	EmitInitial bool
-	// MaxNoisyWakes caps noisy-only wakes between substantive changes.
-	MaxNoisyWakes int
+	// MaxNoisyWakes caps noisy-only wakes between substantive changes. Nil means
+	// no cap, and 0 that a noisy change never wakes.
+	MaxNoisyWakes *int
 	// Cooldown is the minimum gap between noisy wakes.
 	Cooldown time.Duration
 	// EmitWhen, when set, must hold for a change to wake.
@@ -92,7 +94,7 @@ type Policy struct {
 	quiet         []string
 	ignore        []compiledFilter
 	emitInitial   bool
-	maxNoisyWakes int
+	maxNoisyWakes int // math.MaxInt without a cap
 	cooldown      time.Duration
 	emitWhen      Matcher
 	suppressWhen  Matcher
@@ -113,8 +115,11 @@ type compiledFilter struct {
 
 // Compile validates cfg and compiles all regular expressions eagerly.
 func Compile(cfg PolicyConfig) (Policy, error) {
-	if cfg.MaxNoisyWakes < 0 {
-		return Policy{}, fmt.Errorf("max_noisy_wakes must be >= 0, got %d", cfg.MaxNoisyWakes)
+	maxNoisyWakes := math.MaxInt
+	if cfg.MaxNoisyWakes != nil {
+		if maxNoisyWakes = *cfg.MaxNoisyWakes; maxNoisyWakes < 0 {
+			return Policy{}, fmt.Errorf("max_noisy_wakes must be >= 0, got %d", maxNoisyWakes)
+		}
 	}
 	if cfg.Cooldown < 0 {
 		return Policy{}, fmt.Errorf("cooldown must be >= 0, got %s", cfg.Cooldown)
@@ -153,7 +158,7 @@ func Compile(cfg PolicyConfig) (Policy, error) {
 		quiet:         slices.Clone(cfg.Quiet),
 		ignore:        ignore,
 		emitInitial:   cfg.EmitInitial,
-		maxNoisyWakes: cfg.MaxNoisyWakes,
+		maxNoisyWakes: maxNoisyWakes,
 		cooldown:      cfg.Cooldown,
 		emitWhen:      emitWhen,
 		suppressWhen:  suppressWhen,

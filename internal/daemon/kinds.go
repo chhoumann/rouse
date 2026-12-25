@@ -282,7 +282,7 @@ func (k httpJSONKind) Subject(spec api.WatchSpec) (string, error) {
 			return "", errors.New(`http.json field name "prev" is reserved`)
 		}
 	}
-	return "http.json:" + redact.URL(spec.Ref), nil
+	return "http.json:" + redact.Endpoint(spec.Ref), nil
 }
 
 func (k httpJSONKind) Poll(ctx context.Context, cache *source.Cache, _ json.RawMessage, spec api.WatchSpec, _ transition.Policy) (transition.Observation, json.RawMessage, bool, error) {

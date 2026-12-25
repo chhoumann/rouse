@@ -200,7 +200,7 @@ func startIn(t *testing.T, dir, cfgYAML string, opts Options) *harness {
 	done := make(chan error, 1)
 	go func() { done <- d.Serve(ctx) }()
 	stop := sync.OnceFunc(func() {
-		// Shutdown waits 5 seconds for a connection that was dialed but never used.
+		// The server waits 5 seconds for a connection that was dialed but never used.
 		http.DefaultClient.CloseIdleConnections()
 		cancel()
 		if err := <-done; err != nil {
@@ -665,7 +665,7 @@ func TestAPIWatchMasksHTTPJSONCredentials(t *testing.T) {
 		t.Fatalf("GET /api/v1/watches/{id}: status %d body %s", code, getBody)
 	}
 
-	leaks := []string{"user:pass", "user@", "pass", "topsecret", "mode=fast", "hunter2", "secret123"}
+	leaks := []string{"user:pass", "user@", "pass", "topsecret", "hunter2", "secret123"}
 	for name, payload := range map[string][]byte{
 		"POST /api/v1/watches":       postBody,
 		"POST /api/v1/watches basic": basicPostBody,
@@ -681,12 +681,11 @@ func TestAPIWatchMasksHTTPJSONCredentials(t *testing.T) {
 
 	checkWatch := func(label string, w api.Watch) {
 		t.Helper()
-		wantRef := srv.URL + "/path?redacted"
-		if w.Spec.Ref != wantRef {
+		if wantRef := srv.URL + "/path?sig=[redacted]&mode=fast"; w.Spec.Ref != wantRef {
 			t.Errorf("%s: spec.ref = %q, want %q", label, w.Spec.Ref, wantRef)
 		}
-		if w.Subject != "http.json:"+wantRef {
-			t.Errorf("%s: subject = %q, want %q", label, w.Subject, "http.json:"+wantRef)
+		if want := "http.json:" + srv.URL + "/path?redacted"; w.Subject != want {
+			t.Errorf("%s: subject = %q, want %q", label, w.Subject, want)
 		}
 		if len(w.Spec.Headers) != 2 || w.Spec.Headers["Authorization"] != "[redacted]" || w.Spec.Headers["X-Api-Key"] != "[redacted]" {
 			t.Errorf("%s: spec.headers = %v, want Authorization and X-Api-Key masked to [redacted]", label, w.Spec.Headers)
@@ -768,7 +767,7 @@ watches:
 			t.Fatalf("GET /api/v1/watches = %+v, want single cfg-http watch", ws)
 		}
 		w := ws[0]
-		if wantRef := srv.URL + "/status?redacted"; w.Spec.Ref != wantRef {
+		if wantRef := srv.URL + "/status?token=[redacted]"; w.Spec.Ref != wantRef {
 			t.Fatalf("spec.ref = %q, want %q", w.Spec.Ref, wantRef)
 		}
 		if len(w.Spec.Headers) != 1 || w.Spec.Headers["Authorization"] != "[redacted]" {
@@ -1751,7 +1750,7 @@ func TestRepoCommentsAndReviewsSpendTheNoisyBudget(t *testing.T) {
 	gh.SetIssue("acme/app#1", func(i *fakegithub.Issue) { i.Title = "crash" })
 	gh.SetPR("acme/app#2", func(p *fakegithub.PR) { p.Title, p.HeadSHA = "fix", "a1" })
 	h := startGitHub(t, gh)
-	w := h.watch(api.WatchSpec{Kind: "github.repo", Ref: "acme/app", Target: "a", Interval: "20ms"})
+	w := h.watch(api.WatchSpec{Kind: "github.repo", Ref: "acme/app", Target: "a", Interval: "20ms", Policy: api.PolicySpec{MaxNoisyWakes: new(3)}})
 	h.polled(w.ID)
 
 	for i := range int64(4) {
@@ -2210,7 +2209,7 @@ func TestRepoCommentSummaryNamesTargetAndAuthorWithPRUpdateAndBursts(t *testing.
 	poll()
 
 	// (c) Bursty comment storm across 25 issues: the state keeps every comment,
-	// and the summary stays bounded with +N more.
+	// and the summary names each target.
 	for n := 1; n <= 25; n++ {
 		n := n
 		gh.SetIssue(fmt.Sprintf("acme/app#%d", n), func(i *fakegithub.Issue) {
@@ -2243,8 +2242,8 @@ func TestRepoCommentSummaryNamesTargetAndAuthorWithPRUpdateAndBursts(t *testing.
 		t.Fatalf("first event structured comments = %+v", first)
 	}
 	storm := events[2]
-	if !strings.Contains(storm.Summary, "comments changed (#1 by user01, #2 by user02, #3 by user03, #4 by user04, +21 more)") {
-		t.Fatalf("storm summary = %q, want bounded +21 more comment hints", storm.Summary)
+	if !strings.Contains(storm.Summary, "comments changed (#1 by user01, #2 by user02, #3 by user03, #4 by user04, #5 by user05, ") || !strings.Contains(storm.Summary, ", #25 by user25)") {
+		t.Fatalf("storm summary = %q, want all 25 targets", storm.Summary)
 	}
 	if got := len(repoEvent(t, storm).State.Comments); got != 6+25 {
 		t.Fatalf("storm stored %d comments, want the 6 before it and all its 25", got)
@@ -2471,20 +2470,6 @@ func TestControlPlaneValidationAndBounds(t *testing.T) {
 		}
 	}
 
-	// Oversized POST /api/v1/watches body returns 413.
-	big := `{"kind":"http.json","ref":"http://127.0.0.1:1/x","target":"a","fields":{"s":"` + strings.Repeat("x", maxAPIBody+100) + `"}}`
-	req, _ := http.NewRequest("POST", h.base+"/api/v1/watches", strings.NewReader(big))
-	req.Header.Set("Authorization", "Bearer tok")
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusRequestEntityTooLarge {
-		t.Fatalf("oversized watch body: status %d, want 413", resp.StatusCode)
-	}
-
 	// API http.json watch with reserved field "prev" returns 400.
 	_, err = h.client.AddWatch(context.Background(),
 		api.WatchSpec{Kind: "http.json", Ref: "http://127.0.0.1:1/x", Target: "a", Fields: map[string]string{"prev": "x"}}, api.AddWatchOptions{})
@@ -2501,10 +2486,20 @@ func TestControlPlaneValidationAndBounds(t *testing.T) {
 		t.Fatalf("invalid regex via API: err = %v, want 400", err)
 	}
 
-	// limitParam caps excessively large limits at maxLimit.
-	r := httptest.NewRequest("GET", "/api/v1/events?limit=999999", nil)
-	if got, err := limitParam(r, 20); err != nil || got != maxLimit {
-		t.Fatalf("limitParam(999999) = %d, %v; want %d, nil", got, err, maxLimit)
+	for _, query := range []string{"limit=-1", "limit=x", "before_id=0", "before_id=x", "after_id=-1", "after_id="} {
+		if _, err := pageParam(httptest.NewRequest("GET", "/api/v1/events?"+query, nil), 20); err == nil {
+			t.Errorf("pageParam accepted %q", query)
+		}
+	}
+	page, err := pageParam(httptest.NewRequest("GET", "/api/v1/events?limit=999999&before_id=7&after_id=0", nil), 20)
+	if err != nil || page.Limit != 999999 || page.Before != 7 || page.After == nil || *page.After != 0 {
+		t.Errorf("pageParam = %+v, %v", page, err)
+	}
+	if page, err := pageParam(httptest.NewRequest("GET", "/api/v1/events?limit=0", nil), 20); err != nil || page.Limit != 0 {
+		t.Errorf("limit=0: %+v, %v; want no limit", page, err)
+	}
+	if page, err := pageParam(httptest.NewRequest("GET", "/api/v1/events", nil), 20); err != nil || page.Limit != 20 {
+		t.Errorf("no limit: %+v, %v; want the default", page, err)
 	}
 }
 
@@ -2848,9 +2843,7 @@ func TestPermanentFailureEmitsSingleErrorWakeBacksOffAndResetsOnRecovery(t *test
 	defer srv.Close()
 
 	agent := newWakeRecorder(t)
-	opts := quiet()
-	opts.PollBackoffMax = 200 * time.Millisecond
-	h := startIn(t, t.TempDir(), fmt.Sprintf("targets:\n  agent: {type: webhook, url: %s}\n", agent.srv.URL), opts)
+	h := start(t, fmt.Sprintf("poll_backoff_max: 200ms\ntargets:\n  agent: {type: webhook, url: %s}\n", agent.srv.URL))
 
 	w := h.watch(api.WatchSpec{
 		Kind: "http.json", Ref: srv.URL + "/status?key=url-s3cret", Fields: map[string]string{"s": "s"},
@@ -2997,9 +2990,7 @@ func TestTransientFailuresEmitSingleErrorWakeAtThresholdAndReset(t *testing.T) {
 	defer srv.Close()
 
 	agent := newWakeRecorder(t)
-	opts := quiet()
-	opts.PollBackoffMax = 2 * time.Hour
-	h := startIn(t, t.TempDir(), fmt.Sprintf("targets:\n  agent: {type: webhook, url: %s}\n", agent.srv.URL), opts)
+	h := start(t, fmt.Sprintf("poll_backoff_max: 2h\ntargets:\n  agent: {type: webhook, url: %s}\n", agent.srv.URL))
 
 	w := h.watch(api.WatchSpec{Kind: "http.json", Ref: srv.URL, Fields: map[string]string{"s": "s"}, Target: "agent", Interval: "1h"})
 	// poll lets the next poll come due and waits until failures says it is recorded.
@@ -3019,7 +3010,7 @@ func TestTransientFailuresEmitSingleErrorWakeAtThresholdAndReset(t *testing.T) {
 	// normal interval cadence (no exponential doubling yet).
 	failing.Store(true)
 	var st store.Watch
-	for n := range DefaultTransientFailureThreshold - 1 {
+	for n := range defaultOutageFailures - 1 {
 		st = poll(n + 1)
 	}
 	if st.ErrorWoken || len(agent.got()) != 0 {
@@ -3031,10 +3022,10 @@ func TestTransientFailuresEmitSingleErrorWakeAtThresholdAndReset(t *testing.T) {
 
 	// Failure N (5) emits exactly one error wake and starts exponential backoff;
 	// subsequent failures do not emit a second wake.
-	poll(DefaultTransientFailureThreshold)
+	poll(defaultOutageFailures)
 	eventually(t, "error wake at threshold", func() bool { return len(agent.got()) == 1 })
-	poll(DefaultTransientFailureThreshold + 1)
-	if st = poll(DefaultTransientFailureThreshold + 2); st.NextPollAt.Sub(st.LastPollAt) < 2*time.Hour {
+	poll(defaultOutageFailures + 1)
+	if st = poll(defaultOutageFailures + 2); st.NextPollAt.Sub(st.LastPollAt) < 2*time.Hour {
 		t.Fatalf("expected backoff >= 2h after error wake, got %s", st.NextPollAt.Sub(st.LastPollAt))
 	}
 	if len(agent.got()) != 1 {
@@ -3050,7 +3041,7 @@ func TestTransientFailuresEmitSingleErrorWakeAtThresholdAndReset(t *testing.T) {
 		t.Fatal("recovery from the transient outage kept error_woken")
 	}
 	failing.Store(true)
-	for n := range DefaultTransientFailureThreshold {
+	for n := range defaultOutageFailures {
 		poll(n + 1)
 	}
 	eventually(t, "second transient outage wake", func() bool { return len(agent.got()) == 2 })

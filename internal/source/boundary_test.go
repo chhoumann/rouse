@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/chhoumann/rouse/internal/diagnostic"
 )
 
 // A poll waits as long as the upstream asks. A time no timestamp can hold, as
@@ -101,5 +103,57 @@ func TestPollErrorsHideCredentialsInTheFormTheServerSawThem(t *testing.T) {
 		if strings.Contains(err.Error(), secret) {
 			t.Errorf("error quotes the %s: %q", what, err)
 		}
+	}
+}
+
+// A poll error quotes as much of an upstream's answer as any other error keeps,
+// and never half a character or part of a secret.
+func TestPollErrorKeepsTheSharedDiagnosticBound(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		io.WriteString(w, "pw "+r.URL.Query().Get("pwd")+" page "+r.URL.Query().Get("page")+" "+strings.Repeat("€", 500)+" the cause "+strings.Repeat("€", 5000))
+	}))
+	defer srv.Close()
+	_, _, err := NewFetcher(time.Now).Get(t.Context(), (*Cache)(nil).Next(), srv.URL+"/x?pwd=abc&page=second", nil)
+	var se *StatusError
+	if !errors.As(err, &se) {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(se.Body, "pw [redacted] page second €") || !strings.Contains(se.Body, " the cause ") ||
+		!strings.HasSuffix(se.Body, "€"+diagnostic.Truncated) || len(se.Body) > diagnostic.Max || !strings.HasSuffix(se.URL, "/x?pwd=[redacted]&page=second") {
+		t.Errorf("%s: %d bytes: %.60s", se.URL, len(se.Body), se.Body)
+	}
+}
+
+type unread struct{ t *testing.T }
+
+func (u unread) Read([]byte) (int, error) { u.t.Error("the body was read"); return 0, io.EOF }
+
+// Anyone may post to a signed route. Only a request that carries what could be a
+// signature costs the memory to check it.
+func TestNoBodyIsReadWithoutASignature(t *testing.T) {
+	t.Setenv("HOOK_SECRET", "s3cret")
+	r, err := NewRoute(RouteSpec{Auth: Auth{Type: "hmac-sha256", Header: "X-Signature", Prefix: "sha256=", SecretEnv: "HOOK_SECRET"}, Subject: "x", Fields: map[string]string{"a": "a"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid := strings.Repeat("ab", 32)
+	for name, sig := range map[string]string{
+		"missing": "", "no prefix": valid, "another prefix": "sha1=" + valid, "prefix only": "sha256=", "not hex": "sha256=" + strings.Repeat("zz", 32),
+		"short": "sha256=" + valid[2:], "long": "sha256=" + valid + "ab", "odd": "sha256=" + valid[1:],
+	} {
+		req := httptest.NewRequest("POST", "/hooks/x", unread{t})
+		if sig != "" {
+			req.Header.Set("X-Signature", sig)
+		}
+		if _, err := r.ParseRequest(httptest.NewRecorder(), req); !errors.Is(err, ErrUnauthorized) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	req := httptest.NewRequest("POST", "/hooks/x", strings.NewReader("{}"))
+	req.Header.Set("X-Signature", "sha256="+valid)
+	if _, err := r.ParseRequest(httptest.NewRecorder(), req); !errors.Is(err, ErrUnauthorized) {
+		t.Errorf("a wrong signature: %v", err)
 	}
 }

@@ -22,10 +22,6 @@ const (
 	// reserved so no named principal in api_tokens can collide with it.
 	LegacyPrincipal = "legacy"
 
-	// maxTokenFileBytes matches standard HTTP header limits so a misconfigured
-	// token_file cannot pull an unbounded file into memory.
-	maxTokenFileBytes = 64 << 10
-
 	authReasonAPIDisabled = "api_disabled"
 	authReasonMissing     = "missing_token"
 	authReasonInvalid     = "invalid_token"
@@ -92,7 +88,7 @@ func newTokenRegistry(legacyEnv string, configured []APITokenConfig) (*tokenRegi
 			return nil, fmt.Errorf("api_tokens[%d]: name is required", i)
 		}
 		if !isValidPrincipalName(tc.Name) {
-			return nil, fmt.Errorf("api_tokens[%d]: invalid principal name %q: must start with an ASCII letter or digit and contain only ASCII letters, digits, '.', '_', or '-'", i, tc.Name)
+			return nil, fmt.Errorf("api_tokens[%d]: invalid principal name %q: must be valid UTF-8 without whitespace or control characters", i, tc.Name)
 		}
 		if strings.EqualFold(tc.Name, LegacyPrincipal) {
 			return nil, fmt.Errorf("api_tokens[%d]: principal name %q is reserved", i, tc.Name)
@@ -235,16 +231,10 @@ func hashTokenFromFile(path string) ([sha256.Size]byte, error) {
 	if !info.Mode().IsRegular() {
 		return [sha256.Size]byte{}, fmt.Errorf("token_file %q: not a regular file", path)
 	}
-	if info.Size() > maxTokenFileBytes {
-		return [sha256.Size]byte{}, fmt.Errorf("token_file %q: exceeds %d bytes", path, maxTokenFileBytes)
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxTokenFileBytes+1))
+	data, err := io.ReadAll(f)
 	defer clear(data)
 	if err != nil {
 		return [sha256.Size]byte{}, fmt.Errorf("token_file %q: %w", path, err)
-	}
-	if len(data) > maxTokenFileBytes {
-		return [sha256.Size]byte{}, fmt.Errorf("token_file %q: exceeds %d bytes", path, maxTokenFileBytes)
 	}
 	trimmed := bytes.TrimRight(data, "\r\n")
 	if err := validateTokenBytes(trimmed); err != nil {
@@ -270,21 +260,10 @@ func validateTokenBytes(b []byte) error {
 	return nil
 }
 
+// isValidPrincipalName accepts any name that stays one word in a log line.
 func isValidPrincipalName(name string) bool {
-	if name == "" {
-		return false
-	}
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		isAlnum := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
-		if i == 0 && !isAlnum {
-			return false
-		}
-		if !isAlnum && c != '-' && c != '_' && c != '.' {
-			return false
-		}
-	}
-	return true
+	return name != "" && utf8.ValidString(name) &&
+		!strings.ContainsFunc(name, func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) })
 }
 
 func isValidEnvName(s string) bool {

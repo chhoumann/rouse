@@ -82,11 +82,13 @@ type spec struct {
 
 var bound = regexp.MustCompile(`(const MAX_(?:CHANGES|FAULTS|EXPIRIES|REPLAYS|POLLS|RETRIES)) = \d+;`)
 
-func (s spec) write(t *testing.T) string {
+// write writes the spec for a trace of the given length. A step uses up at most
+// one of each bound, so the length is always enough.
+func (s spec) write(t *testing.T, steps int) string {
 	t.Helper()
 	src, err := os.ReadFile(s.file)
 	must(t, err)
-	text := bound.ReplaceAllString(string(src), "$1 = 1000;")
+	text := bound.ReplaceAllString(string(src), fmt.Sprintf("$1 = %d;", steps))
 	for name, value := range s.consts {
 		def := regexp.MustCompile(`const ` + name + ` = [^;]+;`)
 		if !def.MatchString(text) {
@@ -441,7 +443,7 @@ func checkTrace(t *testing.T, sp spec, lines []line, badLine int) {
 	}
 	path := filepath.Join(t.TempDir(), "trace.jsonl")
 	must(t, os.WriteFile(path, buf.Bytes(), 0600))
-	cmd := spock(t, "trace", sp.write(t), path, "--model", sp.model, "--no-daemon", "--json")
+	cmd := spock(t, "trace", sp.write(t, len(lines)), path, "--model", sp.model, "--no-daemon", "--json")
 	out, err := cmd.CombinedOutput()
 	var report struct {
 		Outcome struct {

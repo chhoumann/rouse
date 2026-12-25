@@ -51,5 +51,4 @@ watches:
     ref: upstream-org/project#1234
     target: orca
     args: {session: "orca_session_id:<uuid>"}
-    interval: 60s
     once_done: true

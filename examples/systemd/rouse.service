@@ -26,6 +26,8 @@ StateDirectory=rouse
 RuntimeDirectory=rouse
 ConfigurationDirectory=rouse
 Restart=on-failure
+# At systemd's default of 100ms, five quick failures reach its start limit and
+# rouse stays down. This keeps it retrying, such as until an address is up.
 RestartSec=5s
 UMask=0077
 

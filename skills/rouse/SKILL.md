@@ -1,11 +1,11 @@
 ---
 name: rouse
-description: Wait on a GitHub PR, issue, workflow run or whole repository, or any JSON endpoint, without polling. Use when you would otherwise run `gh pr checks --watch`, loop on `sleep`, or check back later on CI, reviews, merges, new issues or a deploy. Registers a watch in one command and lets you stop; rouse wakes you when the state changes.
+description: Wait on a GitHub PR, issue, workflow run or whole repository, or any JSON endpoint, without polling. Use when you would otherwise run `gh pr checks --watch`, loop on `sleep`, or check back later on CI, reviews, merges, new issues or a deploy. Registers a watch in one command; rouse wakes you when the state changes.
 ---
 
 # rouse
 
-rouse is a daemon that watches things for you and wakes you when they change. Register a watch, then end your turn. Do not poll, sleep, or keep a terminal open on `--watch`.
+rouse is a daemon that watches things for you and wakes you when they change. Once a watch is registered, do not poll, sleep in a loop, or keep a terminal open on `--watch` for the same condition.
 
 ## Watch a pull request
 
@@ -34,13 +34,19 @@ You are woken when `checks_state` changes (pending, success, failure, or `action
 ## Watch a repository
 
 ```sh
-rouse watch repo owner/repo --target <target> --arg <key>=<value> \
-  --ignore 'comments.author=<your-login>' --ignore 'reviews.author=<your-login>'
+rouse watch repo owner/repo --target <target> --arg <key>=<value>
 ```
 
-You are woken on a new, closed or relabeled issue; a new pull request, a push, a draft flip, a merge or a close; and when CI on the default branch or a release starts or stops failing (`workflows_state`). Comments and reviews from others wake you at most 3 times between those changes. The wake summary names the issue or pull request, such as `prs changed (+#45, ~#12)`.
+You are woken on a new, closed or relabeled issue; a new pull request, a push, a draft flip, a merge or a close; and when CI on the default branch or a release starts or stops failing (`workflows_state`). Comments and reviews wake you at most 3 times between those changes. The wake summary names the issue or pull request, such as `prs changed (+#45, ~#12)`.
 
-Always ignore your own login, or your own comments and reviews wake you. However many you post, they never push an older comment from someone else out of the watch. Your labels and pushes still wake you, since issues and pull requests name no actor. `--ignore 'prs.value.author=<your-login>'` drops your own pull requests. A repository never finishes, so `--once-done` is refused. Use `rouse unwatch <id>`, or `--complete-when` on a field such as `workflows_state=success`.
+Activity from your own GitHub account wakes you too. That can be what you want, for example when another agent works under the same login. To filter it out, add any of these:
+
+- `--ignore 'comments.author=<your-login>'` and `--ignore 'reviews.author=<your-login>'` drop your own comments and reviews. However many you post, they never push an older comment from someone else out of the watch.
+- `--ignore 'prs.value.author=<your-login>'` drops your own pull requests.
+
+Your labels and pushes still wake you, since issues and pull requests name no actor.
+
+A repository never finishes, so `--once-done` is refused. Use `rouse unwatch <id>`, or `--complete-when` on a field such as `workflows_state=success`.
 
 ## Other things to watch
 
@@ -58,7 +64,7 @@ rouse watch http https://ci.example.com/api/build/77 --field status=build.status
 
 ## When you are woken
 
-The wake carries a one-line summary, such as `github.pr:owner/repo#123: checks_state pending -> failure`, and may carry the full state as JSON. If it does not, `rouse events --subject <subject> --json` shows it. Act on it. If you still need to wait for something else, register another watch and stop again.
+The wake carries a one-line summary, such as `github.pr:owner/repo#123: checks_state pending -> failure`, and may carry the full state as JSON. If it does not, `rouse events --subject <subject> --json` shows it.
 
 If your session closes for good, a wake for it can fail in a way that the user's config marks as permanent, and rouse then removes the watch. If a watch you added is missing from `rouse list`, `rouse outbox --status dead` shows the wake that failed.
 
@@ -74,4 +80,4 @@ rouse outbox --status dead    # wakes that were given up on; `rouse outbox retry
 rouse unwatch --ref <key>     # idempotently cancel all active watches with <key>
 ```
 
-If a command fails with "cannot reach the rouse daemon", tell the user that `rouse serve` is not running. Do not fall back to polling in a loop.
+If a command fails with "cannot reach the rouse daemon", read the rest of the error. It names the endpoint and the cause, such as a missing socket, a permission error, a refused connection or a network timeout. The daemon may not be running, or `ROUSE_SOCKET` or `ROUSE_URL` may point to the wrong place. A 401 means the daemon answered but refused `ROUSE_TOKEN`. Report the failure you found, and do not fall back to polling in a loop.

@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"html"
 	"io"
@@ -20,7 +19,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -36,12 +34,9 @@ import (
 )
 
 // TestMain sets the GitHub token for the whole package: a test that sets it
-// itself cannot run in parallel. At most 4 tests run at once, also with more
-// CPUs in the machine, because these tests wait for results with a time limit.
-// A -parallel flag still wins.
+// itself cannot run in parallel.
 func TestMain(m *testing.M) {
 	os.Setenv("GITHUB_TOKEN", "test-token")
-	flag.Set("test.parallel", fmt.Sprint(min(4, runtime.GOMAXPROCS(0))))
 	os.Exit(m.Run())
 }
 

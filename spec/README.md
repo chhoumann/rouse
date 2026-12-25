@@ -60,14 +60,14 @@ for run in RouseCore:RouseCore RouseCore:RouseBudget RouseWatch:RouseWatch Rouse
 done
 ```
 
-Last run of each module (TLC 1.7.4; `RouseCore` with 3 workers per run, `RouseWatch` with 4 on a faster machine), with no error found and 0 states left on the queue in each:
+Last run of each module (TLC 1.7.4; `RouseCore` with 3 workers per run, `RouseWatch` with 4 on a faster machine), with no error found and 0 states left on the queue in each. `TestSpockModel` in [rouse_core_test.go](rouse_core_test.go) holds the distinct state counts and depths, which TLC and Spock agree on.
 
-| Config | Spock model | Distinct states | Depth | Time |
-|---|---|---|---|---|
-| `RouseCore.cfg` | `rouse_core` | 1,466,140 | 22 | 15min 05s |
-| `RouseBudget.cfg` | `budget` | 585,188 | 17 | 5min 08s |
-| `RouseWatch.cfg` | `coalesce` | 457,575 | 34 | 13s |
-| `RouseWatchFifo.cfg` | `fifo` | 357,697 | 34 | 10s |
+| Config | Spock model | Time |
+|---|---|---|
+| `RouseCore.cfg` | `rouse_core` | 15min 05s |
+| `RouseBudget.cfg` | `budget` | 5min 08s |
+| `RouseWatch.cfg` | `coalesce` | 13s |
+| `RouseWatchFifo.cfg` | `fifo` | 10s |
 
 Each `RouseCore` property was also checked against a mutant that breaks it. TLC reported the violation, or Spock where marked:
 

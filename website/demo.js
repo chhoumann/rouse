@@ -188,7 +188,7 @@
     $("verdict").className = "verdict" + (lastNote === "wake" ? " w" : "");
     $("verdict").innerHTML = st.verdict || (hook ? "<b>Waiting.</b> The route is open and nothing has been delivered yet." : "<b>Baseline stored.</b> The first poll records the state and wakes nobody.");
     const f = st.snap.fields;
-    const short = (v) => typeof v !== "object" ? (v === "" ? '""' : String(v).length > 20 ? String(v).slice(0, 7) : String(v))
+    const short = (v) => typeof v !== "object" ? (v === "" ? '""' : String(v))
       : Array.isArray(v) ? (v.length ? v.length + (v.length === 1 ? " item" : " items") : "[]") : Object.entries(v).map(([k, x]) => `${k}: ${x}`).join("\n") || "{}";
     $("fields").innerHTML = f ? Object.keys(f).sort().map((n) => `<tr class="${st.changed.includes(n) ? "ch" : ""}"><td>${n}</td><td>${cls(sc, n)}</td><td>${esc(short(f[n])).replace(/\n/g, "<br>")}</td></tr>`).join("") : '<tr><td colspan="3">No snapshot yet</td></tr>';
     $("fp").textContent = st.snap.fingerprint || "none";
@@ -216,7 +216,8 @@
       t.value = text; t.style.cssText = "position:fixed;opacity:0"; document.body.append(t); t.select(); document.execCommand("copy"); t.remove();
     }
     const was = b.textContent; if (was === "Copied") return;
-    b.style.minWidth = b.offsetWidth + "px"; b.textContent = "Copied"; setTimeout(() => { b.textContent = was; }, 1400);
+    b.style.minWidth = b.offsetWidth + "px"; b.textContent = "Copied"; b.focus({ preventScroll: true });
+    b.addEventListener("blur", () => { b.textContent = was; }, { once: true });
   }
   document.addEventListener("click", (e) => {
     const b = e.target.closest(".copy");

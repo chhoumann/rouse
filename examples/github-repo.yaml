@@ -52,4 +52,3 @@ watches:
     ref: acme/app
     target: orca
     args: {session: "orca_session_id:<uuid>"}
-    interval: 60s

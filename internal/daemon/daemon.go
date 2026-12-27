@@ -292,7 +292,7 @@ func New(cfg Config, opts Options) (*Daemon, error) {
 		return nil, err
 	}
 	d.outbox = &outbox.Worker{
-		Store: d.store, Targets: d.targets, Inline: inline, CheckInline: d.checkInline, Unwatch: d.unwatchGone, Now: d.now, Log: d.log, Spans: d.spans,
+		Store: d.store, Targets: d.targets, Inline: inline, CheckInline: d.checkInline, Drop: d.dropGone, Now: d.now, Log: d.log, Spans: d.spans,
 		BackoffBase: d.opts.BackoffBase, BackoffMax: d.opts.BackoffMax,
 	}
 	return d, nil
@@ -1004,30 +1004,19 @@ func (d *Daemon) unwatched(ids ...string) {
 	d.outbox.Notify()
 }
 
-// unwatchGone removes an active watch whose recipient is gone. It keeps a watch
-// that also wakes another target, and one the config declares, which only the
-// config may remove.
-func (d *Daemon) unwatchGone(ctx context.Context, id string) {
-	w, err := d.store.Watch(ctx, id)
-	var spec api.WatchSpec
-	if err == nil {
-		err = json.Unmarshal(w.Spec, &spec)
+// dropGone drops a claim whose recipient is gone, with its watch. It leaves the
+// wakes of a watch that also wakes another target, and of one the config
+// declares, which only the config may remove.
+func (d *Daemon) dropGone(ctx context.Context, claim *store.Claim, errMsg string) (bool, error) {
+	dropped, w, err := d.store.Drop(ctx, claim, func(w store.Watch) bool {
+		var spec api.WatchSpec
+		return json.Unmarshal(w.Spec, &spec) == nil && (spec.Target == "" || spec.Webhook == nil)
+	}, errMsg)
+	if w != nil {
+		d.unwatched(w.ID)
+		d.log.Warn("unwatched, as its recipient is gone", "watch", w.ID, "subject", w.Subject, "ref", w.Ref)
 	}
-	if err == nil && spec.Target != "" && spec.Webhook != nil {
-		return
-	}
-	if err == nil {
-		// The spec of an API watch never changes, but a poll may complete the
-		// watch at any time, so the store checks the status as it deletes.
-		err = d.store.DeleteActiveAPIWatch(ctx, id)
-	}
-	switch {
-	case err == nil:
-		d.unwatched(id)
-		d.log.Warn("unwatched, as its recipient is gone", "watch", id, "subject", w.Subject, "ref", w.Ref)
-	case !errors.Is(err, store.ErrNotFound) && ctx.Err() == nil:
-		d.log.Error("unwatch a gone recipient", "watch", id, "err", err)
-	}
+	return dropped, err
 }
 
 // poll polls w, and again right away if it came due while polling (a fold

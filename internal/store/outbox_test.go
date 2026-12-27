@@ -2,8 +2,10 @@ package store
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -399,6 +401,9 @@ func TestDeliveredFailedReleaseRejectEmptyClaim(t *testing.T) {
 		}
 		if err := s.Release(ctx, bad, t0); err == nil {
 			t.Errorf("Release(%#v) succeeded, want error", bad)
+		}
+		if _, _, err := s.Drop(ctx, bad, sole, "gone"); err == nil {
+			t.Errorf("Drop(%#v) succeeded, want error", bad)
 		}
 	}
 
@@ -904,4 +909,188 @@ func TestDeliveryHealth(t *testing.T) {
 		t.Fatal(err)
 	}
 	want("delivered", DeliveryHealth{LastDeadAt: died})
+}
+
+func sole(Watch) bool { return true }
+
+// claimWake adds an active watch of the given origin and claims its first wake.
+func claimWake(t *testing.T, s *Store, id, origin string) *Claim {
+	t.Helper()
+	insert(t, s, Watch{ID: id, Subject: id, Spec: json.RawMessage(`{}`), Origin: origin, Interval: time.Minute, NextPollAt: t0, CreatedAt: t0})
+	wake(t, s, id, "open")
+	c, err := s.Claim(ctx, "bot", t0, true)
+	if err != nil || c == nil || len(c.Rows) != 1 || c.Rows[0].WatchID != id {
+		t.Fatalf("claim = %+v, %v; want the wake of %s", c, err, id)
+	}
+	return c
+}
+
+var untilMerged = mustCompilePolicy(transition.PolicyConfig{EmitInitial: true, AutoComplete: transition.Match{"state": {In: []string{"merged"}}}})
+
+// wake commits a poll of watch id. The state "merged" completes it.
+func wake(t *testing.T, s *Store, id, state string) {
+	t.Helper()
+	if _, err := s.Apply(ctx, t0, Batch{Poll: id, Updates: []Update{{
+		Stream: WatchStream(id), Subject: id, WatchID: id, Targets: []string{"bot"},
+		Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
+			return transition.Evaluate(prev, transition.Observation{"state": state}, untilMerged, t0)
+		},
+	}}}); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestDrop(t *testing.T) {
+	t.Parallel()
+	exec := func(query string) func(*testing.T, *Store) {
+		return func(t *testing.T, s *Store) {
+			if _, err := s.db.Exec(query); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	unwatch := func(t *testing.T, s *Store) {
+		if err := s.DeleteWatch(ctx, "w"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, tc := range map[string]struct {
+		origin  string
+		before  func(*testing.T, *Store) // after the claim
+		shared  bool                     // the watch wakes another target too
+		dropped bool
+		status  string // of the watch afterwards, or "" if it is gone
+	}{
+		"active":                      {origin: OriginAPI, dropped: true},
+		"completed":                   {origin: OriginAPI, before: func(t *testing.T, s *Store) { wake(t, s, "w", "merged") }, dropped: true, status: Completed},
+		"expired":                     {origin: OriginAPI, before: exec(`UPDATE watches SET status = 'expired'`), dropped: true, status: Expired},
+		"unwatched":                   {origin: OriginAPI, before: unwatch, dropped: true},
+		"wakes another target too":    {origin: OriginAPI, shared: true, status: Active},
+		"declared by the config":      {origin: OriginConfig, status: Active},
+		"no longer in the config":     {origin: OriginConfig, before: unwatch},
+		"gone, and of unknown origin": {before: unwatch},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := open(t, tempDB(t))
+			c := claimWake(t, s, "w", tc.origin)
+			if tc.before != nil {
+				tc.before(t, s)
+			}
+			now := t0.Add(time.Hour)
+			s.SetNow(func() time.Time { return now })
+			ok, deleted, err := s.Drop(ctx, c, func(Watch) bool { return !tc.shared }, "gone")
+			if err != nil || ok != tc.dropped || (deleted != nil) != (name == "active") {
+				t.Fatalf("Drop = %v, %+v, %v; want %v", ok, deleted, err, tc.dropped)
+			}
+			w, err := s.Watch(ctx, "w")
+			if w.Status != tc.status || (tc.status == "") != errors.Is(err, ErrNotFound) {
+				t.Errorf("watch = %+v, %v; want status %q", w, err, tc.status)
+			}
+			var snapshots int
+			if err := s.db.QueryRow(`SELECT COUNT(*) FROM snapshots`).Scan(&snapshots); err != nil || (snapshots == 0) != (tc.status == "") {
+				t.Errorf("%d snapshots, %v, of a watch with status %q", snapshots, err, tc.status)
+			}
+			rows, err := s.Outbox(ctx, "", 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := rows[len(rows)-1]
+			if !tc.dropped {
+				if r.Status != Delivering || r.LastError != "" {
+					t.Errorf("row = %+v, want it left to the claim", r)
+				}
+				return
+			}
+			if r.Status != Dropped || r.LastError != "gone" || r.Attempts != 1 || !r.NextAttemptAt.Equal(now) {
+				t.Errorf("row = %+v, want it dropped at %v", r, now)
+			}
+			if n, err := s.Counts(ctx); err != nil || n.Outbox[Dropped] != 1 || n.Outbox[Dead] != 0 || n.Delivery != (DeliveryHealth{}) {
+				t.Errorf("counts = %+v, %v; want one dropped and nothing for a probe", n, err)
+			}
+			if err := s.Retry(ctx, r.ID, now); err != nil {
+				t.Fatal(err)
+			}
+			if rows, err = s.Outbox(ctx, Pending, 0); err != nil || !slices.ContainsFunc(rows, func(p OutboxRow) bool { return p.ID == r.ID && p.Attempts == 0 && p.LastError == "" }) {
+				t.Errorf("pending after a retry by hand = %+v, %v", rows, err)
+			}
+		})
+	}
+}
+
+// A drop that fails halfway leaves both the watch and the claim as they were.
+func TestDropIsAtomic(t *testing.T) {
+	t.Parallel()
+	for name, trigger := range map[string]string{
+		"row":      `BEFORE UPDATE OF status ON outbox WHEN NEW.status = 'dropped'`,
+		"watch":    `BEFORE DELETE ON watches`,
+		"snapshot": `BEFORE DELETE ON snapshots`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := open(t, tempDB(t))
+			c := claimWake(t, s, "w", OriginAPI)
+			if _, err := s.db.Exec(`CREATE TRIGGER refuse ` + trigger + ` BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END`); err != nil {
+				t.Fatal(err)
+			}
+			if ok, deleted, err := s.Drop(ctx, c, sole, "gone"); err == nil || ok || deleted != nil {
+				t.Fatalf("Drop = %v, %+v, %v; want only an error", ok, deleted, err)
+			}
+			if w, err := s.Watch(ctx, "w"); err != nil || w.Status != Active {
+				t.Errorf("watch = %+v, %v; want it active", w, err)
+			}
+			if rows, err := s.Outbox(ctx, Delivering, 0); err != nil || len(rows) != 1 {
+				t.Errorf("delivering = %+v, %v; want the claimed row", rows, err)
+			}
+			if _, err := s.db.Exec(`DROP TRIGGER refuse`); err != nil {
+				t.Fatal(err)
+			}
+			if ok, deleted, err := s.Drop(ctx, c, sole, "gone"); err != nil || !ok || deleted == nil {
+				t.Fatalf("Drop again = %v, %+v, %v", ok, deleted, err)
+			}
+		})
+	}
+}
+
+// Whatever lands first of a drop, the poll that completes the watch and an
+// unwatch, the wake is dropped and the watch does not stay active.
+func TestDropRacesAPollAndAnUnwatch(t *testing.T) {
+	t.Parallel()
+	s := open(t, tempDB(t))
+	for i := range 50 {
+		id := fmt.Sprint("w", i)
+		c := claimWake(t, s, id, OriginAPI)
+		var wg sync.WaitGroup
+		wg.Go(func() { wake(t, s, id, "merged") })
+		if i%2 == 0 {
+			wg.Go(func() {
+				if err := s.DeleteWatch(ctx, id); err != nil && !errors.Is(err, ErrNotFound) {
+					t.Error(err)
+				}
+			})
+		}
+		wg.Go(func() {
+			if ok, _, err := s.Drop(ctx, c, sole, "gone"); !ok || err != nil {
+				t.Errorf("Drop = %v, %v", ok, err)
+			}
+		})
+		wg.Wait()
+		if w, err := s.Watch(ctx, id); err == nil && w.Status != Completed || err != nil && !errors.Is(err, ErrNotFound) {
+			t.Errorf("watch = %+v, %v; want it completed or gone", w, err)
+		}
+		// The wake of a completion that came first is still to be tried.
+		next, err := s.Claim(ctx, "bot", t0, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if next != nil {
+			if ok, _, err := s.Drop(ctx, next, sole, "gone"); !ok || err != nil {
+				t.Errorf("Drop of the last wake = %v, %v", ok, err)
+			}
+		}
+	}
+	rows, err := s.Outbox(ctx, "", 0)
+	if err != nil || len(rows) < 50 || slices.ContainsFunc(rows, func(r OutboxRow) bool { return r.Status != Dropped }) {
+		t.Errorf("%d rows, %v, want all dropped: %+v", len(rows), err, rows)
+	}
 }

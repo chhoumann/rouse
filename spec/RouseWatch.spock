@@ -66,7 +66,7 @@ fn claim_head(rows: Seq<Row>) -> Seq<Row> {
     }
 }
 
-fn deliver_rows(rows: Seq<Row>) -> Seq<Row> {
+fn settle_rows(rows: Seq<Row>, status: String) -> Seq<Row> {
     if rows.is_empty() {
         []
     } else {
@@ -75,12 +75,12 @@ fn deliver_rows(rows: Seq<Row>) -> Seq<Row> {
             if is_delivering(r) {
                 Row {
                     ..r,
-                    status: "delivered",
+                    status,
                 }
             } else {
                 r
             },
-        ] ++ deliver_rows(rows.tail())
+        ] ++ settle_rows(rows.tail(), status)
     }
 }
 
@@ -342,13 +342,21 @@ impl State {
         }
     }
 
+    // A recipient that is gone also ends an active watch, in the same transaction.
     action record(self) -> State {
-        require self.worker in {"accepted", "refused", "rejected"};
+        require self.worker in {"accepted", "refused", "rejected", "gone"};
+        let s = if self.worker == "gone" && self.status == "active" {
+            self.deleted()
+        } else {
+            self
+        };
         Self {
-            ..self,
+            ..s,
             outbox:
                 if self.worker == "accepted" {
-                    deliver_rows(self.outbox)
+                    settle_rows(self.outbox, "delivered")
+                } else if self.worker == "gone" {
+                    settle_rows(self.outbox, "dropped")
                 } else {
                     fail_rows(self.outbox, self.worker == "rejected")
                 },
@@ -358,7 +366,7 @@ impl State {
 
     action shutdown(self) -> State {
         require self.faults < MAX_FAULTS;
-        require self.worker in {"claimed", "refused", "rejected"};
+        require self.worker in {"claimed", "refused", "rejected", "gone"};
         Self {
             ..self,
             outbox: reset_rows(self.outbox, 1),
@@ -382,7 +390,7 @@ impl State {
 
     action retry(self, i: Int) -> State {
         require self.retries < MAX_RETRIES;
-        require self.outbox[i].status in {"dead", "pending"};
+        require self.outbox[i].status in {"dead", "dropped", "pending"};
         Self {
             ..self,
             outbox: self.outbox.update(i, Row { status: "pending", attempts: 0, waiting: false }),
@@ -405,7 +413,7 @@ impl State {
             self.cancel_ref(),
             self.elapse(),
             self.claim(),
-            any outcome in {"accepted", "refused", "rejected", "lost"} {
+            any outcome in {"accepted", "refused", "rejected", "gone", "lost"} {
                 self.answer(outcome)
             },
             self.record(),
@@ -421,7 +429,7 @@ impl State {
         self.status in {"active", "completed", "expired", "deleted"}
         && self.snap in VALS | {NONE}
         && all i in 0..self.outbox.len() {
-            self.outbox[i].status in {"pending", "delivering", "delivered", "dead"}
+            self.outbox[i].status in {"pending", "delivering", "delivered", "dead", "dropped"}
             && self.outbox[i].attempts in 0..=MAX_ATTEMPTS + self.faults
             && (self.outbox[i].waiting ==> is_pending(self.outbox[i]))
         }
@@ -534,12 +542,27 @@ impl State {
         }
     }
 
+    fn drop_ends_the_watch(self, next: State) -> Bool {
+        all i in 0..next.outbox.len() {
+            let was = if i < self.outbox.len() { self.outbox[i].status } else { "new" };
+            let dropped = was != "dropped" && next.outbox[i].status == "dropped";
+            dropped == (
+                was == "delivering" && self.worker == "gone" && next.worker == "idle"
+                && next.faults == self.faults
+            )
+            && (
+                dropped
+                ==> next.status == (if self.status == "active" { "deleted" } else { self.status })
+            )
+        }
+    }
+
     fn settled_is_final(self, next: State) -> Bool {
         all i in 0..self.outbox.len() {
-            self.outbox[i].status in {"delivered", "dead"}
+            self.outbox[i].status in {"delivered", "dead", "dropped"}
             ==> next.outbox[i] == self.outbox[i]
             || (
-                self.outbox[i].status == "dead" && next.retries == self.retries + 1
+                self.outbox[i].status != "delivered" && next.retries == self.retries + 1
                 && next.outbox[i] == Row { status: "pending", attempts: 0, waiting: false }
             )
         }
@@ -550,7 +573,7 @@ impl State {
             always(
                 fn(s: State) {
                     all i in 0..s.outbox.len() {
-                        s.outbox[i].status in {"delivered", "dead"}
+                        s.outbox[i].status in {"delivered", "dead", "dropped"}
                     }
                 }
             )
@@ -592,6 +615,7 @@ model coalesce {
         State::claims_in_order,
         State::waits_are_kept,
         State::dead_has_a_cause,
+        State::drop_ends_the_watch,
         State::settled_is_final,
     ];
     fairness = [

@@ -59,7 +59,7 @@ func TestSpockRandomWatchLives(t *testing.T) {
 			}
 		}
 		t.Logf("%s walks took %v", model, taken)
-		for _, want := range []string{"fetch", "commit", "deadline", "expire", "unwatch", "cancel_ref", "elapse", "claim", "accepted", "refused", "rejected", "lost", "record", "shutdown", "crash", "retry"} {
+		for _, want := range []string{"fetch", "commit", "deadline", "expire", "unwatch", "cancel_ref", "elapse", "claim", "accepted", "refused", "rejected", "gone", "lost", "record", "shutdown", "crash", "retry"} {
 			if taken[want] == 0 {
 				t.Errorf("no %s walk took %s", model, want)
 			}
@@ -160,6 +160,40 @@ func TestSpockRetryLeavesAWaitingWake(t *testing.T) {
 		lines[early].State = state
 		checkTrace(t, watch, lines, early+1)
 	})
+}
+
+// A recipient that is gone ends the watch in the step that drops its wake. One
+// that an operator tries again is dropped again, with no watch left to end.
+func TestSpockGoneRecipientEndsTheWatch(t *testing.T) {
+	spock(t) // Skips without the binary.
+	t.Parallel()
+	watch := spec{file: "RouseWatch.spock", model: "fifo"}
+	r := newWatchTrace(t, false)
+	drop := func() {
+		r.claimByHand()
+		r.answer("gone")
+		r.recordByHand()
+	}
+	r.fetch("permanent", -1)
+	r.commit()
+	drop()
+	dropped := len(r.lines) - 1
+	must(t, r.store.Retry(t.Context(), r.rows()[0].ID, r.now()))
+	r.step("retry", 0)
+	drop()
+	checkTrace(t, watch, r.lines, 0)
+
+	for name, change := range map[string]map[string]any{
+		"rejectWatchLeftActive": {"status": store.Active, "failures": 1, "woken": true},
+		"rejectDeadRow":         {"outbox": []map[string]any{{"status": store.Dead, "attempts": 1, "waiting": false}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			lines := slices.Clone(r.lines)
+			lines[dropped].State = maps.Clone(lines[dropped].State)
+			maps.Copy(lines[dropped].State, change)
+			checkTrace(t, watch, lines, dropped+1)
+		})
+	}
 }
 
 const (
@@ -300,7 +334,11 @@ func (r *watchTrace) walk(rng *rand.Rand, ops int) {
 				r.claimByHand()
 			}
 		case op < 75:
-			r.answer([]string{"accepted", "accepted", "refused", "refused", "rejected", "lost"}[rng.IntN(6)])
+			outcomes := []string{"accepted", "accepted", "refused", "refused", "rejected", "lost"}
+			if r.byHand != nil && i >= ops/2 { // The worker's webhook cannot say it, and it ends the watch.
+				outcomes = append(outcomes, "gone")
+			}
+			r.answer(outcomes[rng.IntN(len(outcomes))])
 		case op < 83:
 			r.recordByHand()
 		case op < 87:
@@ -468,6 +506,12 @@ func (r *watchTrace) recordByHand() {
 		must(r.t, r.store.Delivered(r.t.Context(), r.byHand, r.now()))
 	case "rejected":
 		must(r.t, r.store.Failed(r.t.Context(), r.byHand, r.now(), 0, time.Time{}, "rejected"))
+	case "gone":
+		dropped, _, err := r.store.Drop(r.t.Context(), r.byHand, func(store.Watch) bool { return true }, "gone")
+		must(r.t, err)
+		if !dropped {
+			r.t.Fatal("the wake of a recipient that is gone was not dropped")
+		}
 	default:
 		must(r.t, r.store.Failed(r.t.Context(), r.byHand, r.now().Add(watchBackoff), watchMaxAttempts, time.Time{}, "refused"))
 	}

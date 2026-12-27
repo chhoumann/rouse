@@ -33,10 +33,10 @@ type Worker struct {
 	// CheckInline, when set, vets an inline webhook's URL before each delivery,
 	// given the origin of the watch that queued it.
 	CheckInline func(watchOrigin, url string) error
-	// Unwatch, when set, is called with the watch of a wake whose recipient is
-	// gone, once that wake is recorded as dead.
-	Unwatch func(ctx context.Context, watchID string)
-	Now     func() time.Time
+	// Drop, when set, is offered a claim whose recipient is gone. It reports
+	// whether it settled the claim as dropped. If not, the wakes are dead.
+	Drop func(ctx context.Context, claim *store.Claim, errMsg string) (bool, error)
+	Now  func() time.Time
 	// BackoffBase and BackoffMax are for targets that do not set their own. Zero
 	// means DefaultBackoffBase and DefaultBackoffMax.
 	BackoffBase, BackoffMax time.Duration
@@ -245,6 +245,7 @@ func (w *Worker) claim(ctx context.Context, name string) (*store.Claim, error) {
 const (
 	outcomeCoalesced = "coalesced" // delivered as part of a newer wake
 	outcomeDead      = "dead"
+	outcomeDropped   = "dropped" // the recipient is gone, and the watch with it
 	outcomeRetry     = "retry"
 	outcomeReleased  = "released" // cut short by a shutdown
 )
@@ -328,9 +329,23 @@ func (w *Worker) deliver(ctx context.Context, claim *store.Claim) error {
 		}
 	}
 	dies := func(r store.OutboxRow) bool { return r.Attempts >= maxAttempts || r.CreatedAt.Before(queuedBefore) }
-	span.Duration, span.Failed, span.HTTPStatus = time.Since(started), err != nil, hop.HTTPStatus
+	span.Duration, span.HTTPStatus = time.Since(started), hop.HTTPStatus
+	msg, dropped := "", false
+	if err != nil {
+		msg = diagnostic.Truncate(err.Error())
+	}
+	if isPermanent && permanent.Unwatch && w.Drop != nil && ctx.Err() == nil {
+		// It fails only if a shutdown interrupts it, which releases the claim.
+		w.record(ctx, func(ctx context.Context) (err error) {
+			dropped, err = w.Drop(ctx, claim, msg)
+			return err
+		})
+	}
+	span.Failed = err != nil && !dropped
 	switch {
 	case err == nil:
+	case dropped:
+		span.Outcome = outcomeDropped
 	case ctx.Err() != nil:
 		span.Outcome = outcomeReleased
 	case dies(last):
@@ -344,18 +359,20 @@ func (w *Worker) deliver(ctx context.Context, claim *store.Claim) error {
 	for _, r := range earlier {
 		if err == nil {
 			w.logQueued(r, claimed, outcomeCoalesced)
+		} else if dropped {
+			w.logQueued(r, claimed, outcomeDropped)
 		} else if ctx.Err() == nil && dies(r) {
 			w.logQueued(r, claimed, outcomeDead)
 		}
 	}
 	if err != nil {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil && !dropped {
 			return w.record(ctx, func(ctx context.Context) error {
 				return w.Store.Release(ctx, claim, w.now())
 			})
 		}
 		level := slog.LevelWarn
-		if isPermanent {
+		if isPermanent && !dropped {
 			level = slog.LevelError
 		}
 		attrs := []any{"target", claim.Target, "subject", last.Subject, "event", last.EventID, "watch_id", last.WatchID, "attempt", attempts, "permanent", isPermanent}
@@ -365,16 +382,13 @@ func (w *Worker) deliver(ctx context.Context, claim *store.Claim) error {
 		if hop.HTTPStatus != 0 {
 			attrs = append(attrs, "http_status", hop.HTTPStatus)
 		}
-		msg := diagnostic.Truncate(err.Error())
 		w.log().Log(ctx, level, "delivery failed", append(attrs, "err", msg)...)
-		recordErr := w.record(ctx, func(ctx context.Context) error {
+		if dropped {
+			return nil
+		}
+		return w.record(ctx, func(ctx context.Context) error {
 			return w.Store.Failed(ctx, claim, retryAt, maxAttempts, queuedBefore, msg)
 		})
-		// A stop before this leaves the watch to its next wake, which fails the same way.
-		if recordErr == nil && isPermanent && permanent.Unwatch && last.WatchID != "" && w.Unwatch != nil {
-			w.Unwatch(ctx, last.WatchID)
-		}
-		return recordErr
 	}
 	w.log().Info("delivered", "target", claim.Target, "subject", last.Subject, "event", last.EventID, "count", len(claim.Rows))
 	return w.record(ctx, func(ctx context.Context) error {

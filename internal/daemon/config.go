@@ -31,12 +31,12 @@ type Config struct {
 	// DedupeTTL is how long webhook delivery IDs are remembered. Omitted means
 	// for good, so that no replay is ever taken for news.
 	DedupeTTL string `json:"dedupe_ttl"`
-	// Retention is how long delivered/dead outbox rows, unreferenced events,
+	// Retention is how long settled outbox rows, unreferenced events,
 	// retired API watches, and idle snapshots are kept. Omitted, "0", "0s" and
 	// "off" keep them for good.
 	Retention string `json:"retention"`
 	// MaxDBBytes is how much of the database may be in use before the oldest
-	// events and their delivered and dead wakes go, whatever Retention says.
+	// events and their settled wakes go, whatever Retention says.
 	MaxDBBytes *int64 `json:"max_db_bytes"`
 	// PruneInterval is how often the three above are applied. Default 1h, or the
 	// shortest of the first two if that is shorter.

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/chhoumann/rouse/internal/store"
 	"github.com/chhoumann/rouse/internal/target"
+	"github.com/chhoumann/rouse/internal/trace"
 	"github.com/chhoumann/rouse/internal/transition"
 )
 
@@ -550,70 +552,145 @@ func TestInlineWebhookRetriesWithDeterministicIdempotencyAndRuntimeSecretResolut
 	}
 }
 
-// A command says with its exit code whether another attempt can help.
-func TestPermanentFailureIsDeadAfterOneAttempt(t *testing.T) {
-	for _, tc := range []struct {
+// A command says with its exit code whether another attempt can help, and
+// whether its recipient is gone. Then the wake is dropped, unless its watch has
+// more to do.
+func TestPermanentFailureGetsOneAttempt(t *testing.T) {
+	for name, tc := range map[string]struct {
 		code             int
+		shared           bool // the watch wakes another target too
+		refusals         int  // how often the database refuses to drop
 		status           string
 		level, permanent string
-		unwatched        []string
+		spans            []string
 	}{
-		{1, store.Pending, "WARN", "false", nil},
-		{255, store.Pending, "WARN", "false", nil},
-		{65, store.Dead, "ERROR", "true", nil},
-		{67, store.Dead, "ERROR", "true", []string{"w"}},
+		"any error":        {code: 1, status: store.Pending, level: "WARN", permanent: "false", spans: []string{"queue ok ", "deliver error retry"}},
+		"not connected":    {code: 255, status: store.Pending, level: "WARN", permanent: "false", spans: []string{"queue ok ", "deliver error retry"}},
+		"permanent":        {code: 65, status: store.Dead, level: "ERROR", permanent: "true", spans: []string{"queue ok ", "deliver error dead", "queue error dead"}},
+		"gone":             {code: 67, status: store.Dropped, level: "WARN", permanent: "true", spans: []string{"queue ok ", "deliver ok dropped", "queue ok dropped"}},
+		"gone, disk full":  {code: 67, refusals: 2, status: store.Dropped, level: "WARN", permanent: "true", spans: []string{"queue ok ", "deliver ok dropped", "queue ok dropped"}},
+		"gone, but shared": {code: 67, shared: true, status: store.Dead, level: "ERROR", permanent: "true", spans: []string{"queue ok ", "deliver error dead", "queue error dead"}},
 	} {
-		t.Run(fmt.Sprint(tc.code), func(t *testing.T) {
-			r := newRig(t, time.Second)
-			var log bytes.Buffer
-			r.w.Log = slog.New(slog.NewTextHandler(&log, nil))
-			agent, err := target.New("agent", target.Config{
-				Type: "exec", Command: []string{"sh", "-c", fmt.Sprintf("exit %d", tc.code)}, Coalesce: true,
-				PermanentExitCodes: []int{65}, UnwatchExitCodes: []int{67},
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			r.w.Targets["agent"] = agent
-			var unwatched []string
-			r.w.Unwatch = func(_ context.Context, id string) {
-				if rows, err := r.s.Outbox(ctx, store.Dead, 10); err != nil || len(rows) != 2 {
-					t.Errorf("unwatched before the wakes were recorded dead: %+v, %v", rows, err)
+		t.Run(name, func(t *testing.T) {
+			r := newGoneRig(t, tc.code)
+			drop := r.w.Drop
+			r.w.Drop = func(ctx context.Context, c *store.Claim, errMsg string) (bool, error) {
+				if tc.refusals--; tc.refusals >= 0 {
+					return false, errors.New("database or disk is full")
 				}
-				unwatched = append(unwatched, id)
-			}
-			if _, _, err := r.s.InsertWatchWithBaseline(ctx, store.Watch{ID: "w", Subject: "pr", Spec: json.RawMessage(`{}`), Origin: store.OriginAPI, CreatedAt: r.now}, r.now, nil); err != nil {
-				t.Fatal(err)
-			}
-			for _, status := range []string{"open", "merged"} {
-				if _, err := r.s.Apply(ctx, r.now, store.Batch{Updates: []store.Update{{
-					Stream: store.WatchStream("w"), Subject: "pr", WatchID: "w", Targets: []string{"agent"},
-					Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
-						return transition.Evaluate(prev, transition.Observation{"status": status}, emitInitialPolicy, r.now)
-					},
-				}}}); err != nil {
-					t.Fatal(err)
+				if tc.shared {
+					return false, nil
 				}
+				return drop(ctx, c, errMsg)
 			}
 			if ok, err := r.w.DeliverOne(ctx, "agent"); !ok || err != nil {
 				t.Fatalf("DeliverOne = %v, %v", ok, err)
 			}
-			rows, err := r.s.Outbox(ctx, "", 10)
-			if err != nil || len(rows) != 2 {
-				t.Fatalf("rows = %+v, %v", rows, err)
-			}
-			for _, row := range rows {
-				if row.Status != tc.status || row.Attempts != 1 {
-					t.Errorf("row %d is %s after %d attempts, want %s after 1", row.ID, row.Status, row.Attempts, tc.status)
-				}
-			}
-			if !slices.Equal(unwatched, tc.unwatched) {
-				t.Errorf("unwatched %q, want %q", unwatched, tc.unwatched)
-			}
+			r.want(tc.status, 1, tc.spans...)
 			want := fmt.Sprintf(`level=%s msg="delivery failed" target=agent subject=pr event=2 watch_id=w attempt=1 permanent=%s exit_code=%d err=`, tc.level, tc.permanent, tc.code)
-			if !strings.Contains(log.String(), want) {
-				t.Errorf("log = %s, want %s", log.String(), want)
+			if !strings.Contains(r.log.String(), want) {
+				t.Errorf("log = %s, want %s", r.log.String(), want)
 			}
 		})
+	}
+}
+
+// A shutdown that interrupts a drop releases the wakes, and one right after it
+// changes nothing.
+func TestShutdownDuringADrop(t *testing.T) {
+	for name, tc := range map[string]struct {
+		early    bool
+		status   string
+		attempts int
+		spans    []string
+	}{
+		"before the commit": {true, store.Pending, 0, []string{"queue ok ", "deliver error released"}},
+		"after the commit":  {false, store.Dropped, 1, []string{"queue ok ", "deliver ok dropped", "queue ok dropped"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newGoneRig(t, 67)
+			cctx, cancel := context.WithCancel(ctx)
+			drop := r.w.Drop
+			r.w.Drop = func(ctx context.Context, c *store.Claim, errMsg string) (bool, error) {
+				if tc.early {
+					cancel()
+				}
+				defer cancel()
+				return drop(ctx, c, errMsg)
+			}
+			if ok, err := r.w.DeliverOne(cctx, "agent"); !ok || err != nil {
+				t.Fatalf("DeliverOne = %v, %v", ok, err)
+			}
+			r.want(tc.status, tc.attempts, tc.spans...)
+			if strings.Contains(r.log.String(), `level=WARN msg="delivery failed"`) == tc.early {
+				t.Errorf("log = %s with its wakes %s", r.log.String(), tc.status)
+			}
+			if _, err := r.s.Watch(ctx, "w"); errors.Is(err, store.ErrNotFound) == tc.early {
+				t.Errorf("watch = %v with its wakes %s", err, tc.status)
+			}
+		})
+	}
+}
+
+// goneRig has two wakes of an API watch for a command that exits with code.
+type goneRig struct {
+	*rig
+	log, spans bytes.Buffer
+}
+
+func newGoneRig(t *testing.T, code int) *goneRig {
+	t.Helper()
+	r := &goneRig{rig: newRig(t, time.Millisecond)}
+	r.w.Log, r.w.Spans = slog.New(slog.NewTextHandler(&r.log, nil)), trace.NewLogger(&r.spans)
+	agent, err := target.New("agent", target.Config{
+		Type: "exec", Command: []string{"sh", "-c", fmt.Sprintf("exit %d", code)}, Coalesce: true,
+		PermanentExitCodes: []int{65}, UnwatchExitCodes: []int{67},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.w.Targets["agent"] = agent
+	r.w.Drop = func(ctx context.Context, c *store.Claim, errMsg string) (bool, error) {
+		dropped, _, err := r.s.Drop(ctx, c, func(store.Watch) bool { return true }, errMsg)
+		return dropped, err
+	}
+	if _, _, err := r.s.InsertWatchWithBaseline(ctx, store.Watch{ID: "w", Subject: "pr", Spec: json.RawMessage(`{}`), Origin: store.OriginAPI, CreatedAt: r.now}, r.now, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, status := range []string{"open", "merged"} {
+		if _, err := r.s.Apply(ctx, r.now, store.Batch{Updates: []store.Update{{
+			Stream: store.WatchStream("w"), Subject: "pr", WatchID: "w", Targets: []string{"agent"},
+			Eval: func(prev transition.Snapshot) (transition.Snapshot, *transition.Transition, error) {
+				return transition.Evaluate(prev, transition.Observation{"status": status}, emitInitialPolicy, r.now)
+			},
+		}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return r
+}
+
+// want checks both rows, and the spans, each as "op status outcome".
+func (r *goneRig) want(status string, attempts int, spans ...string) {
+	r.t.Helper()
+	rows, err := r.s.Outbox(ctx, "", 10)
+	if err != nil || len(rows) != 2 {
+		r.t.Fatalf("rows = %+v, %v", rows, err)
+	}
+	for _, row := range rows {
+		if row.Status != status || row.Attempts != attempts {
+			r.t.Errorf("row %d is %s after %d attempts, want %s after %d", row.ID, row.Status, row.Attempts, status, attempts)
+		}
+	}
+	var got []string
+	for line := range strings.Lines(r.spans.String()) {
+		var s struct{ Op, Status, Outcome string }
+		if err := json.Unmarshal([]byte(line), &s); err != nil {
+			r.t.Fatal(err)
+		}
+		got = append(got, strings.TrimPrefix(s.Op, "rouse.")+" "+s.Status+" "+s.Outcome)
+	}
+	if !slices.Equal(got, spans) {
+		r.t.Errorf("spans = %q, want %q", got, spans)
 	}
 }

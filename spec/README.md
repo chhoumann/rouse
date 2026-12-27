@@ -34,7 +34,7 @@ Checked properties:
 
 ## RouseWatch
 
-A poll is claimed and answered in one step and committed in a later one. A delivery is claimed, answered by the target, and recorded in three. An answer may be lost: the target took the wake, but the worker saw an error. A target may also reject a wake for good. When it does so because the recipient is gone, rouse unwatches, which is the `Unwatch` step. A graceful shutdown refunds the attempt it cut short, and a crash does not. A refused row waits, for its backoff or a `Retry-After`. The model has no clock, so `Elapse` lets any of the waiting rows come due. A coalescing claim takes the pending rows up to the first that waits. An operator may retry a dead or pending row, which ends its wait. `MaxAttempts` stands in for `retry_deadline` too: both end a refused row by itself, the oldest of a claim first. `Threshold` is an `outage_after` that counts failures. One that is a duration needs a clock, so the model leaves it out. `RouseWatch.cfg` checks a coalescing target and `RouseWatchFifo.cfg` one that is not.
+A poll is claimed and answered in one step and committed in a later one. A delivery is claimed, answered by the target, and recorded in three. An answer may be lost: the target took the wake, but the worker saw an error. A target may also reject a wake for good, or say that its recipient is gone. The second drops the wake and ends an active watch in one step, as the modeled watch was added through the API and has no other target. Any other watch gets a plain rejection. A graceful shutdown refunds the attempt it cut short, and a crash does not. A refused row waits, for its backoff or a `Retry-After`. The model has no clock, so `Elapse` lets any of the waiting rows come due. A coalescing claim takes the pending rows up to the first that waits. An operator may retry a dead, dropped or pending row, which ends its wait. `MaxAttempts` stands in for `retry_deadline` too: both end a refused row by itself, the oldest of a claim first. `Threshold` is an `outage_after` that counts failures. One that is a duration needs a clock, so the model leaves it out. `RouseWatch.cfg` checks a coalescing target and `RouseWatchFifo.cfg` one that is not.
 
 | Property | Kind | Meaning |
 |---|---|---|
@@ -52,8 +52,9 @@ A poll is claimed and answered in one step and committed in a later one. A deliv
 | `ClaimsInOrder` | action property | a claim takes the oldest pending row, or also those behind it without a gap |
 | `WaitsAreKept` | action property | no claim takes a row that still waits, not even one that a retry of an older row starts |
 | `DeadHasACause` | action property | a row dies exactly when its delivery ends in a rejection for good or in a refusal that uses up `max_attempts`, so never while pending |
-| `SettledIsFinal` | action property | only an operator's retry reopens a dead row, and nothing reopens a delivered one |
-| `EventuallySettled` | liveness | every wake is delivered or dead in the end |
+| `DropEndsTheWatch` | action property | a row is dropped exactly when its delivery finds the recipient gone, and that step ends an active watch but leaves a retired one |
+| `SettledIsFinal` | action property | only an operator's retry reopens a dead or dropped row, and nothing reopens a delivered one |
+| `EventuallySettled` | liveness | every wake is delivered, dead or dropped in the end |
 | `DeadlineRetires` | liveness | a watch past its deadline retires |
 
 ## Run TLC
@@ -65,14 +66,14 @@ for run in RouseCore:RouseCore RouseCore:RouseBudget RouseWatch:RouseWatch Rouse
 done
 ```
 
-Last run of each module (TLC 1.7.4; `RouseCore` with 3 workers per run, `RouseWatch` with 4 on a faster but busy machine), with no error found and 0 states left on the queue in each. `TestSpockModel` in [rouse_core_test.go](rouse_core_test.go) holds the distinct state counts and depths, which TLC and Spock agree on.
+Last run of each module (TLC 1.7.4; `RouseCore` with 3 workers per run, `RouseWatch` with 8 on a faster but busy machine), with no error found and 0 states left on the queue in each. `TestSpockModel` in [rouse_core_test.go](rouse_core_test.go) holds the distinct state counts and depths, which TLC and Spock agree on.
 
 | Config | Spock model | Time |
 |---|---|---|
 | `RouseCore.cfg` | `rouse_core` | 15min 05s |
 | `RouseBudget.cfg` | `budget` | 5min 08s |
-| `RouseWatch.cfg` | `coalesce` | 44s |
-| `RouseWatchFifo.cfg` | `fifo` | 35s |
+| `RouseWatch.cfg` | `coalesce` | 3min 35s |
+| `RouseWatchFifo.cfg` | `fifo` | 2min 19s |
 
 Each `RouseCore` property was also checked against a mutant that breaks it. TLC reported the violation, or Spock where marked:
 
@@ -112,6 +113,13 @@ The `RouseWatch` mutants ran on Spock:
 | a rejected row is retried | `DeadHasACause` |
 | `unwatch` marks a pending row dead | `DeadHasACause` |
 | a wake is queued as dead | `DeadHasACause` |
+| a recipient that is gone leaves its wake dead | `DeadHasACause` |
+| a rejection drops the wake | `DeadHasACause` |
+| a recipient that is gone leaves the watch active | `DropEndsTheWatch` |
+| a recipient that is gone deletes a retired watch | `DropEndsTheWatch` |
+| a recipient that is gone returns its wake to pending | `DropEndsTheWatch` |
+| `unwatch` drops a pending row | `DropEndsTheWatch` |
+| a wake is queued as dropped | `DropEndsTheWatch` |
 | drop fairness for `Expire` | `DeadlineRetires` |
 
 Raising any `Max` bound grows the state space fast.

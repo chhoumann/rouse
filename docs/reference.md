@@ -90,7 +90,7 @@ api_tokens:                   # named, individually revocable client tokens (pre
     revoked: true
 github_api_url: https://api.github.com
 dedupe_ttl: 24h               # how long webhook delivery IDs are remembered (default for good)
-retention: 30d                # how long delivered/dead outbox rows, events, retired API watches, and idle snapshots are kept (default for good, as with off or 0s)
+retention: 30d                # how long settled outbox rows, events, retired API watches, and idle snapshots are kept (default for good, as with off or 0s)
 max_db_bytes: 1000000000      # prune the oldest events and their settled wakes above this (default no limit)
 prune_interval: 1h            # how often those three are applied (default 1h, or dedupe_ttl or retention if shorter)
 outage_after: 5               # poll failures in a row, or how long they go on (10m), before one error wake (default 5)
@@ -120,7 +120,7 @@ targets:
     backoff_max: 5m           # up to this (default 5m)
     concurrency: 4            # deliveries in flight at once (default no limit)
     permanent_exit_codes: [65] # exec only: mark the wake dead at once (default none)
-    unwatch_exit_codes: [67]   # exec only: the same, and unwatch (default none)
+    unwatch_exit_codes: [67]   # exec only: drop the wake and unwatch (default none)
   bot:
     type: webhook
     url: https://bot.example.com/wake
@@ -173,7 +173,7 @@ A route whose `delivery_header` is `X-GitHub-Delivery` takes deliveries of up to
 
 A shutdown stops polls and deliveries at once and lets HTTP requests under way finish. Without a `shutdown_timeout`, how long that may take is up to whoever stops the daemon, such as systemd's `TimeoutStopSec`. A second `SIGTERM` or `SIGINT` ends it at once.
 
-rouse keeps history until the config says otherwise. With `retention`, delivered and dead outbox rows, unreferenced events, retired API watches (completed or expired), dead snapshots for retired watches, and idle webhook route snapshots are pruned once older than that. It takes Go durations like `720h` or `<N>d`, and `off`, `0s`, or `0` for the default. With `max_db_bytes`, the oldest events and their delivered and dead wakes go, whatever their age, until the database uses no more than that. SQLite reuses the space it frees and does not shrink the file, so what counts is the part in use. If that is still over the limit with no history left, rouse logs a warning. Both apply every `prune_interval`. Active watches, config watches, actively reminded webhook route subjects, and pending or delivering outbox rows and their events are never pruned.
+rouse keeps history until the config says otherwise. With `retention`, delivered, dead and dropped outbox rows, unreferenced events, retired API watches (completed or expired), dead snapshots for retired watches, and idle webhook route snapshots are pruned once older than that. It takes Go durations like `720h` or `<N>d`, and `off`, `0s`, or `0` for the default. With `max_db_bytes`, the oldest events and their settled wakes go, whatever their age, until the database uses no more than that. SQLite reuses the space it frees and does not shrink the file, so what counts is the part in use. If that is still over the limit with no history left, rouse logs a warning. Both apply every `prune_interval`. Active watches, config watches, actively reminded webhook route subjects, and pending or delivering outbox rows and their events are never pruned.
 
 ### Failed deliveries
 
@@ -205,9 +205,9 @@ Some failures cannot get better. rouse marks these wakes dead after one attempt 
 - **`exec`**: the command exits with a code from `permanent_exit_codes` or `unwatch_exit_codes`, each from 1 to 255. Both lists are empty by default, since rouse cannot know what a command means by its codes. Every other code, a signal and a timeout are retried. A wake is also dead at once if its command cannot be built: a template reads a field the wake lacks, or the OS refuses the arguments as too long. Give a wrapper script codes of its own, such as `65` (`EX_DATAERR`) and `67` (`EX_NOUSER`) from `sysexits.h`, and do not list `1`, which most programs use for any error. `ssh` passes on the remote command's code and exits with `255` when it cannot connect, so do not list `255` for an `ssh` command.
 - **`webhook`**: the receiver answers `400`, `410`, `413`, `414`, `415` or `422`, which blame the request itself or say that the resource is gone for good. A `413` with a valid `Retry-After` is temporary and is retried. Every other status and a failed connection are retried. That includes `401`, `403` and `404`, which a receiver may answer while a token is rotated or a backend behind a proxy restarts.
 
-An exit code from `unwatch_exit_codes` also says that the recipient is gone for good, such as a closed chat session. rouse then removes the watch as `rouse unwatch` does, so that it stops polling and queues no more wakes. It keeps a watch that also delivers to a second target or webhook, one that has already completed or expired, and one that the config declares. Wakes the watch had already queued are still tried, and die the same way.
+An exit code from `unwatch_exit_codes` also says that the recipient is gone for good, such as a closed chat session. That is no fault if the wake comes from a watch that was added through the API and delivers nowhere else. rouse then marks the wake `dropped` instead of dead, logs the failure as `level=WARN`, and in the same transaction removes the watch as `rouse unwatch` does, so that it stops polling and queues no more wakes. A watch that has already completed or expired stays, and its wake is dropped too. Wakes the watch had already queued are still tried, and are dropped the same way. The wake is dead, and any watch behind it stays, if it comes from a route, from a watch the config declares, or from one that also delivers to a second target or webhook.
 
-`rouse outbox --status dead` lists dead wakes, and `rouse outbox retry <id>` makes a dead or waiting one due now and counts its attempts from zero. It does not move its `retry_deadline`, which still counts from when the wake was queued: past it, the wake gets one attempt and is dead again if that fails. Later wakes for the same subject keep their own wait, also with `coalesce`. Dead wakes are otherwise kept for `retention`.
+`rouse outbox --status dead` lists dead wakes and `--status dropped` the dropped ones. `rouse outbox retry <id>` makes a dead, dropped or waiting one due now and counts its attempts from zero. It does not move its `retry_deadline`, which still counts from when the wake was queued: past it, the wake gets one attempt and is dead again if that fails. Later wakes for the same subject keep their own wait, also with `coalesce`. Dead and dropped wakes are otherwise kept for `retention`.
 
 ### Health
 
@@ -215,10 +215,10 @@ An exit code from `unwatch_exit_codes` also says that the recipient is gone for 
 
 | Field | Meaning |
 |---|---|
-| `retrying` | wakes that have failed at least once and are neither delivered nor dead, also while an attempt runs |
+| `retrying` | wakes that have failed at least once and are still to be delivered or given up, also while an attempt runs |
 | `oldest_retrying_at` | when the oldest of them was queued; absent without any |
 | `max_retrying_attempts` | the most attempts any of them has had |
-| `last_dead_at` | when a wake last went dead; absent once no dead wake is kept |
+| `last_dead_at` | when a wake last went dead, which a dropped one never does; absent once no dead wake is kept |
 
 `outbox` in the same response counts all wakes by status. A probe can alert once `oldest_retrying_at` is further back than its receivers may be away, and on a recent `last_dead_at`, which stops by itself where the `dead` count stays up until `retention` passes.
 
@@ -302,12 +302,12 @@ rouse carries [W3C Trace Context](https://www.w3.org/TR/trace-context-1/) from t
 | Op | Parent | Duration | Outcomes |
 |---|---|---|---|
 | `rouse.ingress` | the caller's span, the folded delivery's, or none | the request, or the poll or expiry behind the wake | `enqueued`, `folded`, `duplicate`, `suppressed` |
-| `rouse.queue` | the ingress | from the commit to the start of this attempt, earlier attempts included | `coalesced`, `dead` |
-| `rouse.deliver` | the queue wait | the attempt | `retry`, `dead`, `released` |
+| `rouse.queue` | the ingress | from the commit to the start of this attempt, earlier attempts included | `coalesced`, `dead`, `dropped` |
+| `rouse.deliver` | the queue wait | the attempt | `retry`, `dead`, `dropped`, `released` |
 
 `parent_id` is `""` at the root. `status` is `ok` or `error`. `http_status` is there only when an HTTP response was: the one rouse sent for a request, or the one a webhook answered with. `outcome` is there when the status does not say it all. A request that wakes no one still logs its ingress, as `duplicate` (a delivery ID seen before) or `suppressed` (no change, or one the policy keeps silent). A poll logs only when it queues a wake.
 
-Every attempt logs a queue wait and a delivery. A coalesced delivery belongs to the trace of its newest wake. Each earlier wake ends its own trace with one `rouse.queue` span once the group is delivered (`coalesced`) or the wake dies (`dead`). A wake whose target is gone from the config ends the same way, as `dead`. `released` is an attempt that a shutdown cut short, which runs again at the next start. Wakes queued by a rouse without tracing get a new trace at each attempt.
+Every attempt logs a queue wait and a delivery. A coalesced delivery belongs to the trace of its newest wake. Each earlier wake ends its own trace with one `rouse.queue` span once the group is delivered (`coalesced`), or the wake dies (`dead`) or is dropped (`dropped`). The last is no fault, so both spans of a dropped wake have the status `ok`. A wake whose target is gone from the config ends the same way, as `dead`. `released` is an attempt that a shutdown cut short, which runs again at the next start. Wakes queued by a rouse without tracing get a new trace at each attempt.
 
 ## Verification
 

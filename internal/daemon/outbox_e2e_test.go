@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -160,8 +162,73 @@ routes:
 	})
 }
 
+// A recipient that is gone is no fault: whatever has become of the watch that
+// wakes it, the wake is dropped, and a health probe sees no dead one.
+func TestGoneRecipientDropsItsWakes(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	var value atomic.Int64
+	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/expired" { // Only its expiry wakes.
+			fmt.Fprint(w, `{"v":0}`)
+			return
+		}
+		fmt.Fprintf(w, `{"v":%d}`, value.Load())
+	}))
+	defer src.Close()
+	found := filepath.Join(t.TempDir(), "gone")
+	h := start(t, fmt.Sprintf(`
+targets:
+  chat: {type: exec, command: [sh, -c, "until [ -e '%s' ]; do sleep 0.01; done; exit 67"], unwatch_exit_codes: [67]}
+`, found))
+	watch := func(name string, spec api.WatchSpec) string {
+		spec.Kind, spec.Ref, spec.Fields, spec.Interval, spec.Target = "http.json", src.URL+"/"+name, map[string]string{"v": "v"}, "20ms", "chat"
+		return h.watch(spec).ID
+	}
+	active, unwatched := watch("active", api.WatchSpec{}), watch("unwatched", api.WatchSpec{})
+	completed := watch("completed", api.WatchSpec{Policy: api.PolicySpec{AutoComplete: transition.Match{"v": {In: []string{"1"}}}}})
+	expired := watch("expired", api.WatchSpec{TTL: "1s"})
+	value.Store(1)
+	eventually(t, "every wake to be under way", func() bool {
+		rows, err := h.client.Outbox(ctx, "delivering", 0)
+		return err == nil && len(rows) == 4
+	})
+	if err := h.client.DeleteWatch(ctx, unwatched); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(found, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	eventually(t, "every wake to settle", func() bool {
+		s, err := h.client.Status(ctx)
+		return err == nil && s.Outbox["pending"]+s.Outbox["delivering"] == 0
+	})
+	s, err := h.client.Status(ctx)
+	if err != nil || s.Outbox["dead"] != 0 || !s.Delivery.LastDeadAt.IsZero() || s.Outbox["dropped"] != 4 {
+		t.Fatalf("outbox %v, delivery %+v, %v; want 4 dropped wakes and none dead", s.Outbox, s.Delivery, err)
+	}
+	if rows, err := h.client.Outbox(ctx, "dropped", 0); err != nil || len(rows) != 4 || rows[0].Status != "dropped" || rows[0].Attempts != 1 {
+		t.Errorf("dropped rows = %+v, %v", rows, err)
+	}
+	if rows, err := h.client.Outbox(ctx, "dead", 0); err != nil || len(rows) != 0 {
+		t.Errorf("dead rows = %+v, %v", rows, err)
+	}
+	if _, err := h.client.Outbox(ctx, "bogus", 0); err == nil || !strings.Contains(err.Error(), "dropped") {
+		t.Errorf("unknown status: %v, want an error that lists dropped", err)
+	}
+	if _, err := h.client.Watch(ctx, active); !api.IsNotFound(err) {
+		t.Errorf("the active watch: %v, want it gone", err)
+	}
+	eventually(t, "its poller to go", func() bool { return !h.hasPoller(active) })
+	if c, e := h.get(completed).Status, h.get(expired).Status; c != store.Completed || e != store.Expired {
+		t.Errorf("the retired watches are %s and %s", c, e)
+	}
+}
+
 // A command that reports its recipient gone ends the watch behind the wake, but
-// only one that wakes nobody else and that the config does not declare.
+// only one that wakes nobody else and that the config does not declare. The
+// wakes of any other watch, and of a route, are dead.
 func TestGoneRecipientUnwatches(t *testing.T) {
 	t.Parallel()
 	var value atomic.Int64
@@ -178,6 +245,8 @@ targets:
   bot: {type: webhook, url: %s}
 watches:
   - {id: declared, kind: http.json, ref: "%s/declared", fields: {v: v}, target: gone, interval: 20ms}
+routes:
+  - {name: alerts, auth: {type: none}, subject: "{{.rule}}", fields: {status: status}, targets: [gone]}
 `, bot.srv.URL, src.URL))
 	watch := func(name string, spec api.WatchSpec) string {
 		spec.Kind, spec.Ref, spec.Fields, spec.Interval = "http.json", src.URL+"/"+name, map[string]string{"v": "v"}, "20ms"
@@ -185,14 +254,16 @@ watches:
 	}
 	gone := watch("gone", api.WatchSpec{Target: "gone"})
 	kept := map[string]string{
-		"declared by the config":  "declared",
-		"also wakes a webhook":    watch("both", api.WatchSpec{Target: "gone", Webhook: &target.WebhookSpec{Target: "bot"}}),
-		"only a permanent error":  watch("permanent", api.WatchSpec{Target: "permanent"}),
-		"only a transient error":  watch("asleep", api.WatchSpec{Target: "asleep"}),
-		"completed by the change": watch("done", api.WatchSpec{Target: "gone", Policy: api.PolicySpec{AutoComplete: transition.Match{"v": {In: []string{"1"}}}}}),
+		"declared by the config": "declared",
+		"also wakes a webhook":   watch("both", api.WatchSpec{Target: "gone", Webhook: &target.WebhookSpec{Target: "bot"}}),
+		"only a permanent error": watch("permanent", api.WatchSpec{Target: "permanent"}),
+		"only a transient error": watch("asleep", api.WatchSpec{Target: "asleep"}),
 	}
 	h.polled("declared")
 	value.Store(1)
+	if code, out := h.post("/hooks/alerts", http.Header{}, `{"rule":"cpu","status":"firing"}`); code != http.StatusAccepted {
+		t.Fatalf("post: %d %v", code, out)
+	}
 
 	eventually(t, "the watch to be unwatched", func() bool {
 		_, err := h.client.Watch(context.Background(), gone)
@@ -201,21 +272,27 @@ watches:
 	eventually(t, "its poller to go", func() bool { return !h.hasPoller(gone) })
 	eventually(t, "the other wakes to settle", func() bool {
 		dead, _ := h.client.Outbox(context.Background(), store.Dead, 0)
-		return len(dead) == 5 && len(bot.got()) == 1
+		return len(dead) == 4 && len(bot.got()) == 1
 	})
 	for why, id := range kept {
-		w := h.get(id)
-		if want := map[bool]string{true: store.Completed, false: store.Active}[why == "completed by the change"]; w.Status != want {
-			t.Errorf("watch %s is %s, want %s", why, w.Status, want)
+		if w := h.get(id); w.Status != store.Active {
+			t.Errorf("watch %s is %s, want active", why, w.Status)
 		}
 	}
 	dead, err := h.client.Outbox(context.Background(), store.Dead, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
+	subjects := map[string]bool{}
 	for _, row := range dead {
+		subjects[row.Subject] = true
 		if row.Attempts != 1 {
 			t.Errorf("%s died after %d attempts, want 1", row.Subject, row.Attempts)
+		}
+	}
+	for _, name := range []string{h.get("declared").Subject, h.get(kept["also wakes a webhook"]).Subject, h.get(kept["only a permanent error"]).Subject, "cpu"} {
+		if !subjects[name] {
+			t.Errorf("the wake for %s is not among the dead: %v", name, subjects)
 		}
 	}
 	eventually(t, "status to show the retries and the deaths", func() bool {

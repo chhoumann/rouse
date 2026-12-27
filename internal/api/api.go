@@ -267,7 +267,7 @@ type Status struct {
 // DeliveryHealth describes the wakes targets refuse, for a health probe to put
 // its own limits on.
 type DeliveryHealth struct {
-	// Retrying counts the wakes that have failed and are neither delivered nor dead.
+	// Retrying counts the wakes that have failed and are still to be settled.
 	Retrying int `json:"retrying"`
 	// OldestRetryingAt is when the oldest of them was queued.
 	OldestRetryingAt time.Time `json:"oldest_retrying_at,omitzero"`

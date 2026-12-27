@@ -1,11 +1,11 @@
 ---
 name: rouse
-description: Wait on a GitHub PR, issue, workflow run or whole repository, or any JSON endpoint, without polling. Use when you would otherwise run `gh pr checks --watch`, loop on `sleep`, or check back later on CI, reviews, merges, new issues or a deploy. Registers a watch in one command; rouse wakes you when the state changes.
+description: Wait on a GitHub PR, issue, workflow run or whole repository, or any JSON endpoint, without polling. Use when you would otherwise run `gh pr checks --watch`, default `gh run watch` (3s polling), loop on `sleep`, or check back later on CI, reviews, merges, new issues or a deploy. Registers a watch in one command; rouse wakes you when the state changes.
 ---
 
 # rouse
 
-rouse is a daemon that watches things for you and wakes you when they change. Once a watch is registered, do not poll, sleep in a loop, or keep a terminal open on `--watch` for the same condition.
+rouse is a daemon that watches things for you and wakes you when they change. Avoid `gh pr checks --watch`, default `gh run watch` (3s polling), and `sleep` loops, and do not keep polling once a watch is registered. When the session can be woken, use `rouse watch pr` for PRs and `rouse watch run` for post-merge or non-PR workflow runs; if waiting inline, use `gh event listen` for GitHub PRs or at most one `gh run watch --interval 60` for a non-PR run.
 
 ## Watch a pull request
 

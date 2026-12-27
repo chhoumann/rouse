@@ -185,7 +185,7 @@ func New(cfg Config, opts Options) (*Daemon, error) {
 		pollers:       map[string]*poller{},
 	}
 	d.fetcher = source.NewFetcher(d.now)
-	d.github = &source.GitHub{BaseURL: cfg.GitHubAPIURL, Fetcher: d.fetcher, Token: &source.Token{}}
+	d.github = &source.GitHub{BaseURL: cfg.GitHubAPIURL, Fetcher: d.fetcher, Token: &source.Token{}, Log: d.log}
 	d.kinds = newKinds(d.github, d.fetcher)
 	for _, limit := range []struct {
 		name  string

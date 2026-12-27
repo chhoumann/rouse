@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net/http"
 	"net/url"
@@ -78,6 +79,7 @@ type GitHub struct {
 	BaseURL string
 	Fetcher *Fetcher
 	Token   *Token
+	Log     *slog.Logger // nil means slog.Default
 	// PointsPerMinute is the REST budget all polls share, 0 for GitHub's
 	// documented 900. A GitHub Enterprise Server sets its own.
 	PointsPerMinute int
@@ -213,8 +215,8 @@ func (l *pager) read(optional bool) []any {
 	l.next = ""
 	l.page++
 	resp, err := l.p.getAt(at, l.version)
-	if optional && l.page == 1 && isNotFound(err) {
-		l.p.noteNotFound(at, l.url)
+	if optional && l.page == 1 && isStatus(err, http.StatusNotFound) {
+		l.p.noteMissing(at, l.url, http.StatusNotFound)
 		return nil
 	}
 	if err != nil {
@@ -318,18 +320,20 @@ func (l *pager) rest(optional bool) []any {
 	return items
 }
 
-func isNotFound(err error) bool {
+func isStatus(err error, code int) bool {
 	var se *StatusError
-	return errors.As(err, &se) && se.Code == http.StatusNotFound
+	return errors.As(err, &se) && se.Code == code
 }
 
-func (p *poll) noteNotFound(url, list string) {
-	prev, cached := p.cache.load(url)
-	fresh := !cached || !prev.notFound || prev.unreported
-	p.cache.store(url, entry{notFound: true, unreported: fresh, list: list})
-	if fresh {
-		p.note(true, nil)
-	}
+// noteMissing records that url answered status, 404 or 403, and that the poll
+// goes on without it. It reports whether that is new since the last poll.
+func (p *poll) noteMissing(url, list string, status int) bool {
+	prev, _ := p.cache.load(url)
+	changed := prev.missing != status
+	fresh := changed || prev.unreported
+	p.cache.store(url, entry{missing: status, unreported: fresh, list: list})
+	p.note(fresh, nil)
+	return changed
 }
 
 // list fetches every page of url. key names the array in an object page.
@@ -962,7 +966,8 @@ func legacyIdentity(h string) string {
 // and read it anew after each run, which moves every page. GitHub keeps a
 // workflow active after its file is deleted, so only the file tells that its
 // last result is history. Without it, a workflow goes with its runs on the
-// newest pages.
+// newest pages. If the token may not read the files, the other workflows are
+// "unknown".
 func (p *poll) repoWorkflows(r Ref, branch string) map[string]any {
 	newest := map[int64]any{}
 	// A list that goes on past its newest page holds older runs than oldest there.
@@ -989,15 +994,16 @@ func (p *poll) repoWorkflows(r Ref, branch string) map[string]any {
 	slices.SortFunc(cut, func(a, b cutList) int { return cmp.Compare(b.oldest, a.oldest) })
 
 	var asked []any
+	readable := true
 	if len(cut) > 0 {
 		var all []any
 		var files map[string]bool
 		p.parallel(
 			func() { all = p.list(p.g.repoURL(r, "/actions/workflows"), "workflows") },
-			func() { files = p.workflowFiles(r) },
+			func() { files, readable = p.workflowFiles(r) },
 		)
 		for _, w := range all {
-			if str(w, "state") == "active" && files[str(w, "path")] {
+			if str(w, "state") == "active" && (files[str(w, "path")] || !readable) {
 				asked = append(asked, w)
 			}
 		}
@@ -1010,8 +1016,21 @@ func (p *poll) repoWorkflows(r Ref, branch string) map[string]any {
 			if found[i] != nil && num(found[i], "id") >= c.oldest {
 				return
 			}
-			if run := p.newestBranchRun(p.runs(r, fmt.Sprintf("/workflows/%d", id), c.filter)); run != nil {
-				found[i] = newerRun(found[i], run)
+			if !readable {
+				found[i] = nil // Its file may be gone, so its last run may be history.
+				return
+			}
+			list := p.runs(r, fmt.Sprintf("/workflows/%d", id), c.filter)
+			for list.more() {
+				page := list.read(true)
+				if page == nil {
+					found[i] = nil // The workflow is gone since it was listed, or the poll failed.
+					return
+				}
+				if runs := branchRuns(page); len(runs) > 0 {
+					found[i] = newerRun(found[i], runs[0])
+					break
+				}
 			}
 		}
 	})
@@ -1046,16 +1065,24 @@ func (p *poll) repoWorkflows(r Ref, branch string) map[string]any {
 }
 
 // workflowFiles holds the path of each file in the default branch's workflow
-// folder. A repository without the folder answers 404.
-func (p *poll) workflowFiles(r Ref) map[string]bool {
+// folder. A repository without the folder answers 404. It reports false if the
+// token may not read the folder. A 403 for a rate limit still fails the poll.
+func (p *poll) workflowFiles(r Ref) (map[string]bool, bool) {
 	at := p.g.repoURL(r, "/contents/.github/workflows")
+	resp, err := p.get(at)
+	switch {
+	case isStatus(err, http.StatusNotFound):
+		p.noteMissing(at, "", http.StatusNotFound)
+		return nil, true
+	case isStatus(err, http.StatusForbidden):
+		if p.noteMissing(at, "", http.StatusForbidden) {
+			cmp.Or(p.g.Log, slog.Default()).Warn("the GitHub token lacks a permission, so a workflow without a recent run keeps its last state",
+				"repo", r.String(), "permission", "Contents: read")
+		}
+		return nil, false
+	}
 	var entries []struct {
 		Path string `json:"path"`
-	}
-	resp, err := p.get(at)
-	if isNotFound(err) {
-		p.noteNotFound(at, "")
-		return nil
 	}
 	if err == nil {
 		if err = transition.Decode(resp.body, &entries); err != nil {
@@ -1067,36 +1094,7 @@ func (p *poll) workflowFiles(r Ref) map[string]bool {
 	for _, e := range entries {
 		files[e.Path] = true
 	}
-	return files
-}
-
-// newestBranchRun reads a workflow's own list back to its newest run that is not
-// for a pull request, or returns nil without one. A run for a pull request stays
-// one, so once a poll has read a list of nothing else to its end, later ones
-// read back only to the newest run it had.
-func (p *poll) newestBranchRun(list *pager) any {
-	first := list.next
-	known, _ := p.cache.load(first)
-	var newest int64
-	for list.more() {
-		page := list.read(false)
-		if p.failed() {
-			return nil
-		}
-		if len(page) > 0 {
-			newest = max(newest, num(page[0], "id"))
-			if oldestRun(page) <= known.pullsTo {
-				list.next = ""
-			}
-		}
-		if runs := branchRuns(page); len(runs) > 0 {
-			return runs[0]
-		}
-	}
-	e, _ := p.cache.load(first)
-	e.pullsTo = newest
-	p.cache.store(first, e)
-	return nil
+	return files, true
 }
 
 // runs lists the runs of the repository, or of the workflow at path, newest first.

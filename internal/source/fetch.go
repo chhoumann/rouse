@@ -41,7 +41,7 @@ type entry struct {
 	etag, lastModified string
 	link               string // the Link header, which a 304 may leave out
 	body               []byte
-	notFound           bool
+	missing            int // the status of an answer a poll goes on without, 404 or 403, or 0
 	// unreported marks a response whose poll has not been committed. It stays
 	// fresh, also when the next poll gets a 304 for it.
 	unreported bool
@@ -50,9 +50,6 @@ type entry struct {
 	version string
 	list    string // the list this is a page of, or ""
 	dropped bool   // the response was no good, so the next poll asks anew
-	// pullsTo is the ID up to which a list of workflow runs holds only runs for
-	// pull requests, on every page. See newestBranchRun.
-	pullsTo int64
 }
 
 // Next starts a poll that reads c, which may be nil.
@@ -297,7 +294,7 @@ func (f *Fetcher) fetch(ctx context.Context, cache *Cache, url string, header ht
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusNotModified && cached && !prev.notFound {
+	if resp.StatusCode == http.StatusNotModified && cached && prev.missing == 0 {
 		prev.link = cmp.Or(strings.Join(resp.Header.Values("Link"), ", "), prev.link)
 		cache.store(url, prev)
 		return response{body: prev.body, fresh: prev.unreported, notModified: true, link: prev.link, header: resp.Header}, nil

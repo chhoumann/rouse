@@ -89,6 +89,8 @@ type Repo struct {
 	// DeletedWorkflows holds the IDs of workflows whose file is gone from the
 	// default branch. GitHub goes on listing them, in the state they had.
 	DeletedWorkflows []int64
+	// ContentsDenied answers 403 for its files, as to a token without the permission.
+	ContentsDenied bool
 	// ActionsDisabled answers 404 for its workflow runs.
 	ActionsDisabled bool
 }
@@ -597,6 +599,12 @@ func (s *Server) workflowFiles(w http.ResponseWriter, r *http.Request) {
 	defer s.mu.Unlock()
 	files := []any{}
 	if repo := s.repos[r.PathValue("o")+"/"+r.PathValue("r")]; repo != nil {
+		if repo.ContentsDenied {
+			w.Header().Set("X-RateLimit-Remaining", "4999")
+			w.WriteHeader(http.StatusForbidden)
+			w.Write([]byte(`{"message":"Resource not accessible by personal access token","status":"403"}`))
+			return
+		}
 		for _, workflow := range repo.workflows() {
 			w := workflow.(map[string]any)
 			path := w["path"].(string)

@@ -1873,6 +1873,37 @@ func TestRepoWorkflowOffTheNewestPageKeepsItsState(t *testing.T) {
 	wantEvents(t, h.events(w.Subject), "substantive: github.repo:acme/app: workflows changed (-workflow:CI), workflows_state failure -> success")
 }
 
+// Without access to the repository's files, a watch still wakes on all else, and
+// a workflow off GitHub's newest page keeps its state.
+func TestRepoWithoutAccessToContentsStillWakes(t *testing.T) {
+	t.Parallel()
+	gh := fakegithub.New()
+	defer gh.Close()
+	sync := func(n int64) fakegithub.Check {
+		return fakegithub.Check{Name: "Sync", Status: "completed", Conclusion: "success", WorkflowID: 2, RunNumber: n}
+	}
+	gh.SetRepo("acme/app", func(r *fakegithub.Repo) {
+		r.ContentsDenied = true
+		r.Runs = []fakegithub.Check{{Name: "CI", Status: "completed", Conclusion: "failure", WorkflowID: 1, RunNumber: 1}, sync(1)}
+	})
+	h := startGitHub(t, gh)
+	w := h.watch(api.WatchSpec{Kind: "github.repo", Ref: "acme/app", Target: "a", Interval: "20ms"})
+	h.polled(w.ID)
+	gh.SetRepo("acme/app", func(r *fakegithub.Repo) {
+		for n := range int64(101) {
+			r.Runs = append(r.Runs, sync(n+2))
+		}
+	})
+	h.polled(w.ID)
+	gh.SetIssue("acme/app#1", func(i *fakegithub.Issue) { i.Title = "hi" })
+	h.polled(w.ID)
+	events := h.events(w.Subject)
+	wantEvents(t, events, "substantive: github.repo:acme/app: issues changed (+#1)")
+	if got := repoEvent(t, events[0]).State.Workflows["workflow:CI"]; got != "failure" {
+		t.Errorf("CI = %q, want its last state, failure", got)
+	}
+}
+
 // GitHub lists a workflow as active for good, also after its file is deleted. Its
 // last run failed long ago, so a watch from before rouse asked workflows for
 // their own runs never read it. It must not wake that watch, nor hide the next

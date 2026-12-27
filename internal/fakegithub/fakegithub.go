@@ -183,6 +183,7 @@ func New() *Server {
 	mux.HandleFunc("GET /repos/{o}/{r}/commits/{sha}/status", s.commitList("statuses", func(c commit) []any { return statuses(c.statuses) }))
 	mux.HandleFunc("GET /repos/{o}/{r}/actions/runs", s.actionsRuns)
 	mux.HandleFunc("GET /repos/{o}/{r}/actions/runs/{n}", s.run)
+	mux.HandleFunc("GET /repos/{o}/{r}/actions/workflows/{id}/runs", s.actionsRuns)
 	mux.HandleFunc("GET /repos/{o}/{r}/actions/workflows", s.workflows)
 	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
@@ -503,8 +504,12 @@ func (s *Server) repoComments(w http.ResponseWriter, r *http.Request) {
 	s.writePage(w, r, append([]any{}, out...), "")
 }
 
-// actionsRuns serves the workflow runs of one commit, by head_sha, or else
-// of the repository, filtered by branch and event as GitHub does.
+// maxFilteredRuns is where GitHub ends a filtered list of workflow runs.
+const maxFilteredRuns = 1000
+
+// actionsRuns serves the workflow runs of one commit, by head_sha, or else of
+// the repository or one of its workflows, filtered by branch and event as
+// GitHub does.
 func (s *Server) actionsRuns(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	repo := s.repos[r.PathValue("o")+"/"+r.PathValue("r")]
@@ -543,6 +548,9 @@ func (s *Server) actionsRuns(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		listed[run] = true
+		if id := r.PathValue("id"); id != "" && id != strconv.FormatInt(workflowID(c), 10) {
+			continue
+		}
 		c.HeadBranch, c.Event = cmp.Or(c.HeadBranch, repo.DefaultBranch), cmp.Or(c.Event, "push")
 		if b := q.Get("branch"); b != "" && c.HeadBranch != b {
 			continue
@@ -552,6 +560,7 @@ func (s *Server) actionsRuns(w http.ResponseWriter, r *http.Request) {
 		}
 		runs = append(runs, c)
 	}
+	runs = runs[:min(len(runs), maxFilteredRuns)]
 	out := workflowRuns(runs)
 	for i, c := range runs {
 		out[i].(map[string]any)["id"] = ids[[2]int64{workflowID(c), c.RunNumber}]

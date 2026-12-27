@@ -167,9 +167,10 @@ func run(name string, id, number int64, conclusion string) fakegithub.Check {
 	return fakegithub.Check{Name: name, Status: "completed", Conclusion: conclusion, WorkflowID: id, RunNumber: number}
 }
 
-// A workflow whose newest run is pages back reads as that run, and a poll
-// reads no page past the one that settles the last workflow.
-func TestRepoReadsWorkflowRunsUntilEveryWorkflowIsKnown(t *testing.T) {
+// A workflow whose newest run is not on the first page reads as that run, and
+// one that never ran on the default branch stays unknown. Each takes a look at
+// its own runs, however many the repository has.
+func TestRepoReadsTheOwnRunsOfAWorkflowOffTheNewestPage(t *testing.T) {
 	srv := fakegithub.New()
 	defer srv.Close()
 	srv.SetRepo("acme/app", func(r *fakegithub.Repo) {
@@ -183,53 +184,111 @@ func TestRepoReadsWorkflowRunsUntilEveryWorkflowIsKnown(t *testing.T) {
 		}
 	})
 	rp := &repoPoller{t: t, g: githubFor(srv)}
-	obs, _ := rp.poll()
-	if got, want := transition.String(obs["workflows"]), `{"workflow:Build":"failure","workflow:Sync":"success"}`; got != want {
-		t.Errorf("workflows = %s, want %s", got, want)
+	poll := func(want string, lists, own int) {
+		t.Helper()
+		listsBefore, ownBefore := srv.Requests("/actions/runs"), srv.Requests("/actions/workflows/")
+		obs, _ := rp.poll()
+		if got := transition.String(obs["workflows"]); got != want {
+			t.Errorf("workflows = %s, want %s", got, want)
+		}
+		if got := srv.Requests("/actions/runs") - listsBefore; got != lists {
+			t.Errorf("read %d pages of the repository's runs, want %d", got, lists)
+		}
+		if got := srv.Requests("/actions/workflows/") - ownBefore; got != own {
+			t.Errorf("read %d pages of single workflows' runs, want %d", got, own)
+		}
 	}
-	// Three pages of the default branch's five, and one of releases.
-	if got := srv.Requests("/actions/runs"); got != 4 {
-		t.Errorf("sent %d requests for runs, want 4", got)
-	}
+	poll(`{"workflow:Build":"failure","workflow:Sync":"success"}`, 2, 1)
 	if _, changed := rp.poll(); changed {
-		t.Error("an unchanged poll over several pages reported a change")
+		t.Error("an unchanged poll reported a change")
 	}
 
-	// A workflow that never ran there exhausts the pages, and stays unknown.
 	srv.SetRepo("acme/app", func(r *fakegithub.Repo) {
 		pr := run("PR only", 3, 1, "failure")
 		pr.HeadBranch, pr.Event = "feature", "pull_request"
 		r.Runs = append(r.Runs, pr)
 	})
-	before := srv.Requests("/actions/runs")
-	obs, _ = rp.poll()
-	if got, want := transition.String(obs["workflows"]), `{"workflow:Build":"failure","workflow:PR only":"unknown","workflow:Sync":"success"}`; got != want {
-		t.Errorf("workflows = %s, want %s", got, want)
+	poll(`{"workflow:Build":"failure","workflow:PR only":"unknown","workflow:Sync":"success"}`, 2, 2)
+}
+
+// A run on the default branch moves every page of the repository's runs. A poll
+// reads only the newest one anew, also in a repository with a workflow that
+// never runs there.
+func TestRepoReadsOnePageOfRunsAfterAPush(t *testing.T) {
+	srv := fakegithub.New()
+	defer srv.Close()
+	push := func(n int64) {
+		srv.SetRepo("acme/app", func(r *fakegithub.Repo) { r.Runs = append(r.Runs, run("CI", 1, n, "success")) })
 	}
-	if got := srv.Requests("/actions/runs") - before; got != 6 {
-		t.Errorf("sent %d requests for runs, want all 5 pages and one of releases", got)
+	srv.SetRepo("acme/app", func(r *fakegithub.Repo) {
+		pr := run("PR only", 3, 1, "success")
+		pr.HeadBranch, pr.Event = "feature", "pull_request"
+		r.Runs = append(r.Runs, pr)
+	})
+	for n := range int64(1000) {
+		push(n + 1)
+	}
+	rp := &repoPoller{t: t, g: githubFor(srv)}
+	rp.poll()
+	before := srv.FullResponses()
+	push(1001)
+	rp.poll()
+	if got := srv.FullResponses() - before; got != 1 {
+		t.Errorf("a poll after one push read %d pages anew, want 1", got)
 	}
 }
 
-// GitHub cuts workflow runs off at 1000. A poll never asks for the page after
-// the last one, however full that is.
-func TestRepoNeverReadsPastTheLastPageOfRuns(t *testing.T) {
+// GitHub ends a filtered list of runs at 1000. A re-run of a workflow whose
+// newest run is older than that is still news.
+func TestRepoReportsARerunOlderThanTheRunsGitHubLists(t *testing.T) {
 	srv := fakegithub.New()
 	defer srv.Close()
 	srv.SetRepo("acme/app", func(r *fakegithub.Repo) {
-		for n := range int64(200) {
+		r.Runs = append(r.Runs, run("Release", 1, 1, "success"))
+		for n := range int64(1000) {
+			r.Runs = append(r.Runs, run("CI", 2, n+1, "success"))
+		}
+	})
+	rp := &repoPoller{t: t, g: githubFor(srv)}
+	rp.poll()
+	srv.SetRepo("acme/app", func(r *fakegithub.Repo) { r.Runs[0].Conclusion, r.Runs[0].RunAttempt = "failure", 2 })
+	obs, _ := rp.poll()
+	if got, want := transition.String(obs["workflows"]), `{"workflow:CI":"success","workflow:Release":"failure"}`; got != want {
+		t.Errorf("workflows after the re-run failed = %s, want %s", got, want)
+	}
+}
+
+// A poll reads a workflow's own runs back to one that is not for a pull request,
+// and never asks for the page after the last one, however full that is.
+func TestRepoReadsAWorkflowsRunsPastThoseForPullRequests(t *testing.T) {
+	srv := fakegithub.New()
+	defer srv.Close()
+	fork := func(name string, id, count int64) []fakegithub.Check {
+		var runs []fakegithub.Check
+		for n := range count {
+			r := run(name, id, n+2, "success")
+			r.Event = "pull_request" // from a fork's branch of the same name
+			runs = append(runs, r)
+		}
+		return runs
+	}
+	srv.SetRepo("acme/app", func(r *fakegithub.Repo) {
+		r.Runs = append(r.Runs, run("Lint", 1, 1, "failure"))
+		r.Runs = append(r.Runs, fork("Lint", 1, 100)...)
+		r.Runs = append(r.Runs, fork("PR only", 3, 200)...)
+		for n := range int64(100) {
 			r.Runs = append(r.Runs, run("Sync", 2, n+1, "success"))
 		}
-		pr := run("PR only", 3, 1, "failure")
-		pr.HeadBranch, pr.Event = "feature", "pull_request"
-		r.Runs = append(r.Runs, pr)
 	})
 	rp := &repoPoller{t: t, g: githubFor(srv)}
 	for _, poll := range []string{"cold", "all 304"} {
-		before := srv.Requests("/actions/runs")
-		rp.poll()
-		if got := srv.Requests("/actions/runs") - before; got != 3 {
-			t.Errorf("%s poll sent %d requests for runs, want both pages and one of releases", poll, got)
+		before := srv.Requests("/actions/workflows/")
+		obs, _ := rp.poll()
+		if got, want := transition.String(obs["workflows"]), `{"workflow:Lint":"failure","workflow:PR only":"unknown","workflow:Sync":"success"}`; got != want {
+			t.Errorf("%s poll: workflows = %s, want %s", poll, got, want)
+		}
+		if got := srv.Requests("/actions/workflows/") - before; got != 4 {
+			t.Errorf("%s poll read %d pages of single workflows' runs, want 2 of Lint's and 2 of PR only's", poll, got)
 		}
 	}
 }

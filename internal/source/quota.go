@@ -190,12 +190,12 @@ func (q *quota) observeHeadersLocked(h http.Header, now time.Time) (time.Time, b
 		if v, err := strconv.Atoi(h.Get("X-RateLimit-Limit")); err == nil && v > 0 {
 			w.limit = v
 		}
-		used, err := strconv.Atoi(h.Get("X-RateLimit-Used"))
-		if err != nil && w.limit > 0 {
-			used, err = w.limit-w.remaining, nil
+		if v, err := strconv.Atoi(h.Get("X-RateLimit-Used")); err == nil && v >= 0 {
+			w.used, w.hasUsed = max(w.used, v), true
 		}
-		if err == nil && used >= 0 {
-			w.used, w.hasUsed = max(w.used, used), true
+		// The response with the least remaining may not be the one that said used.
+		if w.limit > 0 {
+			w.used, w.hasUsed = max(w.used, w.limit-w.remaining), true
 		}
 		if q.windows == nil {
 			q.windows = make(map[int64]window)

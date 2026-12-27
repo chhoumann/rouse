@@ -468,7 +468,8 @@ func TestQuotaMergesSparseHeadersOfOneWindow(t *testing.T) {
 		"same remaining, full first":   {[]http.Header{header("42", "5000", "4958"), header("42", "", "")}, 42, 4958},
 		"decreasing, sparse first":     {[]http.Header{header("42", "", ""), header("41", "5000", "4959")}, 41, 4959},
 		"decreasing, full first":       {[]http.Header{header("42", "5000", "4958"), header("41", "", "")}, 41, 4959},
-		"older full response last":     {[]http.Header{header("41", "", ""), header("42", "5000", "4958")}, 41, 4958},
+		"older full response last":     {[]http.Header{header("41", "", ""), header("42", "5000", "4958")}, 41, 4959},
+		"spent, older full last":       {[]http.Header{header("0", "", ""), header("42", "5000", "4958")}, 0, 5000},
 		"used never sent":              {[]http.Header{header("41", "", ""), header("42", "5000", "")}, 41, 4959},
 	} {
 		t.Run(name, func(t *testing.T) {

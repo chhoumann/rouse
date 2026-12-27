@@ -169,7 +169,8 @@ func run(name string, id, number int64, conclusion string) fakegithub.Check {
 
 // A workflow whose newest run is not on the first page reads as that run, and
 // one that never ran on the default branch stays unknown. Each takes a look at
-// its own runs, however many the repository has.
+// its own runs, however many the repository has. A workflow that is disabled or
+// whose file is deleted takes none, and is gone.
 func TestRepoReadsTheOwnRunsOfAWorkflowOffTheNewestPage(t *testing.T) {
 	srv := fakegithub.New()
 	defer srv.Close()
@@ -177,8 +178,8 @@ func TestRepoReadsTheOwnRunsOfAWorkflowOffTheNewestPage(t *testing.T) {
 		for n := range int64(200) {
 			r.Runs = append(r.Runs, run("Old", 9, n+1, "success"))
 		}
-		r.WorkflowStates = map[int64]string{9: "deleted"}
-		r.Runs = append(r.Runs, run("Build", 1, 1, "failure"))
+		r.Runs = append(r.Runs, run("Off", 8, 1, "failure"), run("Build", 1, 1, "failure"))
+		r.DeletedWorkflows, r.WorkflowStates = []int64{9}, map[int64]string{8: "disabled_manually"}
 		for n := range int64(230) {
 			r.Runs = append(r.Runs, run("Sync", 2, n+1, "success"))
 		}
@@ -238,8 +239,8 @@ func TestRepoReadsOnePageOfRunsAfterAPush(t *testing.T) {
 	}
 }
 
-// GitHub ends a filtered list of runs at 1000. A re-run of a workflow whose
-// newest run is older than that is still news.
+// GitHub serves the newest 1000 runs of a filtered list, though its count and
+// links go on. A re-run of a workflow whose newest run is older is still news.
 func TestRepoReportsARerunOlderThanTheRunsGitHubLists(t *testing.T) {
 	srv := fakegithub.New()
 	defer srv.Close()
@@ -258,8 +259,9 @@ func TestRepoReportsARerunOlderThanTheRunsGitHubLists(t *testing.T) {
 	}
 }
 
-// A poll reads a workflow's own runs back to one that is not for a pull request,
-// and never asks for the page after the last one, however full that is.
+// Runs for pull requests from a fork's branch of the default branch's name never
+// hide a workflow's newest run on the default branch itself, also when a page of
+// its own runs holds nothing else.
 func TestRepoReadsAWorkflowsRunsPastThoseForPullRequests(t *testing.T) {
 	srv := fakegithub.New()
 	defer srv.Close()
@@ -267,7 +269,7 @@ func TestRepoReadsAWorkflowsRunsPastThoseForPullRequests(t *testing.T) {
 		var runs []fakegithub.Check
 		for n := range count {
 			r := run(name, id, n+2, "success")
-			r.Event = "pull_request" // from a fork's branch of the same name
+			r.Event = "pull_request"
 			runs = append(runs, r)
 		}
 		return runs
@@ -276,20 +278,102 @@ func TestRepoReadsAWorkflowsRunsPastThoseForPullRequests(t *testing.T) {
 		r.Runs = append(r.Runs, run("Lint", 1, 1, "failure"))
 		r.Runs = append(r.Runs, fork("Lint", 1, 100)...)
 		r.Runs = append(r.Runs, fork("PR only", 3, 200)...)
-		for n := range int64(100) {
+		for n := range int64(1000) {
 			r.Runs = append(r.Runs, run("Sync", 2, n+1, "success"))
 		}
 	})
 	rp := &repoPoller{t: t, g: githubFor(srv)}
-	for _, poll := range []string{"cold", "all 304"} {
-		before := srv.Requests("/actions/workflows/")
+	poll := func(want string) {
+		t.Helper()
 		obs, _ := rp.poll()
-		if got, want := transition.String(obs["workflows"]), `{"workflow:Lint":"failure","workflow:PR only":"unknown","workflow:Sync":"success"}`; got != want {
-			t.Errorf("%s poll: workflows = %s, want %s", poll, got, want)
+		if got := transition.String(obs["workflows"]); got != want {
+			t.Errorf("workflows = %s, want %s", got, want)
 		}
-		if got := srv.Requests("/actions/workflows/") - before; got != 4 {
-			t.Errorf("%s poll read %d pages of single workflows' runs, want 2 of Lint's and 2 of PR only's", poll, got)
+	}
+	quiet := `{"workflow:Lint":"failure","workflow:PR only":"unknown","workflow:Sync":"success"}`
+	poll(quiet)
+
+	// One more run for a pull request moves every page. Only the newest holds news.
+	before, full := srv.Requests("/workflows/3/runs"), srv.FullResponses()
+	srv.SetRepo("acme/app", func(r *fakegithub.Repo) { r.Runs = append(r.Runs, fork("PR only", 3, 201)[200]) })
+	poll(quiet)
+	if got := srv.Requests("/workflows/3/runs") - before; got != 1 {
+		t.Errorf("read %d pages of runs for pull requests, want 1", got)
+	}
+	if got := srv.FullResponses() - full; got != 2 {
+		t.Errorf("got %d full responses, want the newest page of the repository and of the workflow", got)
+	}
+
+	// A burst of them after a run on the default branch hides nothing either.
+	srv.SetRepo("acme/app", func(r *fakegithub.Repo) {
+		r.Runs = append(r.Runs, run("PR only", 3, 203, "failure"))
+		r.Runs = append(r.Runs, fork("PR only", 3, 352)[202:]...)
+	})
+	poll(`{"workflow:Lint":"failure","workflow:PR only":"failure","workflow:Sync":"success"}`)
+}
+
+// Where the lists for the default branch and for releases both go on, a
+// workflow's newest run may be in either. A run on the branch newer than the
+// releases on the newest page settles both.
+func TestRepoFindsAWorkflowsNewestRunInEitherList(t *testing.T) {
+	srv := fakegithub.New()
+	defer srv.Close()
+	release := func(name string, id, number int64, conclusion string) fakegithub.Check {
+		r := run(name, id, number, conclusion)
+		r.Event, r.HeadBranch = "release", "v1"
+		return r
+	}
+	srv.SetRepo("acme/app", func(r *fakegithub.Repo) {
+		r.Runs = append(r.Runs,
+			release("Publish", 1, 1, "failure"),
+			run("Pack", 2, 1, "success"), release("Pack", 2, 2, "failure"),
+			release("Sign", 3, 1, "failure"), run("Sign", 3, 2, "success"))
+		for n := range int64(101) {
+			r.Runs = append(r.Runs, release("Notes", 4, n+1, "success"))
 		}
+		r.Runs = append(r.Runs, run("Build", 5, 1, "failure"))
+		for n := range int64(101) {
+			r.Runs = append(r.Runs, run("Sync", 6, n+1, "success"))
+		}
+	})
+	obs, _ := (&repoPoller{t: t, g: githubFor(srv)}).poll()
+	want := `{"workflow:Build":"failure","workflow:Notes":"success","workflow:Pack":"failure","workflow:Publish":"failure","workflow:Sign":"success","workflow:Sync":"success"}`
+	if got := transition.String(obs["workflows"]); got != want {
+		t.Errorf("workflows = %s, want %s", got, want)
+	}
+	for id, want := range map[int]int{1: 2, 2: 2, 3: 2, 4: 1, 5: 1, 6: 0} {
+		if got := srv.Requests(fmt.Sprintf("/actions/workflows/%d/runs", id)); got != want {
+			t.Errorf("asked workflow %d for its runs %d times, want %d", id, got, want)
+		}
+	}
+}
+
+// The newest release run of a workflow whose file is deleted says nothing about
+// it once the default branch has runs off the newest page, one of which may be
+// newer. That holds with other workflows left, and with none.
+func TestRepoDropsADeletedWorkflowBehindTheNewestPage(t *testing.T) {
+	for name, deleted := range map[string][]int64{"others left": {1}, "no folder": {1, 2}} {
+		t.Run(name, func(t *testing.T) {
+			srv := fakegithub.New()
+			defer srv.Close()
+			srv.SetRepo("acme/app", func(r *fakegithub.Repo) {
+				old := run("Build", 1, 1, "failure")
+				old.Event, old.HeadBranch = "release", "v1"
+				r.Runs = append(r.Runs, old, run("Build", 1, 2, "success"))
+				for n := range int64(101) {
+					r.Runs = append(r.Runs, run("Sync", 2, n+1, "success"))
+				}
+				r.DeletedWorkflows = deleted
+			})
+			rp := &repoPoller{t: t, g: githubFor(srv)}
+			obs, _ := rp.poll()
+			if got, want := transition.String(obs["workflows"]), `{"workflow:Sync":"success"}`; got != want {
+				t.Errorf("workflows = %s, want %s", got, want)
+			}
+			if _, changed := rp.poll(); changed {
+				t.Error("an unchanged poll reported a change")
+			}
+		})
 	}
 }
 

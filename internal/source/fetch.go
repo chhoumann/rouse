@@ -50,6 +50,9 @@ type entry struct {
 	version string
 	list    string // the list this is a page of, or ""
 	dropped bool   // the response was no good, so the next poll asks anew
+	// pullsTo is the ID up to which a list of workflow runs holds only runs for
+	// pull requests, on every page. See newestBranchRun.
+	pullsTo int64
 }
 
 // Next starts a poll that reads c, which may be nil.

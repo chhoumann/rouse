@@ -135,7 +135,7 @@ type Counts struct {
 }
 
 // DeliveryHealth describes the wakes targets refuse. A wake is retrying from
-// its first failure until it is delivered or dead, also during an attempt.
+// its first failure until it is delivered, dead or dropped, also during an attempt.
 type DeliveryHealth struct {
 	Retrying            int
 	OldestRetryingAt    time.Time // when the oldest of them was queued
@@ -209,7 +209,7 @@ type PruneStats struct {
 // What PruneHistory deletes, with ?1 for the cutoff. Each holds for a row when it
 // is listed and again when it is deleted, since others write in between.
 const (
-	agedOutbox = `status IN ('` + Delivered + `', '` + Dead + `')
+	agedOutbox = `status IN ('` + Delivered + `', '` + Dead + `', '` + Dropped + `')
 		AND CASE
 		      WHEN status = '` + Delivered + `' AND delivered_at > 0 THEN delivered_at
 		      ELSE MAX(created_at, next_attempt_at)
@@ -245,7 +245,7 @@ const (
 )
 
 // PruneHistory deletes aged history older than cutoff:
-//   - delivered and dead outbox rows (pending and delivering rows are never deleted);
+//   - delivered, dead and dropped outbox rows (pending and delivering rows are never deleted);
 //   - unreferenced events;
 //   - retired API watches (completed or expired, never config watches) with no
 //     pending or delivering outbox rows, together with their snapshots;
@@ -254,9 +254,10 @@ const (
 //     and no folded delivery waiting.
 //
 // Delivered outbox rows age from delivered_at (falling back to MAX(created_at,
-// next_attempt_at)) and dead rows age from MAX(created_at, next_attempt_at) so
-// a wake that died after retries keeps its full retention window. A large
-// backlog goes over many transactions, so that it does not starve other writers.
+// next_attempt_at)). Dead and dropped rows age from MAX(created_at,
+// next_attempt_at), so a wake given up after retries keeps its full retention
+// window. A large backlog goes over many transactions, so that it does not
+// starve other writers.
 func (s *Store) PruneHistory(ctx context.Context, cutoff time.Time) (PruneStats, error) {
 	var st PruneStats
 	for _, p := range []struct {
@@ -291,7 +292,7 @@ func (s *Store) PruneHistory(ctx context.Context, cutoff time.Time) (PruneStats,
 }
 
 // PruneToSize deletes the oldest events that no pending or delivering wake needs,
-// with their delivered and dead wakes, until the database uses at most maxBytes.
+// with their settled wakes, until the database uses at most maxBytes.
 // It returns how much is in use then, which is more than maxBytes when what is
 // left is not history. SQLite reuses the pages it frees, but does not shrink the
 // file.

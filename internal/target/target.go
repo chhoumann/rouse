@@ -69,7 +69,8 @@ type Config struct {
 	// no later attempt can succeed. The wake is marked dead at once.
 	PermanentExitCodes []int `json:"permanent_exit_codes"`
 	// UnwatchExitCodes are permanent too, and say that the recipient is gone for
-	// good. A watch added through the API that wakes nothing else is unwatched.
+	// good. The wake of a watch added through the API that wakes nothing else is
+	// dropped instead, and the watch is unwatched.
 	UnwatchExitCodes []int `json:"unwatch_exit_codes"`
 }
 

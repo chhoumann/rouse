@@ -8,12 +8,12 @@
 (*   poll      ClaimDuePolls and the request (Fetch), then the commit in   *)
 (*             store.Apply or store.RecordPollFailure (Commit)             *)
 (*   delivery  store.Claim (Claim), the target's answer (Answer), then     *)
-(*             store.Delivered or store.Failed (Record)                    *)
+(*             store.Delivered, store.Failed or store.Drop (Record)        *)
 (*                                                                         *)
 (* A poll answers a value, a transient error or a permanent one. The model *)
-(* tracks one target. Coalesce picks how it claims. There is no clock: a   *)
-(* refused row waits, for its backoff or a Retry-After, until Elapse lets  *)
-(* any of the waiting rows come due.                                       *)
+(* tracks one target of a watch added through the API. Coalesce picks how  *)
+(* it claims. There is no clock: a refused row waits, for its backoff or a *)
+(* Retry-After, until Elapse lets any of the waiting rows come due.        *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -39,7 +39,7 @@ VARIABLES
     poll,        \* the answer of the poll in flight, not yet committed
     log,         \* audit events: [kind, st]
     outbox,      \* outbox[i] is the row for log[i]: [status, attempts, waiting]
-    worker,      \* the target worker: idle, claimed, accepted, refused, rejected
+    worker,      \* the target worker: idle, claimed, accepted, refused, rejected, gone
     accepted,    \* accepted[i] is how often the target took row i (history)
     outageWakes, \* error wakes since the last good poll (history)
     polls,
@@ -134,15 +134,14 @@ Delete ==
     /\ failures' = 0
     /\ woken' = FALSE
     /\ outageWakes' = 0
-    /\ UNCHANGED <<due, poll, log, outbox, worker, accepted, polls, faults, retries>>
+
+Others == UNCHANGED <<due, poll, log, outbox, worker, accepted, polls, faults, retries>>
 
 (* unwatch <id> deletes a watch in any status. Queued wakes still deliver. *)
-(* A recipient that is gone unwatches too, some time after the rejected    *)
-(* wake is recorded.                                                       *)
-Unwatch == status # "deleted" /\ Delete
+Unwatch == status # "deleted" /\ Delete /\ Others
 
 (* unwatch --ref deletes active watches only. *)
-CancelRef == IF status = "active" THEN Delete ELSE UNCHANGED vars
+CancelRef == IF status = "active" THEN Delete /\ Others ELSE UNCHANGED vars
 
 (* next_attempt_at passes for some of the waiting rows. *)
 Elapse ==
@@ -172,7 +171,7 @@ Claim ==
 
 (* A lost answer is a target that took the wake while the worker saw an    *)
 (* error, such as a timeout. A rejected wake is one the target says it     *)
-(* will never take.                                                        *)
+(* will never take, and gone says that it will take no other either.       *)
 Answer(outcome) ==
     /\ worker = "claimed"
     /\ outcome = "lost" => faults < MaxFaults
@@ -185,16 +184,21 @@ Answer(outcome) ==
 
 (* The worker keeps the claim until this commits, however often the        *)
 (* database refuses it. Each row of a coalesced claim has its own budget,  *)
-(* but a rejection ends them all.                                          *)
+(* but a rejection ends them all. A recipient that is gone also ends an    *)
+(* active watch, in the same transaction.                                  *)
 Record ==
-    /\ worker \in {"accepted", "refused", "rejected"}
+    /\ worker \in {"accepted", "refused", "rejected", "gone"}
     /\ outbox' = [i \in DOMAIN outbox |->
            IF outbox[i].status # "delivering" THEN outbox[i]
            ELSE IF worker = "accepted" THEN [outbox[i] EXCEPT !.status = "delivered"]
+           ELSE IF worker = "gone" THEN [outbox[i] EXCEPT !.status = "dropped"]
            ELSE IF worker = "rejected" \/ outbox[i].attempts >= MaxAttempts THEN [outbox[i] EXCEPT !.status = "dead"]
            ELSE [outbox[i] EXCEPT !.status = "pending", !.waiting = TRUE]]
     /\ worker' = "idle"
-    /\ UNCHANGED <<status, due, snap, failures, woken, poll, log, accepted, outageWakes, polls, faults, retries>>
+    /\ IF worker = "gone" /\ status = "active"
+       THEN Delete
+       ELSE UNCHANGED <<status, snap, failures, woken, outageWakes>>
+    /\ UNCHANGED <<due, poll, log, accepted, polls, faults, retries>>
 
 Stop(refund) ==
     /\ faults < MaxFaults
@@ -207,7 +211,7 @@ Stop(refund) ==
     /\ UNCHANGED <<status, due, snap, failures, woken, log, accepted, outageWakes, polls, retries>>
 
 (* A graceful stop releases the claim and refunds the attempt it cut short.*)
-Shutdown == worker \in {"claimed", "refused", "rejected"} /\ Stop(1)
+Shutdown == worker \in {"claimed", "refused", "rejected", "gone"} /\ Stop(1)
 
 (* After a crash, ResetOrphanedDeliveries returns the claim at startup. *)
 Crash == (worker # "idle" \/ poll # NoPoll) /\ Stop(0)
@@ -215,7 +219,7 @@ Crash == (worker # "idle" \/ poll # NoPoll) /\ Stop(0)
 (* rouse outbox retry <id> *)
 Retry(i) ==
     /\ retries < MaxRetries
-    /\ outbox[i].status \in {"dead", "pending"}
+    /\ outbox[i].status \in {"dead", "dropped", "pending"}
     /\ outbox' = [outbox EXCEPT ![i] = [status |-> "pending", attempts |-> 0, waiting |-> FALSE]]
     /\ retries' = retries + 1
     /\ UNCHANGED <<status, due, snap, failures, woken, poll, log, worker, accepted, outageWakes, polls, faults>>
@@ -225,7 +229,7 @@ Next ==
     \/ \E answer \in {"transient", "permanent"} : Fetch(answer, None)
     \/ Commit \/ Deadline \/ Expire \/ Unwatch \/ CancelRef
     \/ Elapse \/ Claim \/ Record \/ Shutdown \/ Crash
-    \/ \E outcome \in {"accepted", "refused", "rejected", "lost"} : Answer(outcome)
+    \/ \E outcome \in {"accepted", "refused", "rejected", "gone", "lost"} : Answer(outcome)
     \/ \E i \in DOMAIN outbox : Retry(i)
 
 Spec ==
@@ -245,7 +249,7 @@ TypeOK ==
     /\ status \in {"active", "completed", "expired", "deleted"}
     /\ snap \in Vals \cup {None}
     /\ \A i \in DOMAIN outbox :
-           /\ outbox[i].status \in {"pending", "delivering", "delivered", "dead"}
+           /\ outbox[i].status \in {"pending", "delivering", "delivered", "dead", "dropped"}
            /\ outbox[i].attempts \in 0..(MaxAttempts + faults)
            /\ outbox[i].waiting => outbox[i].status = "pending"
 
@@ -319,17 +323,26 @@ DeadHasACause ==
                  /\ worker' = "idle" /\ faults' = faults
                  /\ worker = "rejected" \/ (worker = "refused" /\ outbox[i].attempts >= MaxAttempts))]_vars
 
-(* Only an operator's retry reopens a dead row. Nothing reopens a          *)
-(* delivered one.                                                          *)
+(* A row is dropped exactly when a delivery of it finds its recipient      *)
+(* gone. The step that drops it ends an active watch, and no other.        *)
+DropEndsTheWatch ==
+    [][\A i \in DOMAIN outbox' :
+        LET was == IF i \in DOMAIN outbox THEN outbox[i].status ELSE "new"
+            dropped == was # "dropped" /\ outbox'[i].status = "dropped"
+        IN  /\ dropped = (was = "delivering" /\ worker = "gone" /\ worker' = "idle" /\ faults' = faults)
+            /\ dropped => status' = IF status = "active" THEN "deleted" ELSE status]_vars
+
+(* Only an operator's retry reopens a dead or dropped row. Nothing reopens *)
+(* a delivered one.                                                        *)
 SettledIsFinal ==
-    [][\A i \in DOMAIN outbox : outbox[i].status \in {"delivered", "dead"} =>
+    [][\A i \in DOMAIN outbox : outbox[i].status \in {"delivered", "dead", "dropped"} =>
         \/ outbox'[i] = outbox[i]
-        \/ /\ outbox[i].status = "dead"
+        \/ /\ outbox[i].status # "delivered"
            /\ retries' = retries + 1
            /\ outbox'[i] = [status |-> "pending", attempts |-> 0, waiting |-> FALSE]]_vars
 
 EventuallySettled ==
-    <>[](\A i \in DOMAIN outbox : outbox[i].status \in {"delivered", "dead"})
+    <>[](\A i \in DOMAIN outbox : outbox[i].status \in {"delivered", "dead", "dropped"})
 
 DeadlineRetires == due ~> status # "active"
 

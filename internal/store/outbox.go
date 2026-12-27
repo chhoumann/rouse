@@ -16,6 +16,7 @@ const (
 	Delivering = "delivering"
 	Delivered  = "delivered"
 	Dead       = "dead"
+	Dropped    = "dropped" // refused as its recipient is gone, which ends its watch and is no fault
 )
 
 type OutboxRow struct {
@@ -87,7 +88,7 @@ const activeOutbox = `status IN ('` + Pending + `', '` + Delivering + `')`
 // Literal status predicates match the partial indexes outbox_active_due and
 // outbox_active_group, and INDEXED BY pins both plans so stale sqlite_stat1
 // statistics from a tiny queue can never flip the anti-joins or head scan back
-// to a full table scan once historical delivered/dead rows accumulate.
+// to a full table scan once historical settled rows accumulate.
 const (
 	pendingHeads = `SELECT o.id, o.stream, o.next_attempt_at AS due
 	FROM outbox o INDEXED BY outbox_active_due
@@ -183,6 +184,52 @@ func (s *Store) Failed(ctx context.Context, c *Claim, retryAt time.Time, maxAtte
 	})
 }
 
+// Drop settles a claim whose recipient is gone as dropped, and deletes its watch
+// if that is active, in one transaction. A dropped row keeps the time it was
+// dropped in next_attempt_at. deleted is the watch, if this deleted it.
+//
+// It changes nothing and reports false unless the wake comes from a watch added
+// through the API that sole says wakes nothing else. sole is not asked about a
+// watch that is gone already.
+func (s *Store) Drop(ctx context.Context, c *Claim, sole func(Watch) bool, errMsg string) (dropped bool, deleted *Watch, err error) {
+	if c == nil || c.Stream == "" || c.Target == "" || len(c.Rows) == 0 {
+		return false, nil, errors.New("empty claim")
+	}
+	last := c.Rows[len(c.Rows)-1]
+	err = s.tx(ctx, func(tx *sql.Tx) error {
+		w, err := scanWatch(tx.QueryRowContext(ctx, `SELECT `+watchColumns+` FROM watches WHERE id = ?`, last.WatchID))
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			if last.WatchOrigin != OriginAPI {
+				return nil
+			}
+		case err != nil:
+			return err
+		case w.Origin != OriginAPI || !sole(w):
+			return nil
+		case w.Status == Active:
+			if err := deleteWatch(ctx, tx, w.ID); err != nil {
+				return err
+			}
+			if err := s.releaseFolds(ctx, tx, s.now()); err != nil {
+				return err
+			}
+			deleted = &w
+		}
+		dropped = true
+		_, err = tx.ExecContext(ctx, `
+		UPDATE outbox INDEXED BY outbox_active_group
+		SET status = ?, next_attempt_at = ?, last_error = ?
+		WHERE stream = ? AND target = ? AND `+activeOutbox+` AND status = '`+Delivering+`'`,
+			Dropped, ms(s.now()), errMsg, c.Stream, c.Target)
+		return err
+	})
+	if err != nil {
+		return false, nil, err
+	}
+	return dropped, deleted, nil
+}
+
 // Release returns an in-flight claim to pending at now without counting the
 // interrupted attempt or overwriting last_error.
 func (s *Store) Release(ctx context.Context, c *Claim, now time.Time) error {
@@ -276,12 +323,12 @@ func (s *Store) OutboxPage(ctx context.Context, status string, p Page) ([]Outbox
 	return rows, more, err
 }
 
-// Retry makes a dead or pending row due now with a fresh attempt budget. It
-// clears the last error, so that the row counts as retrying only once it fails
-// again.
+// Retry makes a dead, dropped or pending row due now with a fresh attempt
+// budget. It clears the last error, so that the row counts as retrying only once
+// it fails again.
 func (s *Store) Retry(ctx context.Context, id int64, now time.Time) error {
-	res, err := s.execWrite(ctx, `UPDATE outbox SET status = ?, attempts = 0, next_attempt_at = ?, last_error = '' WHERE id = ? AND status IN (?, ?)`,
-		Pending, ms(now), id, Dead, Pending)
+	res, err := s.execWrite(ctx, `UPDATE outbox SET status = ?, attempts = 0, next_attempt_at = ?, last_error = '' WHERE id = ? AND status IN (?, ?, ?)`,
+		Pending, ms(now), id, Dead, Dropped, Pending)
 	if err != nil {
 		return err
 	}

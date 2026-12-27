@@ -483,8 +483,8 @@ func status(ctx context.Context, c *api.Client, args []string, out io.Writer) er
 	fmt.Fprintf(out, "targets  %s\n", strings.Join(s.Targets, ", "))
 	fmt.Fprintf(out, "routes   %d\n", s.Routes)
 	fmt.Fprintf(out, "watches  %d active, %d completed, %d expired\n", s.Watches["active"], s.Watches["completed"], s.Watches["expired"])
-	fmt.Fprintf(out, "outbox   %d pending, %d delivering, %d delivered, %d dead\n",
-		s.Outbox["pending"], s.Outbox["delivering"], s.Outbox["delivered"], s.Outbox["dead"])
+	fmt.Fprintf(out, "outbox   %d pending, %d delivering, %d delivered, %d dead, %d dropped\n",
+		s.Outbox["pending"], s.Outbox["delivering"], s.Outbox["delivered"], s.Outbox["dead"], s.Outbox["dropped"])
 	if d := s.Delivery; d.Retrying > 0 {
 		fmt.Fprintf(out, "retrying %d, up to %d attempts, oldest queued %s\n", d.Retrying, d.MaxRetryingAttempts, ago(d.OldestRetryingAt))
 	}
@@ -602,7 +602,7 @@ func outbox(ctx context.Context, c *api.Client, args []string, out io.Writer) er
 		}
 		if err := c.RetryOutbox(ctx, id); err != nil {
 			if api.IsNotFound(err) {
-				return fmt.Errorf("no dead or pending outbox row %s", pos[0])
+				return fmt.Errorf("no dead, dropped or pending outbox row %s", pos[0])
 			}
 			return err
 		}

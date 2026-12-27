@@ -484,10 +484,10 @@ func (d *Daemon) apiOutbox(w http.ResponseWriter, r *http.Request) {
 	}
 	status := r.URL.Query().Get("status")
 	switch status {
-	case "", store.Pending, store.Delivering, store.Delivered, store.Dead:
+	case "", store.Pending, store.Delivering, store.Delivered, store.Dead, store.Dropped:
 	default:
-		writeError(w, http.StatusBadRequest, fmt.Errorf("unknown status %q (want %s, %s, %s, %s)",
-			status, store.Pending, store.Delivering, store.Delivered, store.Dead))
+		writeError(w, http.StatusBadRequest, fmt.Errorf("unknown status %q (want %s, %s, %s, %s, %s)",
+			status, store.Pending, store.Delivering, store.Delivered, store.Dead, store.Dropped))
 		return
 	}
 	rows, more, err := d.store.OutboxPage(r.Context(), status, page)

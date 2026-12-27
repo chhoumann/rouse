@@ -49,8 +49,8 @@ func TestSpockModel(t *testing.T) {
 	}{
 		{"RouseCore.spock", "rouse_core", 1466140, 22},
 		{"RouseCore.spock", "budget", 585188, 17},
-		{"RouseWatch.spock", "coalesce", 590026, 35},
-		{"RouseWatch.spock", "fifo", 404522, 37},
+		{"RouseWatch.spock", "coalesce", 1088839, 35},
+		{"RouseWatch.spock", "fifo", 790547, 37},
 	} {
 		t.Run(m.model, func(t *testing.T) {
 			out, err := spock(t, "check", m.spec, "--model", m.model, "--exact", "--no-cache", "--json").CombinedOutput()

@@ -271,21 +271,24 @@ type Status struct {
 }
 
 // RateLimitHealth describes the GitHub REST API rate-limit state, for a health
-// probe to alert on pauses or low remaining quota.
+// probe to alert on pauses or low remaining quota. GitHub counts some endpoints
+// in separate windows. Limit, Remaining, Used and ResetAt describe the one with
+// the least remaining, and are absent while no window is known that has yet to
+// reset.
 type RateLimitHealth struct {
 	// Paused is true while GitHub polling is paused for a primary or secondary
 	// rate limit.
 	Paused bool `json:"paused"`
 	// RateLimitedUntil is when the active pause lifts; absent when not paused.
 	RateLimitedUntil time.Time `json:"rate_limited_until,omitzero"`
-	// Limit is the last observed X-RateLimit-Limit; absent before observed.
+	// Limit is the window's X-RateLimit-Limit.
 	Limit int `json:"limit,omitempty"`
-	// Remaining is the last observed X-RateLimit-Remaining; absent before
-	// observed so 0 unambiguously means exhausted.
+	// Remaining is the window's lowest observed X-RateLimit-Remaining, a pointer
+	// so 0 unambiguously means exhausted.
 	Remaining *int `json:"remaining,omitempty"`
-	// Used is the last observed X-RateLimit-Used; absent before observed.
+	// Used is the window's X-RateLimit-Used; also absent when GitHub omits it.
 	Used *int `json:"used,omitempty"`
-	// ResetAt is the last observed X-RateLimit-Reset; absent before observed.
+	// ResetAt is the window's X-RateLimit-Reset.
 	ResetAt time.Time `json:"reset_at,omitzero"`
 	// UpdatedAt is when the rate-limit state was last updated.
 	UpdatedAt time.Time `json:"updated_at,omitzero"`

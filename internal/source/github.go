@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net/http"
 	"net/url"
@@ -78,6 +79,7 @@ type GitHub struct {
 	BaseURL string
 	Fetcher *Fetcher
 	Token   *Token
+	Log     *slog.Logger // nil means slog.Default
 	// PointsPerMinute is the REST budget all polls share, 0 for GitHub's
 	// documented 900. A GitHub Enterprise Server sets its own.
 	PointsPerMinute int
@@ -196,9 +198,6 @@ type pager struct {
 	page int
 	date string          // the first page's Date header
 	done map[string]bool // the pages read
-	// capped marks a list GitHub cuts off, as it does filtered workflow runs at
-	// 1000, so nothing follows a last page however full it is.
-	capped bool
 	// version is the state the whole list is known to be at, or "". See getAt.
 	version string
 }
@@ -216,8 +215,8 @@ func (l *pager) read(optional bool) []any {
 	l.next = ""
 	l.page++
 	resp, err := l.p.getAt(at, l.version)
-	if optional && l.page == 1 && isNotFound(err) {
-		l.p.noteNotFound(at, l.url)
+	if optional && l.page == 1 && isStatus(err, http.StatusNotFound) {
+		l.p.noteMissing(at, l.url, http.StatusNotFound)
 		return nil
 	}
 	if err != nil {
@@ -293,7 +292,7 @@ func (l *pager) after(at string, resp response, full bool) (string, error) {
 	switch {
 	case link != nil && sameOrigin(link, base):
 		next = link.String()
-	case link != nil || full && (resp.link == "" || resp.notModified && !l.capped):
+	case link != nil || full && (resp.link == "" || resp.notModified):
 		next = pageURL(l.url, perPage, l.page+1)
 	}
 	if l.done[next] {
@@ -321,18 +320,20 @@ func (l *pager) rest(optional bool) []any {
 	return items
 }
 
-func isNotFound(err error) bool {
+func isStatus(err error, code int) bool {
 	var se *StatusError
-	return errors.As(err, &se) && se.Code == http.StatusNotFound
+	return errors.As(err, &se) && se.Code == code
 }
 
-func (p *poll) noteNotFound(url, list string) {
-	prev, cached := p.cache.load(url)
-	fresh := !cached || !prev.notFound || prev.unreported
-	p.cache.store(url, entry{notFound: true, unreported: fresh, list: list})
-	if fresh {
-		p.note(true, nil)
-	}
+// noteMissing records that url answered status, 404 or 403, and that the poll
+// goes on without it. It reports whether that is new since the last poll.
+func (p *poll) noteMissing(url, list string, status int) bool {
+	prev, _ := p.cache.load(url)
+	changed := prev.missing != status
+	fresh := changed || prev.unreported
+	p.cache.store(url, entry{missing: status, unreported: fresh, list: list})
+	p.note(fresh, nil)
+	return changed
 }
 
 // list fetches every page of url. key names the array in an object page.
@@ -553,9 +554,7 @@ func latestRuns(runs []any) []any {
 	newest := map[string]any{}
 	for _, run := range runs {
 		id := transition.String(at(run, "workflow_id"))
-		if cur, ok := newest[id]; !ok || newer(run, cur) {
-			newest[id] = run
-		}
+		newest[id] = newerRun(newest[id], run)
 	}
 	out := slices.AppendSeq([]any{}, maps.Values(newest))
 	slices.SortFunc(out, func(a, b any) int { return cmp.Compare(num(a, "workflow_id"), num(b, "workflow_id")) })
@@ -707,10 +706,10 @@ func (p *poll) commentsSince(url, kind, link string, polled bool, mark string, l
 //	reviews    reviews submitted or changed since the last poll on open pull requests
 //	workflows  workflow:<name> -> state of its newest run on the default branch or for a release, or "unknown"
 //
-// A workflow reads "unknown" when its newest run has not settled, or when
-// GitHub's pages of runs end before one of its runs. GitHub lists a re-run in
-// place of the run it repeats, so the run before is no news about the result
-// the re-run replaces. The caller keeps the workflow's last state instead.
+// A workflow reads "unknown" when its newest run has not settled, or when it
+// has none there. GitHub lists a re-run in place of the run it repeats, so the
+// run before is no news about the result the re-run replaces. The caller keeps
+// the workflow's last state instead.
 //
 // keeps reports whether the watch keeps any of the given comments; nil means it
 // keeps them all.
@@ -960,109 +959,175 @@ func legacyIdentity(h string) string {
 // is not the default branch, and GitHub's own jobs, such as Dependabot updates
 // and Pages builds, run as dynamic events named per job. With Actions disabled,
 // the lists answer 404.
+//
+// The newest page of each list settles the workflows that ran lately. Any other
+// active workflow whose file is on the default branch is asked for its own runs.
+// Paging on would read the whole history for a workflow that never ran there,
+// and read it anew after each run, which moves every page. GitHub keeps a
+// workflow active after its file is deleted, so only the file tells that its
+// last result is history. Without it, a workflow goes with its runs on the
+// newest pages. If the token may not read the files, the other workflows are
+// "unknown".
 func (p *poll) repoWorkflows(r Ref, branch string) map[string]any {
-	lists := []*runList{
-		{pager: p.pager(p.g.repoURL(r, "/actions/runs?exclude_pull_requests=true&branch=%s", url.QueryEscape(branch)), "workflow_runs")},
-		{pager: p.pager(p.g.repoURL(r, "/actions/runs?exclude_pull_requests=true&event=release"), "workflow_runs")},
-	}
-	lists[0].capped, lists[1].capped = true, true
-	lists[0].read(true)
-	if p.failed() || lists[0].missing() {
-		return map[string]any{}
-	}
-	lists[1].read(false)
-
-	// The first page of each may hold every run. If not, read on until each
-	// active workflow's newest run is known. GitHub numbers runs in the order
-	// they start, so a list's unread runs are older than its horizon.
 	newest := map[int64]any{}
-	collect := func(runs []any) {
-		for _, run := range runs {
-			event, id := str(run, "event"), num(run, "workflow_id")
-			if strings.HasPrefix(event, "pull_request") || event == "dynamic" {
-				continue
-			}
-			if cur, ok := newest[id]; !ok || newer(run, cur) {
-				newest[id] = run
+	// A list that goes on past its newest page holds older runs than oldest there.
+	type cutList struct {
+		filter string
+		oldest int64
+	}
+	var cut []cutList
+	for i, filter := range []string{"branch=" + url.QueryEscape(branch), "event=release"} {
+		list := p.runs(r, "", filter)
+		page := list.read(i == 0)
+		if page == nil {
+			return map[string]any{} // no Actions, or a failed poll
+		}
+		if list.more() {
+			cut = append(cut, cutList{filter, oldestRun(page)})
+		}
+		for _, run := range branchRuns(page) {
+			id := num(run, "workflow_id")
+			newest[id] = newerRun(newest[id], run)
+		}
+	}
+	// A run from the list that reaches back least can settle the other one too.
+	slices.SortFunc(cut, func(a, b cutList) int { return cmp.Compare(b.oldest, a.oldest) })
+
+	var asked []any
+	readable := true
+	if len(cut) > 0 {
+		var all []any
+		var files map[string]bool
+		p.parallel(
+			func() { all = p.list(p.g.repoURL(r, "/actions/workflows"), "workflows") },
+			func() { files, readable = p.workflowFiles(r) },
+		)
+		for _, w := range all {
+			if str(w, "state") == "active" && (files[str(w, "path")] || !readable) {
+				asked = append(asked, w)
 			}
 		}
 	}
-	collect(lists[0].page)
-	collect(lists[1].page)
-	recent := maps.Clone(newest)
-	active := map[int64]string{}
-	if lists[0].more() || lists[1].more() {
-		for _, w := range p.list(p.g.repoURL(r, "/actions/workflows"), "workflows") {
-			if str(w, "state") == "active" && !strings.HasPrefix(str(w, "path"), "dynamic/") {
-				active[num(w, "id")] = str(w, "name")
+	found := make([]any, len(asked))
+	p.forEach(len(asked), func(i int) {
+		id := num(asked[i], "id")
+		found[i] = newest[id]
+		for _, c := range cut {
+			if found[i] != nil && num(found[i], "id") >= c.oldest {
+				return
+			}
+			if !readable {
+				found[i] = nil // Its file may be gone, so its last run may be history.
+				return
+			}
+			list := p.runs(r, fmt.Sprintf("/workflows/%d", id), c.filter)
+			for list.more() {
+				page := list.read(true)
+				if page == nil {
+					found[i] = nil // The workflow is gone since it was listed, or the poll failed.
+					return
+				}
+				if runs := branchRuns(page); len(runs) > 0 {
+					found[i] = newerRun(found[i], runs[0])
+					break
+				}
 			}
 		}
-	}
-	horizon := func() int64 { return max(lists[0].horizon(), lists[1].horizon()) }
-	known := func(id int64) bool {
-		run, ok := newest[id]
-		return ok && num(run, "id") >= horizon()
-	}
-	for !p.failed() && horizon() > 0 && slices.ContainsFunc(slices.Collect(maps.Keys(active)), func(id int64) bool { return !known(id) }) {
-		// Only the list with the highest horizon can lower it.
-		list := lists[0]
-		if lists[1].horizon() > list.horizon() {
-			list = lists[1]
-		}
-		list.read(false)
-		collect(list.page)
-	}
+	})
 	if p.failed() {
 		return nil
+	}
+	for id, run := range newest {
+		if len(cut) > 0 && num(run, "id") < cut[0].oldest {
+			delete(newest, id) // A newer one may be off the page.
+		}
+	}
+	for i, w := range asked {
+		if found[i] != nil {
+			newest[num(w, "id")] = found[i]
+		}
 	}
 
 	workflows := map[string]any{}
 	for _, id := range slices.Sorted(maps.Keys(newest)) {
-		// A workflow the repository no longer has fades with its runs from the
-		// first pages, however far the others made this poll read.
-		if active[id] == "" && recent[id] == nil {
-			continue
-		}
 		run, state := newest[id], "unknown"
-		if settled(run) && known(id) {
+		if settled(run) {
 			state = runState(str(run, "status"), str(run, "conclusion"))
 		}
 		addWorkflow(workflows, "workflow:"+str(run, "name"), state)
 	}
-	for _, name := range active {
-		if name = "workflow:" + name; workflows[name] == nil {
+	for _, w := range asked {
+		if name := "workflow:" + str(w, "name"); workflows[name] == nil {
 			workflows[name] = "unknown"
 		}
 	}
 	return workflows
 }
 
-// runList is a list of workflow runs, newest first.
-type runList struct {
-	*pager
-	page   []any // the page read last
-	oldest int64 // the lowest run ID read
-}
-
-func (l *runList) read(optional bool) {
-	l.page = l.pager.read(optional)
-	for _, run := range l.page {
-		if id := num(run, "id"); l.oldest == 0 || id < l.oldest {
-			l.oldest = id
+// workflowFiles holds the path of each file in the default branch's workflow
+// folder. A repository without the folder answers 404. It reports false if the
+// token may not read the folder. A 403 for a rate limit still fails the poll.
+func (p *poll) workflowFiles(r Ref) (map[string]bool, bool) {
+	at := p.g.repoURL(r, "/contents/.github/workflows")
+	resp, err := p.get(at)
+	switch {
+	case isStatus(err, http.StatusNotFound):
+		p.noteMissing(at, "", http.StatusNotFound)
+		return nil, true
+	case isStatus(err, http.StatusForbidden):
+		if p.noteMissing(at, "", http.StatusForbidden) {
+			cmp.Or(p.g.Log, slog.Default()).Warn("the GitHub token lacks a permission, so a workflow without a recent run keeps its last state",
+				"repo", r.String(), "permission", "Contents: read")
+		}
+		return nil, false
+	}
+	var entries []struct {
+		Path string `json:"path"`
+	}
+	if err == nil {
+		if err = transition.Decode(resp.body, &entries); err != nil {
+			p.cache.drop(at)
 		}
 	}
+	p.note(resp.fresh, err)
+	files := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		files[e.Path] = true
+	}
+	return files, true
 }
 
-// missing reports a first page that answered 404.
-func (l *runList) missing() bool { return l.page == nil }
+// runs lists the runs of the repository, or of the workflow at path, newest first.
+func (p *poll) runs(r Ref, path, filter string) *pager {
+	return p.pager(p.g.repoURL(r, "/actions%s/runs?exclude_pull_requests=true&%s", path, filter), "workflow_runs")
+}
 
-// horizon is the ID below which the list may hold unread runs, or 0 when it is
-// read to its end.
-func (l *runList) horizon() int64 {
-	if !l.more() {
-		return 0
+// newerRun is the newer of two runs of a workflow. a may be nil.
+func newerRun(a, b any) any {
+	if a == nil || newer(b, a) {
+		return b
 	}
-	return l.oldest
+	return a
+}
+
+// oldestRun is the lowest ID among runs, or 0 without any.
+func oldestRun(runs []any) int64 {
+	var oldest int64
+	for _, run := range runs {
+		if id := num(run, "id"); oldest == 0 || id < oldest {
+			oldest = id
+		}
+	}
+	return oldest
+}
+
+// branchRuns drops the runs that say nothing about the default branch: those
+// for pull requests, and GitHub's own.
+func branchRuns(runs []any) []any {
+	return slices.DeleteFunc(runs, func(run any) bool {
+		event := str(run, "event")
+		return strings.HasPrefix(event, "pull_request") || event == "dynamic"
+	})
 }
 
 // addWorkflow sets workflows[name] to state. Two workflows may share a name.

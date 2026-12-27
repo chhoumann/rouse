@@ -83,9 +83,14 @@ type Issue struct {
 type Repo struct {
 	DefaultBranch string
 	Runs          []Check
-	// WorkflowStates holds the state of a workflow by ID, such as "deleted".
-	// A workflow with runs and no state here is active.
+	// WorkflowStates holds the state of a workflow by ID, such as
+	// "disabled_manually". A workflow with runs and no state here is active.
 	WorkflowStates map[int64]string
+	// DeletedWorkflows holds the IDs of workflows whose file is gone from the
+	// default branch. GitHub goes on listing them, in the state they had.
+	DeletedWorkflows []int64
+	// ContentsDenied answers 403 for its files, as to a token without the permission.
+	ContentsDenied bool
 	// ActionsDisabled answers 404 for its workflow runs.
 	ActionsDisabled bool
 }
@@ -183,7 +188,9 @@ func New() *Server {
 	mux.HandleFunc("GET /repos/{o}/{r}/commits/{sha}/status", s.commitList("statuses", func(c commit) []any { return statuses(c.statuses) }))
 	mux.HandleFunc("GET /repos/{o}/{r}/actions/runs", s.actionsRuns)
 	mux.HandleFunc("GET /repos/{o}/{r}/actions/runs/{n}", s.run)
+	mux.HandleFunc("GET /repos/{o}/{r}/actions/workflows/{id}/runs", s.actionsRuns)
 	mux.HandleFunc("GET /repos/{o}/{r}/actions/workflows", s.workflows)
+	mux.HandleFunc("GET /repos/{o}/{r}/contents/.github/workflows", s.workflowFiles)
 	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		s.requests[r.URL.Path]++
@@ -503,8 +510,13 @@ func (s *Server) repoComments(w http.ResponseWriter, r *http.Request) {
 	s.writePage(w, r, append([]any{}, out...), "")
 }
 
-// actionsRuns serves the workflow runs of one commit, by head_sha, or else
-// of the repository, filtered by branch and event as GitHub does.
+// maxFilteredRuns is how many runs of a filtered list GitHub serves. Its count
+// and its links go on past them, to pages without a run.
+const maxFilteredRuns = 1000
+
+// actionsRuns serves the workflow runs of one commit, by head_sha, or else of
+// the repository or one of its workflows, filtered by branch and event as
+// GitHub does.
 func (s *Server) actionsRuns(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	repo := s.repos[r.PathValue("o")+"/"+r.PathValue("r")]
@@ -543,6 +555,9 @@ func (s *Server) actionsRuns(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		listed[run] = true
+		if id := r.PathValue("id"); id != "" && id != strconv.FormatInt(workflowID(c), 10) {
+			continue
+		}
 		c.HeadBranch, c.Event = cmp.Or(c.HeadBranch, repo.DefaultBranch), cmp.Or(c.Event, "push")
 		if b := q.Get("branch"); b != "" && c.HeadBranch != b {
 			continue
@@ -551,6 +566,12 @@ func (s *Server) actionsRuns(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		runs = append(runs, c)
+	}
+	per, _ := strconv.Atoi(q.Get("per_page"))
+	page, _ := strconv.Atoi(q.Get("page"))
+	if (page-1)*per >= maxFilteredRuns {
+		s.write(w, r, map[string]any{"total_count": 0, "workflow_runs": []any{}})
+		return
 	}
 	out := workflowRuns(runs)
 	for i, c := range runs {
@@ -569,19 +590,53 @@ func (s *Server) workflows(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	s.writePage(w, r, repo.workflows(), "workflows")
+}
+
+// workflowFiles lists the folder of workflow files on the default branch.
+func (s *Server) workflowFiles(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	files := []any{}
+	if repo := s.repos[r.PathValue("o")+"/"+r.PathValue("r")]; repo != nil {
+		if repo.ContentsDenied {
+			w.Header().Set("X-RateLimit-Remaining", "4999")
+			w.WriteHeader(http.StatusForbidden)
+			w.Write([]byte(`{"message":"Resource not accessible by personal access token","status":"403"}`))
+			return
+		}
+		for _, workflow := range repo.workflows() {
+			w := workflow.(map[string]any)
+			path := w["path"].(string)
+			if !strings.HasPrefix(path, "dynamic/") && !slices.Contains(repo.DeletedWorkflows, w["id"].(int64)) {
+				files = append(files, map[string]any{"path": path, "type": "file"})
+			}
+		}
+	}
+	if len(files) == 0 {
+		http.NotFound(w, r)
+		return
+	}
+	s.write(w, r, files)
+}
+
+func (r *Repo) workflows() []any {
 	out := []any{}
 	listed := map[int64]bool{}
-	for _, c := range slices.Backward(repo.Runs) {
+	for _, c := range slices.Backward(r.Runs) {
 		if id := workflowID(c); !listed[id] {
 			listed[id] = true
 			path := fmt.Sprintf(".github/workflows/%d.yml", id)
 			if c.Event == "dynamic" {
 				path = fmt.Sprintf("dynamic/%d", id)
 			}
-			out = append(out, map[string]any{"id": id, "name": c.Name, "path": path, "state": cmp.Or(repo.WorkflowStates[id], "active")})
+			out = append(out, map[string]any{"id": id, "name": c.Name, "path": path, "state": cmp.Or(r.WorkflowStates[id], "active")})
 		}
 	}
-	s.writePage(w, r, out, "workflows")
+	slices.SortFunc(out, func(a, b any) int {
+		return cmp.Compare(a.(map[string]any)["id"].(int64), b.(map[string]any)["id"].(int64))
+	})
+	return out
 }
 
 func labels(names []string) []any {

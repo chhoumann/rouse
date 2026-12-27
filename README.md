@@ -16,7 +16,7 @@ echo 'targets: {log: {type: exec, command: [tee, -a, wakes.jsonl]}}' > rouse.yam
 rouse serve --config rouse.yaml
 ```
 
-In another terminal, watch a pull request until it merges or closes. rouse reads your GitHub token from `GITHUB_TOKEN`, `GH_TOKEN` or `gh auth token`:
+rouse reads your GitHub token from `GITHUB_TOKEN`, `GH_TOKEN` or `gh auth token`. A fine-grained token also needs the `Contents: read` permission to watch a whole repository. In another terminal, watch a pull request until it merges or closes:
 
 ```sh
 rouse watch pr owner/repo#123 --target log --once-done

@@ -178,19 +178,25 @@ func (q *quota) observeHeadersLocked(h http.Header, now time.Time) (time.Time, b
 	if err != nil || unix < 0 || unix > maxUnix {
 		return time.Time{}, false
 	}
-	w := window{remaining: remaining}
-	if v, err := strconv.Atoi(h.Get("X-RateLimit-Limit")); err == nil && v > 0 {
-		w.limit = v
-	}
-	if v, err := strconv.Atoi(h.Get("X-RateLimit-Used")); err == nil && v >= 0 {
-		w.used, w.hasUsed = v, true
-	} else if w.limit > 0 && remaining <= w.limit {
-		w.used, w.hasUsed = w.limit-remaining, true
-	}
 
 	maps.DeleteFunc(q.windows, func(unix int64, _ window) bool { return unix <= now.Unix() })
-	// Responses can finish out of order, so a window's count only goes down.
-	if seen, ok := q.windows[unix]; unix > now.Unix() && (!ok || remaining < seen.remaining) {
+	if unix > now.Unix() {
+		// Responses can finish out of order or omit headers, so each count only
+		// tightens and what is known of the window stays.
+		w, seen := q.windows[unix]
+		if !seen || remaining < w.remaining {
+			w.remaining = remaining
+		}
+		if v, err := strconv.Atoi(h.Get("X-RateLimit-Limit")); err == nil && v > 0 {
+			w.limit = v
+		}
+		used, err := strconv.Atoi(h.Get("X-RateLimit-Used"))
+		if err != nil && w.limit > 0 {
+			used, err = w.limit-w.remaining, nil
+		}
+		if err == nil && used >= 0 {
+			w.used, w.hasUsed = max(w.used, used), true
+		}
 		if q.windows == nil {
 			q.windows = make(map[int64]window)
 		}

@@ -286,7 +286,8 @@ type RateLimitHealth struct {
 	// Remaining is the window's lowest observed X-RateLimit-Remaining, a pointer
 	// so 0 unambiguously means exhausted.
 	Remaining *int `json:"remaining,omitempty"`
-	// Used is the window's X-RateLimit-Used; also absent when GitHub omits it.
+	// Used is the window's X-RateLimit-Used, or Limit - Remaining when GitHub
+	// omits it; also absent when neither is known.
 	Used *int `json:"used,omitempty"`
 	// ResetAt is the window's X-RateLimit-Reset.
 	ResetAt time.Time `json:"reset_at,omitzero"`

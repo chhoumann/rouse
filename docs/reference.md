@@ -232,7 +232,7 @@ To notice GitHub REST API rate-limit pauses or low remaining quota, read `rate_l
 | `rate_limited_until` | when the active pause lifts; absent when not paused |
 | `limit` | observed `X-RateLimit-Limit`; absent when unknown |
 | `remaining` | lowest observed `X-RateLimit-Remaining`; absent when unknown so `0` unambiguously means spent |
-| `used` | observed `X-RateLimit-Used`; absent when unknown |
+| `used` | observed `X-RateLimit-Used`, or `limit - remaining` when GitHub omits it; absent when unknown |
 | `reset_at` | observed `X-RateLimit-Reset`; absent when unknown |
 | `updated_at` | when the rate-limit state was last updated; absent before observed |
 

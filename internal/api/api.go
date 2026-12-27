@@ -207,6 +207,11 @@ type Watch struct {
 	CreatedAt  time.Time `json:"created_at"`
 }
 
+// WatchPatch updates mutable fields of an active API watch in place.
+type WatchPatch struct {
+	Interval string `json:"interval"`
+}
+
 type CancelByRefResult struct {
 	Ref       string   `json:"ref"`
 	Cancelled int      `json:"cancelled"`
@@ -250,18 +255,40 @@ type Route struct {
 }
 
 type Status struct {
-	Version   string         `json:"version"`
-	StartedAt time.Time      `json:"started_at"`
-	DB        string         `json:"db"`
-	Listen    string         `json:"listen,omitempty"`
-	Socket    string         `json:"socket,omitempty"`
-	Targets   []string       `json:"targets"`
-	Routes    int            `json:"routes"`
-	Watches   map[string]int `json:"watches"`
-	Outbox    map[string]int `json:"outbox"`
-	Events    int            `json:"events"`
-	Folded    int            `json:"folded"` // webhook deliveries waiting for a watch to poll
-	Delivery  DeliveryHealth `json:"delivery"`
+	Version   string          `json:"version"`
+	StartedAt time.Time       `json:"started_at"`
+	DB        string          `json:"db"`
+	Listen    string          `json:"listen,omitempty"`
+	Socket    string          `json:"socket,omitempty"`
+	Targets   []string        `json:"targets"`
+	Routes    int             `json:"routes"`
+	Watches   map[string]int  `json:"watches"`
+	Outbox    map[string]int  `json:"outbox"`
+	Events    int             `json:"events"`
+	Folded    int             `json:"folded"` // webhook deliveries waiting for a watch to poll
+	Delivery  DeliveryHealth  `json:"delivery"`
+	RateLimit RateLimitHealth `json:"rate_limit"`
+}
+
+// RateLimitHealth describes the GitHub REST API rate-limit state, for a health
+// probe to alert on pauses or low remaining quota.
+type RateLimitHealth struct {
+	// Paused is true while GitHub polling is paused for a primary or secondary
+	// rate limit.
+	Paused bool `json:"paused"`
+	// RateLimitedUntil is when the active pause lifts; absent when not paused.
+	RateLimitedUntil time.Time `json:"rate_limited_until,omitzero"`
+	// Limit is the last observed X-RateLimit-Limit; absent before observed.
+	Limit int `json:"limit,omitempty"`
+	// Remaining is the last observed X-RateLimit-Remaining; absent before
+	// observed so 0 unambiguously means exhausted.
+	Remaining *int `json:"remaining,omitempty"`
+	// Used is the last observed X-RateLimit-Used; absent before observed.
+	Used *int `json:"used,omitempty"`
+	// ResetAt is the last observed X-RateLimit-Reset; absent before observed.
+	ResetAt time.Time `json:"reset_at,omitzero"`
+	// UpdatedAt is when the rate-limit state was last updated.
+	UpdatedAt time.Time `json:"updated_at,omitzero"`
 }
 
 // DeliveryHealth describes the wakes targets refuse, for a health probe to put
@@ -391,6 +418,12 @@ func (c *Client) WatchesFiltered(ctx context.Context, opts WatchListOptions) ([]
 func (c *Client) Watch(ctx context.Context, id string) (Watch, error) {
 	var out Watch
 	err := c.do(ctx, http.MethodGet, "/api/v1/watches/"+url.PathEscape(id), nil, nil, &out)
+	return out, err
+}
+
+func (c *Client) UpdateWatch(ctx context.Context, id string, patch WatchPatch) (Watch, error) {
+	var out Watch
+	err := c.do(ctx, http.MethodPatch, "/api/v1/watches/"+url.PathEscape(id), nil, patch, &out)
 	return out, err
 }
 

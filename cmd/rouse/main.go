@@ -30,6 +30,7 @@ Usage:
   rouse watch http <url> --field <name=path>... (--target <name> | --webhook-target <name> | --webhook-url <url>) [options]
   rouse list [--status S] [--ref <key>] [--json]
   rouse show <id> [--json]
+  rouse update <id> --interval <dur> [--json]
   rouse status | routes [--json]
   rouse unwatch <id> [--if-exists] [--json]
   rouse unwatch --ref <key> [--json]

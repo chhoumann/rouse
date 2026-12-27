@@ -26,6 +26,7 @@ var clientCommands = map[string]clientCommand{
 	"watch":   watch,
 	"list":    list,
 	"show":    show,
+	"update":  update,
 	"unwatch": unwatch,
 	"status":  status,
 	"events":  events,
@@ -393,6 +394,41 @@ func show(ctx context.Context, c *api.Client, args []string, out io.Writer) erro
 	return nil
 }
 
+func update(ctx context.Context, c *api.Client, args []string, out io.Writer) error {
+	fs, asJSON := jsonFlag("update")
+	interval := fs.String("interval", "", "")
+	pos, err := parseFlags(fs, args, 1)
+	if err != nil {
+		return err
+	}
+	if *interval == "" {
+		return usagef("update: --interval is required")
+	}
+	if d, err := time.ParseDuration(*interval); err != nil || d < time.Millisecond {
+		return usagef("--interval: want a positive duration of at least 1ms, got %q", *interval)
+	}
+	w, err := c.UpdateWatch(ctx, pos[0], api.WatchPatch{Interval: *interval})
+	if err != nil {
+		if api.IsNotFound(err) {
+			return fmt.Errorf("no watch %s", pos[0])
+		}
+		return err
+	}
+	if *asJSON {
+		return printJSON(out, w)
+	}
+	every := w.Spec.Interval
+	if every == "" {
+		every = formatInterval(api.DefaultInterval)
+	}
+	fmt.Fprintf(out, "updated %s (%s) interval=%s", w.ID, w.Subject, every)
+	if !w.NextPollAt.IsZero() {
+		fmt.Fprintf(out, " next_poll=%s", w.NextPollAt.UTC().Format(time.RFC3339))
+	}
+	fmt.Fprintln(out)
+	return nil
+}
+
 type deleteWatchResult struct {
 	ID      string `json:"id"`
 	Removed bool   `json:"removed"`
@@ -490,6 +526,19 @@ func status(ctx context.Context, c *api.Client, args []string, out io.Writer) er
 	}
 	if d := s.Delivery; !d.LastDeadAt.IsZero() {
 		fmt.Fprintf(out, "dead     last one %s\n", ago(d.LastDeadAt))
+	}
+	if rl := s.RateLimit; rl.Paused {
+		fmt.Fprintf(out, "github   rate limited until %s", rl.RateLimitedUntil.UTC().Format(time.RFC3339))
+		if rl.Remaining != nil && rl.Limit > 0 {
+			fmt.Fprintf(out, " (%d/%d remaining)", *rl.Remaining, rl.Limit)
+		}
+		fmt.Fprintln(out)
+	} else if rl := s.RateLimit; rl.Remaining != nil && rl.Limit > 0 {
+		fmt.Fprintf(out, "github   %d/%d remaining", *rl.Remaining, rl.Limit)
+		if !rl.ResetAt.IsZero() {
+			fmt.Fprintf(out, " (resets %s)", rl.ResetAt.UTC().Format(time.RFC3339))
+		}
+		fmt.Fprintln(out)
 	}
 	fmt.Fprintf(out, "events   %d\n", s.Events)
 	fmt.Fprintf(out, "folded   %d waiting for a poll\n", s.Folded)

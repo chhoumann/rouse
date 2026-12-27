@@ -68,6 +68,7 @@ func newKinds(gh *source.GitHub, fetcher *source.Fetcher) map[string]Kind {
 				noisy: []string{},
 			},
 			fetcher: fetcher,
+			gh:      gh,
 		},
 	}
 }
@@ -264,6 +265,7 @@ func retireClosed(prev, items any, path string, open func(number string) bool) [
 type httpJSONKind struct {
 	baseKind
 	fetcher *source.Fetcher
+	gh      *source.GitHub
 }
 
 func (k httpJSONKind) Subject(spec api.WatchSpec) (string, error) {
@@ -289,6 +291,10 @@ func (k httpJSONKind) Poll(ctx context.Context, cache *source.Cache, _ json.RawM
 	h := http.Header{}
 	for name, v := range spec.Headers {
 		h.Set(name, v)
+	}
+	if k.gh != nil && k.gh.SharesQuota(ctx, spec.Ref, h) {
+		obs, changed, err := k.gh.PollJSON(ctx, cache, spec.Ref, h, spec.Fields)
+		return obs, nil, changed, err
 	}
 	obs, changed, err := source.PollJSON(ctx, k.fetcher, cache, spec.Ref, h, spec.Fields)
 	return obs, nil, changed, err

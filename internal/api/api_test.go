@@ -280,6 +280,19 @@ func TestClientTypedMethods(t *testing.T) {
 		}
 		json.NewEncoder(w).Encode(Watch{ID: r.PathValue("id"), Status: "active"})
 	})
+	mux.HandleFunc("PATCH /api/v1/watches/{id}", func(w http.ResponseWriter, r *http.Request) {
+		checkAuth(r)
+		if r.PathValue("id") == "missing" {
+			w.WriteHeader(http.StatusNotFound)
+			json.NewEncoder(w).Encode(Error{Error: "not found"})
+			return
+		}
+		var patch WatchPatch
+		if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
+			t.Errorf("decode UpdateWatch: %v", err)
+		}
+		json.NewEncoder(w).Encode(Watch{ID: r.PathValue("id"), Status: "active", Spec: WatchSpec{Interval: patch.Interval}})
+	})
 	mux.HandleFunc("DELETE /api/v1/watches/{id}", func(w http.ResponseWriter, r *http.Request) {
 		checkAuth(r)
 		if r.PathValue("id") != "w_del" {
@@ -314,7 +327,12 @@ func TestClientTypedMethods(t *testing.T) {
 	})
 	mux.HandleFunc("GET /api/v1/status", func(w http.ResponseWriter, r *http.Request) {
 		checkAuth(r)
-		json.NewEncoder(w).Encode(Status{Version: "1.2.3", Routes: 2, Events: 9})
+		rem := 4200
+		used := 800
+		json.NewEncoder(w).Encode(Status{
+			Version: "1.2.3", Routes: 2, Events: 9,
+			RateLimit: RateLimitHealth{Paused: false, Limit: 5000, Remaining: &rem, Used: &used},
+		})
 	})
 
 	srv := httptest.NewServer(mux)
@@ -356,6 +374,14 @@ func TestClientTypedMethods(t *testing.T) {
 		t.Fatalf("Watch(missing): err = %v, want IsNotFound", err)
 	}
 
+	patched, err := c.UpdateWatch(ctx, "w_1", WatchPatch{Interval: "1h"})
+	if err != nil || patched.ID != "w_1" || patched.Spec.Interval != "1h" {
+		t.Fatalf("UpdateWatch = %+v, %v", patched, err)
+	}
+	if _, err := c.UpdateWatch(ctx, "missing", WatchPatch{Interval: "1h"}); !IsNotFound(err) {
+		t.Fatalf("UpdateWatch(missing): err = %v, want IsNotFound", err)
+	}
+
 	if err := c.DeleteWatch(ctx, "w_del"); err != nil {
 		t.Fatalf("DeleteWatch: %v", err)
 	}
@@ -394,7 +420,8 @@ func TestClientTypedMethods(t *testing.T) {
 	}
 
 	st, err := c.Status(ctx)
-	if err != nil || st.Version != "1.2.3" || st.Routes != 2 || st.Events != 9 {
+	if err != nil || st.Version != "1.2.3" || st.Routes != 2 || st.Events != 9 ||
+		st.RateLimit.Limit != 5000 || st.RateLimit.Remaining == nil || *st.RateLimit.Remaining != 4200 || st.RateLimit.Used == nil || *st.RateLimit.Used != 800 {
 		t.Fatalf("Status = %+v, %v", st, err)
 	}
 }

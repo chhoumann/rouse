@@ -46,6 +46,7 @@ rouse watch repo <owner/repo> (--target <name> | --webhook-target <name> | --web
 rouse watch http <url> --field <name=path>... (--target <name> | --webhook-target <name> | --webhook-url <url>) [options]
 rouse list [--status S] [--ref <key>] [--json]
 rouse show <id> [--json]
+rouse update <id> --interval <dur> [--json]
 rouse status | routes [--json]
 rouse unwatch <id> [--if-exists] [--json]
 rouse unwatch --ref <key> [--json]
@@ -63,6 +64,7 @@ Watch options: `--target <name>`, `--arg k=v`, `--ref <key>`, `--ttl <duration>`
   - **API vs config policy:** `POST /api/v1/watches` rejects any API-supplied credential refs (`bearer`, `secret`, `secret_headers`) with `403 Forbidden`. Standalone inline webhooks without `--webhook-target` are disabled over the API by default (fail-closed) unless the operator explicitly configures `inline_webhooks.allowed_url_prefixes` in `rouse.yaml`. The allowlist is checked again on each delivery, so taking a prefix off it also stops the watches that already use it, and the wakes they queued before an `unwatch`. Watches declared directly in `rouse.yaml` may use inline `webhook` with `env:VAR` / `file:/abs/path` secret refs (following symlinks to regular files) and any `http(s)` URL. Resolved values of `env:` / `file:` secret references are never persisted in SQLite, watch specs, API responses, or logs and are resolved fresh on each delivery; literal watch/webhook settings (such as URL, method, non-secret headers, and body templates) are persisted in SQLite (with URL query params redacted in API responses and logs), and legacy `secret_env` on config webhook targets is read from the environment at daemon startup.
   - **Custom JSON bodies:** `--webhook-body` and `--webhook-expire-body` support JSON-safe string-leaf interpolation (including Unicode-escaped placeholders) of `{{delivery_id}}`, `{{event_id}}`, `{{watch_id}}`, `{{ref}}`, `{{subject}}`, `{{kind}}`, `{{summary}}`, and `{{at}}`.
 - **External correlation key (`--ref`)**: stored as `WatchSpec.external_ref` (distinct from the source `WatchSpec.ref` like `owner/repo#123` or URL), indexed in SQLite, surfaced as `ref` in `Watch`, `Event`, `Envelope`, `rouse list`, and `rouse show`. `rouse unwatch --ref <key>` (or authenticated `DELETE /api/v1/watches?ref=<key>`) idempotently cancels all active watches matching `<key>`, stopping polling immediately and exiting 0 (`--json` reports `{"ref":"<key>","cancelled":0,"ids":[]}` when none match). `rouse unwatch <id> --if-exists` (or `DELETE /api/v1/watches/{id}?if_exists=true`) similarly exits 0 when the watch is already absent.
+- **In-place interval update (`rouse update <id> --interval <dur>`)**: sends `PATCH /api/v1/watches/{id}` with `{"interval":"<dur>"}` to change an active API watch's poll interval without changing its watch ID, snapshot state, cursor, or event history. `next_poll_at` is rescheduled cleanly from `last_poll_at + interval` (clamped to now and never pulled earlier than an active rate-limit or error-backoff hold, and preserving any pending folded-delivery nudge). Rejects invalid intervals (`400`), missing watches (`404`), and config or completed/expired watches (`409`).
 - **Long histories (`rouse events`, `rouse outbox`)**: newest first, 20 events or 50 outbox rows unless `--limit` says otherwise. `--all` lists every row. When rows are left out, the last line names the flag that continues, such as `--before 1234`. `--after <id>` lists oldest first, so `--after 0` starts at the beginning, and passing the last ID seen lists what is new. Rows that come or go between two pages never repeat or hide others. `GET /api/v1/events` and `GET /api/v1/outbox` take the same as `limit` (`0` for all), `before_id` and `after_id`. The body is an array of rows. If it leaves any out, the response has the header `X-Rouse-Has-More: true`, and the cursor for the next page in `X-Rouse-Next-Before-Id`, or in `X-Rouse-Next-After-Id` when the request had `after_id`.
 
 By default, `rouse watch` runs an initial poll to verify the source and record the baseline, failing fast if the source cannot be read; pass `--no-verify` to skip that check and register immediately (for example when offline or targeting a not-yet-live endpoint). A watch fails when its target's command reads an `--arg` it was not given. Poll `--header` values are sent as written: only watches in the config file expand `${ENV}`, so an API client cannot send the daemon's secrets to a poll URL it picks. Every command takes `-h` or `--help`.
@@ -221,6 +223,20 @@ An exit code from `unwatch_exit_codes` also says that the recipient is gone for 
 | `last_dead_at` | when a wake last went dead, which a dropped one never does; absent once no dead wake is kept |
 
 `outbox` in the same response counts all wakes by status. A probe can alert once `oldest_retrying_at` is further back than its receivers may be away, and on a recent `last_dead_at`, which stops by itself where the `dead` count stays up until `retention` passes.
+
+To notice GitHub REST API rate-limit pauses or low remaining quota, read `rate_limit` in `GET /api/v1/status` or `rouse status --json`:
+
+| Field | Meaning |
+|---|---|
+| `paused` | `true` while GitHub polling is paused for a primary or secondary rate limit |
+| `rate_limited_until` | when the active pause lifts; absent when not paused |
+| `limit` | last observed `X-RateLimit-Limit`; absent before observed |
+| `remaining` | last observed `X-RateLimit-Remaining`; absent before observed so `0` unambiguously means spent |
+| `used` | last observed `X-RateLimit-Used`; absent before observed |
+| `reset_at` | last observed `X-RateLimit-Reset`; absent before observed |
+| `updated_at` | when the rate-limit state was last updated; absent before observed |
+
+Same-token `http.json` watches targeting `github_api_url` share the same GitHub REST quota, pause window, and conditional-GET cache. Transitions into a rate-limit pause log one `level=WARN msg="github rate limit paused"` line, and recovery logs one `level=INFO msg="github rate limit resumed"` line, rather than spamming per watch.
 
 ### HTTP API authentication (`api_tokens` and `api_token_env`)
 

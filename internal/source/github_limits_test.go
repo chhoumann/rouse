@@ -1169,7 +1169,8 @@ func TestSecondaryLimitBacksOffWithoutACeiling(t *testing.T) {
 	var q quota
 	want := time.Minute
 	for strike := 1; strike <= 100; strike++ {
-		until := q.limit(&RateLimitError{}, now).Until
+		rl, _, _ := q.limit(&RateLimitError{}, now)
+		until := rl.Until
 		if got := until.Sub(now); got != want {
 			t.Fatalf("strike %d waits %v, want %v", strike, got, want)
 		}

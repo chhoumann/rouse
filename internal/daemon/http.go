@@ -33,6 +33,7 @@ func (d *Daemon) handler(tcp bool) http.Handler {
 	apiMux.HandleFunc("GET /api/v1/watches", d.apiWatches)
 	apiMux.HandleFunc("DELETE /api/v1/watches", d.apiDeleteWatchesByRef)
 	apiMux.HandleFunc("GET /api/v1/watches/{id}", d.apiWatch)
+	apiMux.HandleFunc("PATCH /api/v1/watches/{id}", d.apiUpdateWatch)
 	apiMux.HandleFunc("DELETE /api/v1/watches/{id}", d.apiDeleteWatch)
 	apiMux.HandleFunc("GET /api/v1/events", d.apiEvents)
 	apiMux.HandleFunc("GET /api/v1/routes", d.apiRoutes)
@@ -304,19 +305,13 @@ func (d *Daemon) routeUpdate(name, subject string, obs transition.Observation, a
 	}
 }
 
-func (d *Daemon) apiAddWatch(w http.ResponseWriter, r *http.Request) {
-	noVerify, err := boolParam(r, "no_verify")
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err)
-		return
-	}
-	var spec api.WatchSpec
+func (d *Daemon) decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	if limit := d.cfg.MaxBodyBytes; limit != nil {
 		r.Body = http.MaxBytesReader(serverWriter(w), r.Body, *limit)
 	}
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
-	err = dec.Decode(&spec)
+	err := dec.Decode(dst)
 	if err == nil {
 		// The limit is for all of the body, so read it to its end.
 		if _, err = dec.Token(); err == nil {
@@ -331,6 +326,19 @@ func (d *Daemon) apiAddWatch(w http.ResponseWriter, r *http.Request) {
 			code = http.StatusRequestEntityTooLarge
 		}
 		writeError(w, code, err)
+		return false
+	}
+	return true
+}
+
+func (d *Daemon) apiAddWatch(w http.ResponseWriter, r *http.Request) {
+	noVerify, err := boolParam(r, "no_verify")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	var spec api.WatchSpec
+	if !d.decodeJSON(w, r, &spec) {
 		return
 	}
 	if spec.ID != "" {
@@ -393,6 +401,37 @@ func (d *Daemon) apiWatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	aw, err := d.toAPIWatch(wt)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, aw)
+}
+
+func (d *Daemon) apiUpdateWatch(w http.ResponseWriter, r *http.Request) {
+	var patch api.WatchPatch
+	if !d.decodeJSON(w, r, &patch) {
+		return
+	}
+	interval, err := parseInterval(patch.Interval)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	updated, err := d.store.UpdateWatchInterval(r.Context(), r.PathValue("id"), interval, func(raw json.RawMessage) (json.RawMessage, error) {
+		var spec api.WatchSpec
+		if err := json.Unmarshal(raw, &spec); err != nil {
+			return nil, err
+		}
+		spec.Interval = patch.Interval
+		return json.Marshal(spec)
+	})
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	signal(d.pollWake)
+	aw, err := d.toAPIWatch(updated)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -530,7 +569,7 @@ func (d *Daemon) apiStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, api.Status{
 		Version: d.opts.Version, StartedAt: d.started, DB: d.cfg.DB, Listen: d.HTTPAddr(), Socket: d.cfg.UnixSocket,
 		Targets: d.targetNames(), Routes: len(d.routes), Watches: counts.Watches, Outbox: counts.Outbox, Events: counts.Events, Folded: counts.Folds,
-		Delivery: api.DeliveryHealth(counts.Delivery),
+		Delivery: api.DeliveryHealth(counts.Delivery), RateLimit: d.rateLimitHealth(),
 	})
 }
 
@@ -633,9 +672,12 @@ func writeError(w http.ResponseWriter, code int, err error) {
 }
 
 func writeStoreError(w http.ResponseWriter, err error) {
-	if errors.Is(err, store.ErrNotFound) {
+	switch {
+	case errors.Is(err, store.ErrNotFound):
 		writeError(w, http.StatusNotFound, err)
-		return
+	case errors.Is(err, store.ErrConfigWatch), errors.Is(err, store.ErrNotActive):
+		writeError(w, http.StatusConflict, err)
+	default:
+		writeError(w, http.StatusInternalServerError, err)
 	}
-	writeError(w, http.StatusInternalServerError, err)
 }

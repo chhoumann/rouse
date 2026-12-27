@@ -286,19 +286,20 @@ func (s *Store) UpdateWatchInterval(ctx context.Context, id string, interval tim
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM fold_watches WHERE watch_id = ?)`, id).Scan(&hasFold); err != nil {
 			return err
 		}
-		nextPoll := w.NextPollAt
-		if !hasFold {
-			if !w.LastPollAt.IsZero() {
-				nextPoll = w.LastPollAt.Add(interval)
-				if nextPoll.Before(commitAt) {
-					nextPoll = commitAt
-				}
-			} else {
+		var nextPoll time.Time
+		if !w.LastPollAt.IsZero() {
+			nextPoll = w.LastPollAt.Add(interval)
+			if nextPoll.Before(commitAt) {
 				nextPoll = commitAt
 			}
-			if w.HoldUntil.After(nextPoll) {
-				nextPoll = w.HoldUntil
-			}
+		} else {
+			nextPoll = commitAt
+		}
+		if w.HoldUntil.After(nextPoll) {
+			nextPoll = w.HoldUntil
+		}
+		if hasFold && !w.NextPollAt.IsZero() && w.NextPollAt.Before(nextPoll) {
+			nextPoll = w.NextPollAt
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE watches SET spec = ?, interval_ms = ?, next_poll_at = ? WHERE id = ?`,
 			string(newSpec), interval.Milliseconds(), ms(nextPoll), id); err != nil {

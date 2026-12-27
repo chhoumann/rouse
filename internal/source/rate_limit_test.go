@@ -294,3 +294,99 @@ func TestGitHubSharesQuotaWithHTTPJSON(t *testing.T) {
 		t.Fatalf("after 304 PollJSON: status = %+v, want paused=false remaining=1 used=0", st)
 	}
 }
+
+func TestSharesQuotaRejectsBasicAuthAndNonCorePaths(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "")
+	t.Setenv("GH_TOKEN", "")
+	t.Setenv("PATH", t.TempDir())
+
+	unauthGH := &GitHub{BaseURL: "https://api.github.com", Fetcher: fetcher(), Token: &Token{}}
+	if !unauthGH.SharesQuota(ctx, "https://api.github.com/repos/acme/app/issues/1", http.Header{}) {
+		t.Fatal("unauthenticated core REST request should share unauthenticated quota")
+	}
+	if unauthGH.SharesQuota(ctx, "https://api.github.com/repos/acme/app/issues/1", http.Header{"Authorization": {"Basic dXNlcjpwYXNz"}}) {
+		t.Fatal("Basic auth must not share unauthenticated quota")
+	}
+	if unauthGH.SharesQuota(ctx, "https://api.github.com/repos/acme/app/issues/1", http.Header{"Authorization": {"Bearer a", "Bearer b"}}) {
+		t.Fatal("duplicate Authorization headers must not share quota")
+	}
+
+	authGH := &GitHub{BaseURL: "https://api.github.com", Fetcher: fetcher(), Token: &Token{token: "tok"}}
+	sameHdr := http.Header{"Authorization": {"Bearer tok"}}
+	for _, nonCore := range []string{
+		"https://api.github.com/search/issues?q=bug",
+		"https://api.github.com/search/code?q=foo",
+		"https://api.github.com/graphql",
+		"https://api.github.com/Search/repositories?q=x",
+	} {
+		if authGH.SharesQuota(ctx, nonCore, sameHdr) {
+			t.Errorf("non-core URL %s must not share core quota", nonCore)
+		}
+	}
+	if !authGH.SharesQuota(ctx, "https://api.github.com/repos/acme/app/commits/main", sameHdr) {
+		t.Fatal("core REST URL with matching bearer token should share quota")
+	}
+
+	// A non-core 403/429 rate-limit response (e.g. X-RateLimit-Resource: search)
+	// must never pause the shared core quota.
+	var q quota
+	now := time.Date(2026, 12, 27, 9, 0, 0, 0, time.UTC)
+	reset := now.Add(time.Minute)
+	searchHdr := http.Header{}
+	searchHdr.Set("X-RateLimit-Resource", "search")
+	searchHdr.Set("X-RateLimit-Limit", "30")
+	searchHdr.Set("X-RateLimit-Remaining", "0")
+	searchHdr.Set("X-RateLimit-Reset", strconv.FormatInt(reset.Unix(), 10))
+	_, _, changed := q.limit(&RateLimitError{Until: reset, Header: searchHdr}, now)
+	if changed || q.status(now).Paused {
+		t.Fatalf("non-core search rate limit paused core quota: changed=%v status=%+v", changed, q.status(now))
+	}
+}
+
+func TestQuotaClearsStaleUsedAcrossResetWindow(t *testing.T) {
+	var q quota
+	now := time.Date(2026, 12, 27, 9, 0, 0, 0, time.UTC)
+	reset1 := now.Add(time.Hour)
+	reset2 := now.Add(2 * time.Hour)
+
+	h1 := http.Header{}
+	h1.Set("X-RateLimit-Limit", "5000")
+	h1.Set("X-RateLimit-Remaining", "100")
+	h1.Set("X-RateLimit-Used", "4900")
+	h1.Set("X-RateLimit-Reset", strconv.FormatInt(reset1.Unix(), 10))
+	q.observe(h1, now)
+	if st := q.status(now); st.Used != 4900 || st.Remaining != 100 {
+		t.Fatalf("window 1 status = %+v, want used=4900 remaining=100", st)
+	}
+
+	// Next window omits X-RateLimit-Used and X-RateLimit-Limit: must not carry stale 4900.
+	h2 := http.Header{}
+	h2.Set("X-RateLimit-Remaining", "4999")
+	h2.Set("X-RateLimit-Reset", strconv.FormatInt(reset2.Unix(), 10))
+	q.observe(h2, reset1.Add(time.Second))
+	if st := q.status(reset1.Add(time.Second)); st.HasUsed || st.Used != 0 || st.Limit != 0 || st.Remaining != 4999 {
+		t.Fatalf("window 2 carried stale used/limit: status = %+v, want HasUsed=false Limit=0 Remaining=4999", st)
+	}
+}
+
+func TestGitHubObservesRateLimitHeadersOnStatusError(t *testing.T) {
+	now := time.Date(2026, 12, 27, 9, 0, 0, 0, time.UTC)
+	reset := now.Add(time.Hour)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-RateLimit-Limit", "5000")
+		w.Header().Set("X-RateLimit-Remaining", "4998")
+		w.Header().Set("X-RateLimit-Used", "2")
+		w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(reset.Unix(), 10))
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	g := &GitHub{BaseURL: srv.URL, Fetcher: NewFetcher(func() time.Time { return now }), Token: &Token{token: "t"}}
+	if _, _, err := g.Run(ctx, (*Cache)(nil).Next(), Ref{Owner: "acme", Repo: "app", Number: 999}); err == nil {
+		t.Fatal("404 succeeded")
+	}
+	st := g.RateLimitStatus()
+	if !st.Observed || st.Limit != 5000 || st.Remaining != 4998 || st.Used != 2 || !st.ResetAt.Equal(reset) {
+		t.Fatalf("404 StatusError did not update rate-limit status: %+v", st)
+	}
+}

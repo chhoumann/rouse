@@ -22,9 +22,10 @@ const (
 type RateLimitStatus struct {
 	Paused    bool
 	Until     time.Time // non-zero only when Paused is true
-	Observed  bool      // true once any X-RateLimit-* header has been observed
+	Observed  bool      // true once any X-RateLimit-Remaining header has been observed
 	Limit     int
 	Remaining int
+	HasUsed   bool // true when Used was observed or derived from Limit - Remaining in the current window
 	Used      int
 	ResetAt   time.Time
 	UpdatedAt time.Time
@@ -48,6 +49,7 @@ type quota struct {
 	observed  bool
 	limitVal  int
 	remaining int
+	hasUsed   bool
 	used      int
 	resetAt   time.Time
 	updatedAt time.Time
@@ -130,6 +132,7 @@ func (q *quota) statusLocked(now time.Time) RateLimitStatus {
 		Observed:  q.observed,
 		Limit:     q.limitVal,
 		Remaining: q.remaining,
+		HasUsed:   q.hasUsed,
 		Used:      q.used,
 		ResetAt:   q.resetAt,
 		UpdatedAt: q.updatedAt,
@@ -140,13 +143,21 @@ func (q *quota) statusLocked(now time.Time) RateLimitStatus {
 	return st
 }
 
+// isCoreResource reports whether h belongs to GitHub's core REST rate-limit
+// bucket (X-RateLimit-Resource absent or "core"). Non-core resources such as
+// "search" or "graphql" have separate limits and must not update or pause core.
+func isCoreResource(h http.Header) bool {
+	if h == nil {
+		return true
+	}
+	res := strings.TrimSpace(h.Get("X-RateLimit-Resource"))
+	return res == "" || strings.EqualFold(res, "core")
+}
+
 // observeHeadersLocked records X-RateLimit-* headers from a core REST response,
 // returning the reset time and whether remaining reached 0 with a valid reset.
 func (q *quota) observeHeadersLocked(h http.Header, now time.Time) (time.Time, bool) {
-	if h == nil {
-		return time.Time{}, false
-	}
-	if res := h.Get("X-RateLimit-Resource"); res != "" && !strings.EqualFold(res, "core") {
+	if h == nil || !isCoreResource(h) {
 		return time.Time{}, false
 	}
 	rem, err := strconv.Atoi(h.Get("X-RateLimit-Remaining"))
@@ -172,11 +183,13 @@ func (q *quota) observeHeadersLocked(h http.Header, now time.Time) (time.Time, b
 	case !q.observed || (!reset.IsZero() && reset.After(q.resetAt)) || (q.resetAt.IsZero() && reset.IsZero()):
 		q.observed = true
 		q.remaining = rem
-		if limitVal > 0 {
-			q.limitVal = limitVal
-		}
+		q.limitVal = limitVal
 		if usedVal >= 0 {
 			q.used = usedVal
+			q.hasUsed = true
+		} else {
+			q.used = 0
+			q.hasUsed = false
 		}
 		if !reset.IsZero() {
 			q.resetAt = reset
@@ -190,7 +203,12 @@ func (q *quota) observeHeadersLocked(h http.Header, now time.Time) (time.Time, b
 			q.limitVal = limitVal
 		}
 		if usedVal >= 0 {
-			q.used = max(q.used, usedVal)
+			if q.hasUsed {
+				q.used = max(q.used, usedVal)
+			} else {
+				q.used = usedVal
+				q.hasUsed = true
+			}
 		}
 		q.updatedAt = now
 	}
@@ -221,6 +239,9 @@ func (q *quota) observe(h http.Header, now time.Time) (RateLimitStatus, bool) {
 func (q *quota) limit(rl *RateLimitError, now time.Time) (*RateLimitError, RateLimitStatus, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if !isCoreResource(rl.Header) {
+		return rl, RateLimitStatus{}, false
+	}
 	q.observeHeadersLocked(rl.Header, now)
 	until := rl.Until
 	if until.IsZero() {

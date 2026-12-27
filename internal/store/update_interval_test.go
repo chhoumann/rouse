@@ -188,3 +188,50 @@ func TestUpdateWatchInterval(t *testing.T) {
 		t.Fatalf("past-expiry watch: err = %v, want ErrNotActive", err)
 	}
 }
+
+func TestUpdateWatchIntervalTighteningWhileFoldInFlight(t *testing.T) {
+	t.Parallel()
+	s := open(t, tempDB(t))
+	now := t0
+	s.SetNow(func() time.Time { return now })
+
+	insert(t, s, Watch{
+		ID:         "w_inflight",
+		Subject:    "github.pr:acme/app#42",
+		Spec:       json.RawMessage(`{"interval":"1h"}`),
+		Origin:     OriginAPI,
+		Interval:   time.Hour,
+		LastPollAt: t0,
+		NextPollAt: t0.Add(time.Hour),
+		CreatedAt:  t0,
+	})
+	if err := s.Reconcile(ctx, []Route{{Name: "gh", Fold: true}}, nil, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fold nudges the watch at t0+10m, then ClaimDuePolls claims it and pushes
+	// next_poll_at out by the old 1h interval (t0+1h10m) while fold_watches
+	// still holds the row during the in-flight poll.
+	now = t0.Add(10 * time.Minute)
+	fold := observe(RouteStream("gh", "github.pr:acme/app#42"), transition.Observation{"v": 1}, "bot")
+	fold.Subject, fold.Route, fold.Fold = "github.pr:acme/app#42", "gh", true
+	if res, err := s.Apply(ctx, now, Batch{Updates: []Update{fold}}); err != nil || res.Nudged != 1 {
+		t.Fatalf("fold apply: res=%+v err=%v", res, err)
+	}
+	if due, err := s.ClaimDuePolls(ctx, now); err != nil || len(due) != 1 || due[0].ID != "w_inflight" {
+		t.Fatalf("ClaimDuePolls: due=%+v err=%v", due, err)
+	}
+
+	// Tightening interval 1h -> 5m at t0+11m while the fold poll is in flight
+	// must pull next_poll_at forward (not leave it stuck at t0+1h10m).
+	now = t0.Add(11 * time.Minute)
+	updated, err := s.UpdateWatchInterval(ctx, "w_inflight", 5*time.Minute, func(raw json.RawMessage) (json.RawMessage, error) {
+		return json.RawMessage(`{"interval":"5m"}`), nil
+	})
+	if err != nil {
+		t.Fatalf("UpdateWatchInterval: %v", err)
+	}
+	if !updated.NextPollAt.Equal(now) {
+		t.Fatalf("in-flight fold watch stuck at old interval: next_poll_at=%v, want %v", updated.NextPollAt, now)
+	}
+}

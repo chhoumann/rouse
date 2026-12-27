@@ -236,7 +236,7 @@ To notice GitHub REST API rate-limit pauses or low remaining quota, read `rate_l
 | `reset_at` | last observed `X-RateLimit-Reset`; absent before observed |
 | `updated_at` | when the rate-limit state was last updated; absent before observed |
 
-Same-token `http.json` watches targeting `github_api_url` share the same GitHub REST quota, pause window, and conditional-GET cache. Transitions into a rate-limit pause log one `level=WARN msg="github rate limit paused"` line, and recovery logs one `level=INFO msg="github rate limit resumed"` line, rather than spamming per watch.
+Same-token `http.json` watches targeting core REST endpoints under `github_api_url` share the same GitHub REST quota and pause window (while keeping their own per-watch conditional-GET caches). Transitions into a rate-limit pause log one `level=WARN msg="github rate limit paused"` line, and recovery logs one `level=INFO msg="github rate limit resumed"` line, rather than spamming per watch.
 
 ### HTTP API authentication (`api_tokens` and `api_token_env`)
 

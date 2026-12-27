@@ -153,9 +153,10 @@ func (e *RateLimitError) Error() string {
 }
 
 type StatusError struct {
-	URL  string
-	Code int
-	Body string
+	URL    string
+	Code   int
+	Body   string
+	Header http.Header
 }
 
 func (e *StatusError) Error() string {
@@ -325,7 +326,7 @@ func (f *Fetcher) fetch(ctx context.Context, cache *Cache, url string, header ht
 		return response{}, &RateLimitError{Until: until, Header: resp.Header.Clone()}
 	}
 	if resp.StatusCode/100 != 2 {
-		return response{}, &StatusError{URL: shown, Code: resp.StatusCode, Body: excerpt(body, url, header)}
+		return response{}, &StatusError{URL: shown, Code: resp.StatusCode, Body: excerpt(body, url, header), Header: resp.Header.Clone()}
 	}
 	link := strings.Join(resp.Header.Values("Link"), ", ")
 	cache.store(url, entry{etag: resp.Header.Get("ETag"), lastModified: resp.Header.Get("Last-Modified"), link: link, body: body, unreported: true})

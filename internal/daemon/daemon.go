@@ -1363,25 +1363,26 @@ func parseInterval(raw string) (time.Duration, error) {
 }
 
 func (d *Daemon) logRateLimitTransition(st source.RateLimitStatus) {
-	if st.Paused {
-		args := []any{"until", st.Until.UTC().Format(time.RFC3339)}
+	appendObserved := func(args []any) []any {
 		if st.Observed {
-			args = append(args, "remaining", st.Remaining, "limit", st.Limit, "used", st.Used)
-			if !st.ResetAt.IsZero() {
-				args = append(args, "reset_at", st.ResetAt.UTC().Format(time.RFC3339))
-			}
+			args = append(args, "remaining", st.Remaining)
 		}
-		d.log.Warn("github rate limit paused", args...)
-		return
-	}
-	var args []any
-	if st.Observed {
-		args = append(args, "remaining", st.Remaining, "limit", st.Limit, "used", st.Used)
+		if st.Limit > 0 {
+			args = append(args, "limit", st.Limit)
+		}
+		if st.HasUsed {
+			args = append(args, "used", st.Used)
+		}
 		if !st.ResetAt.IsZero() {
 			args = append(args, "reset_at", st.ResetAt.UTC().Format(time.RFC3339))
 		}
+		return args
 	}
-	d.log.Info("github rate limit resumed", args...)
+	if st.Paused {
+		d.log.Warn("github rate limit paused", appendObserved([]any{"until", st.Until.UTC().Format(time.RFC3339)})...)
+		return
+	}
+	d.log.Info("github rate limit resumed", appendObserved(nil)...)
 }
 
 func (d *Daemon) rateLimitHealth() api.RateLimitHealth {
@@ -1395,8 +1396,10 @@ func (d *Daemon) rateLimitHealth() api.RateLimitHealth {
 	}
 	if st.Observed {
 		rem := st.Remaining
-		used := st.Used
 		out.Remaining = &rem
+	}
+	if st.HasUsed {
+		used := st.Used
 		out.Used = &used
 	}
 	return out

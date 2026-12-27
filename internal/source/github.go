@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"reflect"
 	"regexp"
 	"slices"
@@ -107,18 +108,23 @@ func (g *GitHub) notifyRateLimit(st RateLimitStatus, changed bool) {
 }
 
 // SharesQuota reports whether an HTTP request to rawURL with header shares this
-// GitHub client's REST API origin and authentication bucket (same bearer/token
-// credential, or both unauthenticated).
+// GitHub client's core REST API origin and authentication bucket (same
+// bearer/token credential, or both unauthenticated). Non-core resources such as
+// /search and /graphql and non-bearer/token auth schemes (such as Basic) are
+// excluded so separate buckets never pause core watches.
 func (g *GitHub) SharesQuota(ctx context.Context, rawURL string, header http.Header) bool {
 	base, err := url.Parse(g.BaseURL)
 	if err != nil {
 		return false
 	}
 	u, err := url.Parse(rawURL)
-	if err != nil || !sameOrigin(u, base) {
+	if err != nil || !sameOrigin(u, base) || !isCoreRESTPath(u.Path, base.Path) {
 		return false
 	}
-	reqTok := authToken(header.Get("Authorization"))
+	reqTok, ok := parseAuth(header)
+	if !ok {
+		return false
+	}
 	ghTok := ""
 	if g.Token != nil {
 		ghTok = g.Token.Get(ctx)
@@ -126,15 +132,46 @@ func (g *GitHub) SharesQuota(ctx context.Context, rawURL string, header http.Hea
 	return reqTok == ghTok
 }
 
-func authToken(raw string) string {
-	fields := strings.Fields(raw)
-	if len(fields) != 2 {
-		return ""
+// isCoreRESTPath reports whether reqPath is a core GitHub REST path under
+// basePath, excluding separate rate-limit buckets such as /search and /graphql.
+func isCoreRESTPath(reqPath, basePath string) bool {
+	rel := path.Clean("/" + reqPath)
+	base := strings.TrimRight(path.Clean("/"+basePath), "/")
+	if base != "" {
+		if rel != base && !strings.HasPrefix(rel, base+"/") {
+			return false
+		}
+		rel = strings.TrimPrefix(rel, base)
+		if rel == "" {
+			rel = "/"
+		}
 	}
-	if strings.EqualFold(fields[0], "bearer") || strings.EqualFold(fields[0], "token") {
-		return fields[1]
+	first, _, _ := strings.Cut(strings.TrimPrefix(rel, "/"), "/")
+	return !strings.EqualFold(first, "search") && !strings.EqualFold(first, "graphql")
+}
+
+// parseAuth extracts a Bearer or token credential from header. It returns
+// ("", true) only when no Authorization header is set, (<token>, true) for a
+// single Bearer/token header, and ("", false) for Basic, other schemes, or
+// duplicate Authorization headers.
+func parseAuth(header http.Header) (string, bool) {
+	var nonEmpty []string
+	for _, v := range header.Values("Authorization") {
+		if s := strings.TrimSpace(v); s != "" {
+			nonEmpty = append(nonEmpty, s)
+		}
 	}
-	return ""
+	if len(nonEmpty) == 0 {
+		return "", true
+	}
+	if len(nonEmpty) > 1 {
+		return "", false
+	}
+	fields := strings.Fields(nonEmpty[0])
+	if len(fields) == 2 && (strings.EqualFold(fields[0], "bearer") || strings.EqualFold(fields[0], "token")) {
+		return fields[1], true
+	}
+	return "", false
 }
 
 // PollJSON fetches a JSON document from a GitHub REST endpoint using the shared
@@ -216,7 +253,7 @@ func (g *GitHub) startWithHeader(ctx context.Context, cache *Cache, header http.
 	p := g.startBase(ctx, cache)
 	if !p.failed() {
 		p.header = header
-		p.token = authToken(header.Get("Authorization"))
+		p.token, _ = parseAuth(header)
 	}
 	return p
 }
@@ -254,6 +291,8 @@ func (p *poll) get(url string) (response, error) {
 	})
 	if err == nil {
 		p.g.notifyRateLimit(q.observe(resp.header, now()))
+	} else if se, ok := errors.AsType[*StatusError](err); ok {
+		p.g.notifyRateLimit(q.observe(se.Header, now()))
 	}
 	return resp, err
 }

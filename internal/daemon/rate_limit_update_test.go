@@ -257,3 +257,33 @@ targets:
 		t.Fatalf("logged %d resumed transitions, want exactly 1:\n%s", got, logs.String())
 	}
 }
+
+func TestStatusRateLimitDoesNotFabricateUsedWhenOmitted(t *testing.T) {
+	t.Parallel()
+	reset := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Sends X-RateLimit-Remaining and Reset, but omits X-RateLimit-Used and X-RateLimit-Limit.
+		w.Header().Set("X-RateLimit-Remaining", "42")
+		w.Header().Set("X-RateLimit-Reset", fmt.Sprint(reset.Unix()))
+		w.Write([]byte(`{"status":"in_progress","conclusion":"","head_sha":"abc"}`))
+	}))
+	defer srv.Close()
+
+	h := start(t, fmt.Sprintf(`
+github_api_url: %s
+targets:
+  a: {type: exec, command: ["true"]}
+`, srv.URL))
+	_ = h.watch(api.WatchSpec{Kind: "github.run", Ref: "acme/app#1", Target: "a", Interval: "1h"})
+
+	st, err := h.client.Status(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.RateLimit.Remaining == nil || *st.RateLimit.Remaining != 42 {
+		t.Fatalf("remaining = %v, want 42", st.RateLimit.Remaining)
+	}
+	if st.RateLimit.Used != nil {
+		t.Fatalf("status fabricated used=%d when X-RateLimit-Used and X-RateLimit-Limit were omitted", *st.RateLimit.Used)
+	}
+}

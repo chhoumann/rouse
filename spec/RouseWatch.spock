@@ -9,6 +9,9 @@ const MAX_ATTEMPTS: Int;
 const MAX_POLLS: Int;
 const MAX_FAULTS: Int;
 const MAX_RETRIES: Int;
+// Whether a coalescing claim stops at the first row that waits, as RouseWatch.tla
+// always does. Only a law turns it off.
+const STOP_AT_WAITING: Bool;
 
 struct Event {
     kind: String,
@@ -48,7 +51,7 @@ fn claimed(r: Row) -> Row {
 
 // The pending rows up to the first that waits.
 fn claim_due(rows: Seq<Row>) -> Seq<Row> {
-    if rows.is_empty() || rows.head().waiting {
+    if rows.is_empty() || (STOP_AT_WAITING && rows.head().waiting) {
         rows
     } else {
         let r = rows.head();
@@ -595,6 +598,7 @@ model coalesce {
     const MAX_POLLS = 3;
     const MAX_FAULTS = 1;
     const MAX_RETRIES = 1;
+    const STOP_AT_WAITING = true;
     init = State::init;
     next = State::next;
     invariants = [
@@ -640,4 +644,14 @@ model coalesce {
 model fifo {
     ..coalesce;
     const COALESCE = false;
+}
+
+// LAW waits_are_kept: docs/reference.md:210 "Later wakes for the same subject keep their own wait, also with `coalesce`."
+//   origin: https://github.com/chhoumann/rouse/pull/29, TestSpockRetryLeavesAWaitingWake, broken at 1086b2d
+//   witness: init, fetch(permanent, -1), commit, fetch(ok, 2), commit, claim, answer(lost), record, retry(0), claim
+model law_waits_are_kept {
+    ..coalesce;
+    const STOP_AT_WAITING = false;
+    properties = [];
+    expect = step_property(State::waits_are_kept);
 }

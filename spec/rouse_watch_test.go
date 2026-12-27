@@ -140,6 +140,7 @@ func TestSpockRetryLeavesAWaitingWake(t *testing.T) {
 	deliver("accepted")
 	r.tick(watchBackoff)
 	deliver("accepted")
+	checkTrace(t, watch, r.lines, 0)
 	var took []string
 	for _, l := range r.lines[early-1:] {
 		took = append(took, l.Action)
@@ -147,7 +148,6 @@ func TestSpockRetryLeavesAWaitingWake(t *testing.T) {
 	if want := strings.Fields("retry claim answer record elapse claim answer record"); !slices.Equal(took, want) {
 		t.Fatalf("took %v, want %v", took, want)
 	}
-	checkTrace(t, watch, r.lines, 0)
 
 	t.Run("rejectEarlyClaim", func(t *testing.T) {
 		lines := slices.Clone(r.lines)

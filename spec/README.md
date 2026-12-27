@@ -105,7 +105,7 @@ The `RouseWatch` mutants ran on Spock:
 | only a permanent error wakes | `OneErrorWakePerOutage` |
 | a change that does not complete stays silent | `ChangesWake` |
 | a claim takes the newest row | `ClaimsInOrder` |
-| a coalescing claim takes every pending row behind a due one | `WaitsAreKept` |
+| a coalescing claim takes every pending row behind a due one (kept as `law_waits_are_kept`) | `WaitsAreKept` |
 | drop fairness for `Elapse` | `EventuallySettled` |
 | a retry reopens a delivered row | `SettledIsFinal` |
 | a refusal counts as a delivery | `DeliveredWasAccepted` |
@@ -130,4 +130,6 @@ Raising any `Max` bound grows the state space fast.
 ./spec/check-spock.sh
 ```
 
-The script checks all four models and compares their state counts and depths with TLC's. It then drives the real store and outbox worker, logs what SQLite holds after each step, and checks that the specs allow every step. These traces also run under `go test -race ./...` wherever `spock` is on `PATH`, and are skipped elsewhere.
+The script checks every model. The state counts and depths of the four above must equal TLC's. Every other model is a law, named `law_*`: it switches the fix of an old bug off and must still break the property. A law fails when the property no longer notices the bug, or when the fix no longer matters.
+
+The script then drives the real store and outbox worker, logs what SQLite holds after each step, and checks that the specs allow every step. These traces also run under `go test -race ./...` wherever `spock` is on `PATH`, and are skipped elsewhere.

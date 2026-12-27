@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -43,31 +44,46 @@ func TestSpockModel(t *testing.T) {
 		t.Skip("exhaustive; run spec/check-spock.sh")
 	}
 	// TLC finds the same counts with the .tla and .cfg files, liveness included.
-	for _, m := range []struct {
-		spec, model     string
-		distinct, depth int
-	}{
-		{"RouseCore.spock", "rouse_core", 1466140, 22},
-		{"RouseCore.spock", "budget", 585188, 17},
-		{"RouseWatch.spock", "coalesce", 1088839, 35},
-		{"RouseWatch.spock", "fifo", 790547, 37},
-	} {
-		t.Run(m.model, func(t *testing.T) {
-			out, err := spock(t, "check", m.spec, "--model", m.model, "--exact", "--no-cache", "--json").CombinedOutput()
-			t.Logf("spock check: %s", out)
-			must(t, err)
-			var result struct {
-				Passed          bool
-				Outcome         struct{ Kind string }
-				Distinct, Depth int
-				Unchecked       []any
-			}
-			must(t, json.Unmarshal(out, &result))
-			if !result.Passed || result.Outcome.Kind != "ok" || len(result.Unchecked) != 0 || result.Distinct != m.distinct || result.Depth != m.depth {
-				t.Fatalf("expected all properties checked and TLC's %d distinct states at depth %d", m.distinct, m.depth)
+	type size struct{ distinct, depth int }
+	fixed := map[string]size{
+		"rouse_core": {1466140, 22},
+		"budget":     {585188, 17},
+		"coalesce":   {1088839, 35},
+		"fifo":       {790547, 37},
+	}
+	// No --model, which would skip the laws.
+	cmd := spock(t, "check", ".", "--exact", "--no-cache", "--json")
+	var diagnostics bytes.Buffer
+	cmd.Stderr = &diagnostics
+	out, checkErr := cmd.Output()
+	t.Logf("spock check: %s%s", out, &diagnostics)
+	for dec := json.NewDecoder(bytes.NewReader(out)); dec.More(); {
+		var result struct {
+			Model           string
+			Passed          bool
+			Outcome         struct{ Kind, Name, Message string }
+			Distinct, Depth int
+			Unchecked       []any
+		}
+		must(t, dec.Decode(&result))
+		want, isFixed := fixed[result.Model]
+		delete(fixed, result.Model)
+		t.Run(result.Model, func(t *testing.T) {
+			got := size{result.Distinct, result.Depth}
+			switch broken := result.Outcome.Kind != "ok"; {
+			case !result.Passed || len(result.Unchecked) != 0:
+				t.Fatalf("not the outcome this model expects: %+v, unchecked %v", result.Outcome, result.Unchecked)
+			case isFixed && (broken || got != want):
+				t.Fatalf("%+v with %+v, want ok with TLC's %+v", result.Outcome, got, want)
+			case !isFixed && !(broken && strings.HasPrefix(result.Model, "law_")):
+				t.Fatalf("%+v from a model without TLC's size, which must be a law and break its property", result.Outcome)
 			}
 		})
 	}
+	if len(fixed) != 0 {
+		t.Errorf("spock did not check %v", fixed)
+	}
+	must(t, checkErr)
 }
 
 var core = spec{file: "RouseCore.spock", model: "rouse_core"}

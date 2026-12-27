@@ -26,13 +26,13 @@ Each wake is now one line of JSON in `wakes.jsonl`. Swap `tee` for the command t
 
 ## Why rouse exists
 
-An agent that opens a pull request has to find out what CI said. The usual answer is `gh pr checks --watch`, or a loop around `sleep 60`. Both have the same problems:
+An agent that opens a pull request has to find out what CI said. The usual answer is `gh pr checks --watch`, default `gh run watch` (3s polling), or a loop around `sleep 60`. All have the same problems:
 
 - **The turn stays open.** The agent holds a terminal and a context window for the whole build.
 - **Polls are not news.** Most checks find nothing new, and the agent reads every one.
 - **Noise looks like signal.** A bot comment or one finished job gets the same attention as a failed build.
 
-With rouse, the agent registers a watch and ends its turn. The daemon does the polling, compares each result with the last one it stored, and sends a wake when a field you care about moves.
+With rouse, the agent registers a watch (`rouse watch pr`, or `rouse watch run` for post-merge and non-PR workflow runs) and ends its turn. The daemon does the polling, compares each result with the last one it stored, and sends a wake when a field you care about moves. If a session must wait inline, use `gh event listen` for GitHub PRs or at most one `gh run watch --interval 60` for a non-PR run.
 
 ## How it works
 

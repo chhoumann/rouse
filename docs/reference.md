@@ -71,7 +71,7 @@ By default, `rouse watch` runs an initial poll to verify the source and record t
 
 Client commands talk to the daemon over a Unix socket (`$ROUSE_SOCKET`, default `~/.rouse/rouse.sock`). To reach a remote daemon, set `ROUSE_URL` and `ROUSE_TOKEN` (using either a client's dedicated token from `api_tokens` or the legacy shared token). The daemon serves the API over HTTP only when `api_tokens` is configured or the env var named by `api_token_env` (default `ROUSE_TOKEN`) is set, and every request needs `Authorization: Bearer <token>`. Exit code 2 means bad usage. Exit code 1 means the command failed. A command waits for as long as the daemon takes to answer, which for `rouse watch` includes the initial poll. Interrupt it to give up.
 
-[`skills/rouse/SKILL.md`](../skills/rouse/SKILL.md) teaches coding agents to register a watch and stop, instead of running `gh pr checks --watch` or a sleep loop.
+[`skills/rouse/SKILL.md`](../skills/rouse/SKILL.md) teaches coding agents to register a watch (`rouse watch pr`, or `rouse watch run` for post-merge and non-PR runs) and stop, instead of running `gh pr checks --watch`, default `gh run watch` (3s polling), or a sleep loop. If a session must wait inline, it recommends `gh event listen` for GitHub PRs or at most one `gh run watch --interval 60` for a non-PR run.
 
 ## Config
 

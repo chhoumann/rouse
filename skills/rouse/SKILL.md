@@ -73,6 +73,7 @@ If your session closes for good, a wake for it can fail in a way that the user's
 ```sh
 rouse list [--status S] [--ref <key>]  # your watches (active|completed|expired; --json for JSON)
 rouse show <id>               # inspect a single watch (--json for JSON)
+rouse update <id> --interval <dur>  # change an active API watch's poll interval in place
 rouse events --subject github.pr:owner/repo#123
 rouse unwatch <id> [--if-exists]
 rouse status                  # targets, and how many wakes are retrying, dead or dropped

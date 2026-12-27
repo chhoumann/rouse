@@ -185,7 +185,13 @@ func New(cfg Config, opts Options) (*Daemon, error) {
 		pollers:       map[string]*poller{},
 	}
 	d.fetcher = source.NewFetcher(d.now)
-	d.github = &source.GitHub{BaseURL: cfg.GitHubAPIURL, Fetcher: d.fetcher, Token: &source.Token{}, Log: d.log}
+	d.github = &source.GitHub{
+		BaseURL:     cfg.GitHubAPIURL,
+		Fetcher:     d.fetcher,
+		Token:       &source.Token{},
+		Log:         d.log,
+		OnRateLimit: d.logRateLimitTransition,
+	}
 	d.kinds = newKinds(d.github, d.fetcher)
 	for _, limit := range []struct {
 		name  string
@@ -579,10 +585,8 @@ func (d *Daemon) prepareWatch(spec *api.WatchSpec, now time.Time, isAPI bool) (s
 	}
 	interval := api.DefaultInterval
 	if spec.Interval != "" {
-		// The store keeps milliseconds, so a shorter interval would become 0 and
-		// poll back to back.
-		if interval, err = time.ParseDuration(spec.Interval); err != nil || interval < time.Millisecond {
-			return store.Watch{}, fmt.Errorf("interval: want a positive duration of at least 1ms, got %q", spec.Interval)
+		if interval, err = parseInterval(spec.Interval); err != nil {
+			return store.Watch{}, err
 		}
 	}
 	var raw json.RawMessage
@@ -1346,6 +1350,59 @@ func (d *Daemon) pruneOnce(ctx context.Context) {
 	if err := d.store.Optimize(ctx); err != nil && ctx.Err() == nil {
 		d.log.Error("optimize store", "err", err)
 	}
+}
+
+func parseInterval(raw string) (time.Duration, error) {
+	// The store keeps milliseconds, so a shorter interval would become 0 and
+	// poll back to back.
+	d, err := time.ParseDuration(raw)
+	if err != nil || d < time.Millisecond {
+		return 0, fmt.Errorf("interval: want a positive duration of at least 1ms, got %q", raw)
+	}
+	return d, nil
+}
+
+func (d *Daemon) logRateLimitTransition(st source.RateLimitStatus) {
+	appendObserved := func(args []any) []any {
+		if st.Observed {
+			args = append(args, "remaining", st.Remaining)
+		}
+		if st.Limit > 0 {
+			args = append(args, "limit", st.Limit)
+		}
+		if st.HasUsed {
+			args = append(args, "used", st.Used)
+		}
+		if !st.ResetAt.IsZero() {
+			args = append(args, "reset_at", st.ResetAt.UTC().Format(time.RFC3339))
+		}
+		return args
+	}
+	if st.Paused {
+		d.log.Warn("github rate limit paused", appendObserved([]any{"until", st.Until.UTC().Format(time.RFC3339)})...)
+		return
+	}
+	d.log.Info("github rate limit resumed", appendObserved(nil)...)
+}
+
+func (d *Daemon) rateLimitHealth() api.RateLimitHealth {
+	st := d.github.RateLimitStatus()
+	out := api.RateLimitHealth{
+		Paused:           st.Paused,
+		RateLimitedUntil: st.Until,
+		Limit:            st.Limit,
+		ResetAt:          st.ResetAt,
+		UpdatedAt:        st.UpdatedAt,
+	}
+	if st.Observed {
+		rem := st.Remaining
+		out.Remaining = &rem
+	}
+	if st.HasUsed {
+		used := st.Used
+		out.Used = &used
+	}
+	return out
 }
 
 func (d *Daemon) targetNames() []string {

@@ -162,7 +162,9 @@ func (s *Server) charge(w http.ResponseWriter, cost int) bool {
 	if !spent {
 		q.left -= cost
 	}
+	w.Header().Set("X-RateLimit-Limit", strconv.Itoa(q.limit))
 	w.Header().Set("X-RateLimit-Remaining", strconv.Itoa(q.left))
+	w.Header().Set("X-RateLimit-Used", strconv.Itoa(q.limit-q.left))
 	w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(q.reset.Unix(), 10))
 	if spent {
 		w.WriteHeader(http.StatusForbidden)

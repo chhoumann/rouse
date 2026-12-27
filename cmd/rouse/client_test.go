@@ -461,3 +461,99 @@ func TestEventsPagesFollowTheHints(t *testing.T) {
 		}
 	}
 }
+
+func TestUpdateAndStatusRateLimitCLI(t *testing.T) {
+	nextPoll := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	resetAt := time.Date(2026, 12, 27, 10, 30, 0, 0, time.UTC)
+	var gotPatch api.WatchPatch
+	var paused bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("PATCH /api/v1/watches/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if r.PathValue("id") == "w_missing" {
+			w.WriteHeader(http.StatusNotFound)
+			json.NewEncoder(w).Encode(api.Error{Error: "not found"})
+			return
+		}
+		json.NewDecoder(r.Body).Decode(&gotPatch)
+		json.NewEncoder(w).Encode(api.Watch{
+			ID:         r.PathValue("id"),
+			Subject:    "github.issue:acme/app#7",
+			Status:     "active",
+			Origin:     "api",
+			Spec:       api.WatchSpec{Kind: "github.issue", Ref: "acme/app#7", Interval: gotPatch.Interval},
+			NextPollAt: nextPoll,
+		})
+	})
+	mux.HandleFunc("GET /api/v1/status", func(w http.ResponseWriter, r *http.Request) {
+		rem := 4200
+		if paused {
+			rem = 0
+		}
+		st := api.Status{
+			Version:   "test",
+			StartedAt: time.Now().Add(-time.Minute),
+			DB:        "/tmp/rouse.db",
+			Watches:   map[string]int{"active": 1},
+			Outbox:    map[string]int{},
+			RateLimit: api.RateLimitHealth{
+				Paused:    paused,
+				Limit:     5000,
+				Remaining: &rem,
+				ResetAt:   resetAt,
+			},
+		}
+		if paused {
+			st.RateLimit.RateLimitedUntil = resetAt
+		}
+		json.NewEncoder(w).Encode(st)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	c := api.NewClient(srv.URL, "", "")
+
+	var out bytes.Buffer
+	if err := update(context.Background(), c, []string{"w_1", "--interval", "1h"}, &out); err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	if gotPatch.Interval != "1h" || !strings.Contains(out.String(), "updated w_1 (github.issue:acme/app#7) interval=1h next_poll=2026-12-27T10:00:00Z") {
+		t.Fatalf("update got patch=%+v out=%q", gotPatch, out.String())
+	}
+
+	out.Reset()
+	if err := update(context.Background(), c, []string{"w_1", "--interval", "30m", "--json"}, &out); err != nil {
+		t.Fatalf("update --json: %v", err)
+	}
+	var w api.Watch
+	if err := json.Unmarshal(out.Bytes(), &w); err != nil || w.ID != "w_1" || w.Spec.Interval != "30m" {
+		t.Fatalf("update --json = %s (%v)", out.String(), err)
+	}
+
+	if err := update(context.Background(), c, []string{"w_missing", "--interval", "1h"}, io.Discard); err == nil || !strings.Contains(err.Error(), "no watch w_missing") {
+		t.Fatalf("update missing: err = %v", err)
+	}
+	for _, bad := range [][]string{{}, {"w_1"}, {"w_1", "--interval", "0s"}, {"w_1", "--interval", "bad"}, {"w_1", "w_2", "--interval", "1h"}} {
+		err := update(context.Background(), c, bad, io.Discard)
+		var u usageError
+		if !errors.As(err, &u) {
+			t.Errorf("update(%v): err = %v, want usageError", bad, err)
+		}
+	}
+
+	// Status human-readable output for healthy and paused rate-limit states.
+	out.Reset()
+	if err := status(context.Background(), c, nil, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "github   4200/5000 remaining (resets 2026-12-27T10:30:00Z)") {
+		t.Fatalf("healthy status output:\n%s", out.String())
+	}
+
+	paused = true
+	out.Reset()
+	if err := status(context.Background(), c, nil, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "github   rate limited until 2026-12-27T10:30:00Z (0/5000 remaining)") {
+		t.Fatalf("paused status output:\n%s", out.String())
+	}
+}

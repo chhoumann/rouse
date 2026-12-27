@@ -24,6 +24,11 @@ const (
 	OriginConfig = "config"
 )
 
+var (
+	ErrConfigWatch = errors.New("config watch cannot be updated via the API")
+	ErrNotActive   = errors.New("watch is not active")
+)
+
 // Watch is a polled subject. Spec is opaque watch spec JSON; the store never
 // parses it. Changing Subject or ResetKey on a config watch resets it.
 type Watch struct {
@@ -247,6 +252,66 @@ func (s *Store) Watch(ctx context.Context, id string) (Watch, error) {
 		return w, ErrNotFound
 	}
 	return w, err
+}
+
+// UpdateWatchInterval updates an active API watch's poll interval in place,
+// rewriting its spec JSON via rewriteSpec and rescheduling next_poll_at while
+// preserving ID, state, cursor, and history. It rejects missing, config, and
+// non-active (completed/expired) watches without modifying them.
+func (s *Store) UpdateWatchInterval(ctx context.Context, id string, interval time.Duration, rewriteSpec func(json.RawMessage) (json.RawMessage, error)) (Watch, error) {
+	var updated Watch
+	err := s.tx(ctx, func(tx *sql.Tx) error {
+		commitAt := s.now()
+		w, err := scanWatch(tx.QueryRowContext(ctx, `SELECT `+watchColumns+` FROM watches WHERE id = ?`, id))
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if w.Origin != OriginAPI {
+			return fmt.Errorf("%w: %s is declared in config; edit rouse.yaml", ErrConfigWatch, id)
+		}
+		if w.Status != Active {
+			return fmt.Errorf("%w: %s is %s", ErrNotActive, id, w.Status)
+		}
+		if !w.ExpiresAt.IsZero() && ms(commitAt) >= ms(w.ExpiresAt) {
+			return fmt.Errorf("%w: %s has expired", ErrNotActive, id)
+		}
+		newSpec, err := rewriteSpec(w.Spec)
+		if err != nil {
+			return err
+		}
+		var hasFold bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM fold_watches WHERE watch_id = ?)`, id).Scan(&hasFold); err != nil {
+			return err
+		}
+		var nextPoll time.Time
+		if !w.LastPollAt.IsZero() {
+			nextPoll = w.LastPollAt.Add(interval)
+			if nextPoll.Before(commitAt) {
+				nextPoll = commitAt
+			}
+		} else {
+			nextPoll = commitAt
+		}
+		if w.HoldUntil.After(nextPoll) {
+			nextPoll = w.HoldUntil
+		}
+		if hasFold && !w.NextPollAt.IsZero() && w.NextPollAt.Before(nextPoll) {
+			nextPoll = w.NextPollAt
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE watches SET spec = ?, interval_ms = ?, next_poll_at = ? WHERE id = ?`,
+			string(newSpec), interval.Milliseconds(), ms(nextPoll), id); err != nil {
+			return err
+		}
+		updated, err = scanWatch(tx.QueryRowContext(ctx, `SELECT `+watchColumns+` FROM watches WHERE id = ?`, id))
+		return err
+	})
+	if err != nil {
+		return Watch{}, err
+	}
+	return updated, nil
 }
 
 // WatchesFiltered lists watches oldest first, optionally filtered by external

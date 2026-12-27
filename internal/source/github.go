@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"reflect"
 	"regexp"
 	"slices"
@@ -83,8 +84,122 @@ type GitHub struct {
 	// PointsPerMinute is the REST budget all polls share, 0 for GitHub's
 	// documented 900. A GitHub Enterprise Server sets its own.
 	PointsPerMinute int
+	// OnRateLimit, if set, is called once when the shared quota transitions
+	// into a paused state (or extends an active pause) and once when polling
+	// resumes after a pause lifts.
+	OnRateLimit func(RateLimitStatus)
 
 	quota quota
+}
+
+// RateLimitStatus returns the current shared GitHub REST rate-limit state.
+func (g *GitHub) RateLimitStatus() RateLimitStatus {
+	now := time.Now
+	if g.Fetcher != nil && g.Fetcher.Now != nil {
+		now = g.Fetcher.Now
+	}
+	return g.quota.status(now())
+}
+
+func (g *GitHub) notifyRateLimit(st RateLimitStatus, changed bool) {
+	if changed && g.OnRateLimit != nil {
+		g.OnRateLimit(st)
+	}
+}
+
+// SharesQuota reports whether an HTTP request to rawURL with header shares this
+// GitHub client's core REST API origin and authentication bucket (same
+// bearer/token credential, or both unauthenticated). Non-core resources such as
+// /search and /graphql and non-bearer/token auth schemes (such as Basic) are
+// excluded so separate buckets never pause core watches.
+func (g *GitHub) SharesQuota(ctx context.Context, rawURL string, header http.Header) bool {
+	base, err := url.Parse(g.BaseURL)
+	if err != nil {
+		return false
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || !sameOrigin(u, base) || !isCoreRESTPath(u.Path, base.Path) {
+		return false
+	}
+	reqTok, ok := parseAuth(header)
+	if !ok {
+		return false
+	}
+	ghTok := ""
+	if g.Token != nil {
+		ghTok = g.Token.Get(ctx)
+	}
+	return reqTok == ghTok
+}
+
+// isCoreRESTPath reports whether reqPath is a core GitHub REST path under
+// basePath, excluding separate rate-limit buckets such as /search and /graphql.
+func isCoreRESTPath(reqPath, basePath string) bool {
+	rel := path.Clean("/" + reqPath)
+	base := strings.TrimRight(path.Clean("/"+basePath), "/")
+	if base != "" {
+		if rel != base && !strings.HasPrefix(rel, base+"/") {
+			return false
+		}
+		rel = strings.TrimPrefix(rel, base)
+		if rel == "" {
+			rel = "/"
+		}
+	}
+	first, _, _ := strings.Cut(strings.TrimPrefix(rel, "/"), "/")
+	return !strings.EqualFold(first, "search") && !strings.EqualFold(first, "graphql")
+}
+
+// parseAuth extracts a Bearer or token credential from header. It returns
+// ("", true) only when no Authorization header is set, (<token>, true) for a
+// single Bearer/token header, and ("", false) for Basic, other schemes, or
+// duplicate Authorization headers.
+func parseAuth(header http.Header) (string, bool) {
+	var nonEmpty []string
+	for _, v := range header.Values("Authorization") {
+		if s := strings.TrimSpace(v); s != "" {
+			nonEmpty = append(nonEmpty, s)
+		}
+	}
+	if len(nonEmpty) == 0 {
+		return "", true
+	}
+	if len(nonEmpty) > 1 {
+		return "", false
+	}
+	fields := strings.Fields(nonEmpty[0])
+	if len(fields) == 2 && (strings.EqualFold(fields[0], "bearer") || strings.EqualFold(fields[0], "token")) {
+		return fields[1], true
+	}
+	return "", false
+}
+
+// PollJSON fetches a JSON document from a GitHub REST endpoint using the shared
+// GitHub quota, pause state, and conditional-request cache while preserving the
+// caller's request headers.
+func (g *GitHub) PollJSON(ctx context.Context, cache *Cache, rawURL string, header http.Header, fields map[string]string) (transition.Observation, bool, error) {
+	p := g.startWithHeader(ctx, cache, header)
+	defer p.cancel()
+	if p.failed() {
+		return p.result(nil)
+	}
+	resp, err := p.get(rawURL)
+	if err != nil {
+		p.note(false, err)
+		return p.result(nil)
+	}
+	if !resp.fresh {
+		_, _, err := p.result(nil)
+		return nil, false, err
+	}
+	var doc any
+	if err := transition.Decode(resp.body, &doc); err != nil {
+		cache.drop(rawURL)
+		p.note(false, fmt.Errorf("GET %s: %w", redact.URL(rawURL), err))
+		return p.result(nil)
+	}
+	p.note(true, nil)
+	return p.result(Extract(doc, fields))
 }
 
 // perPage is GitHub's maximum page size.
@@ -127,6 +242,23 @@ type poll struct {
 }
 
 func (g *GitHub) start(ctx context.Context, cache *Cache) *poll {
+	p := g.startBase(ctx, cache)
+	if !p.failed() {
+		p.header, p.token = g.header(p.ctx)
+	}
+	return p
+}
+
+func (g *GitHub) startWithHeader(ctx context.Context, cache *Cache, header http.Header) *poll {
+	p := g.startBase(ctx, cache)
+	if !p.failed() {
+		p.header = header
+		p.token, _ = parseAuth(header)
+	}
+	return p
+}
+
+func (g *GitHub) startBase(ctx context.Context, cache *Cache) *poll {
 	pctx, cancel := context.WithCancel(ctx)
 	queue, leave := context.WithCancel(pctx)
 	p := &poll{g: g, ctx: pctx, cancel: cancel, queue: queue, leave: leave, cache: cache}
@@ -135,7 +267,6 @@ func (g *GitHub) start(ctx context.Context, cache *Cache) *poll {
 		cancel()
 		return p
 	}
-	p.header, p.token = g.header(pctx)
 	return p
 }
 
@@ -155,11 +286,13 @@ func (p *poll) get(url string) (response, error) {
 	}
 	defer release()
 	resp, err := p.g.Fetcher.fetch(p.ctx, p.cache, url, p.header, func(redirect http.Header) error {
-		q.observe(redirect)
+		p.g.notifyRateLimit(q.observe(redirect, now()))
 		return q.spend(p.queue, points, now)
 	})
 	if err == nil {
-		q.observe(resp.header)
+		p.g.notifyRateLimit(q.observe(resp.header, now()))
+	} else if se, ok := errors.AsType[*StatusError](err); ok {
+		p.g.notifyRateLimit(q.observe(se.Header, now()))
 	}
 	return resp, err
 }
@@ -406,7 +539,10 @@ func (p *poll) note(fresh bool, err error) {
 	isRL := errors.As(err, &rl)
 	switch {
 	case isRL:
-		err = p.g.quota.limit(rl, p.g.Fetcher.Now())
+		var st RateLimitStatus
+		var changed bool
+		err, st, changed = p.g.quota.limit(rl, p.g.Fetcher.Now())
+		p.g.notifyRateLimit(st, changed)
 	case errors.As(err, &se) && se.Code == http.StatusUnauthorized:
 		p.g.Token.ResetIf(p.token)
 	}
@@ -437,7 +573,7 @@ func (p *poll) result(obs transition.Observation) (transition.Observation, bool,
 	if err != nil {
 		return nil, false, err
 	}
-	p.g.quota.succeeded(p.g.Fetcher.Now())
+	p.g.notifyRateLimit(p.g.quota.succeeded(p.g.Fetcher.Now()))
 	return obs, fresh, nil
 }
 

@@ -4,6 +4,8 @@ import (
 	"context"
 	"math"
 	"net/http"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -16,17 +18,41 @@ const (
 	pointsPerMinute = 900
 )
 
+// RateLimitStatus is a snapshot of the shared GitHub REST rate-limit state.
+type RateLimitStatus struct {
+	Paused    bool
+	Until     time.Time // non-zero only when Paused is true
+	Observed  bool      // true once any X-RateLimit-Remaining header has been observed
+	Limit     int
+	Remaining int
+	HasUsed   bool // true when Used was observed or derived from Limit - Remaining in the current window
+	Used      int
+	ResetAt   time.Time
+	UpdatedAt time.Time
+}
+
 // quota is the budget every GitHub poll shares: requests in flight, points a
-// minute, and the pause GitHub last asked for. The zero quota is ready to use.
+// minute, observed primary quota headers, and the pause GitHub last asked for.
+// The zero quota is ready to use.
 type quota struct {
 	init  sync.Once
 	slots chan struct{}
 
-	mu       sync.Mutex
-	sent     []time.Time // when each of the last points requests went out, a ring
-	oldest   int
-	cooldown time.Time
-	strikes  int
+	mu              sync.Mutex
+	sent            []time.Time // when each of the last points requests went out, a ring
+	oldest          int
+	cooldown        time.Time
+	strikes         int
+	pausedAnnounced bool
+	announcedUntil  time.Time
+
+	observed  bool
+	limitVal  int
+	remaining int
+	hasUsed   bool
+	used      int
+	resetAt   time.Time
+	updatedAt time.Time
 }
 
 // acquire waits for a slot and then to spend a point. The caller releases the
@@ -93,28 +119,134 @@ func (q *quota) paused(now time.Time) (time.Time, bool) {
 	return q.cooldown, now.Before(q.cooldown)
 }
 
-// observe pauses once a response says it spent the last of the primary quota,
-// rather than have the next request refused.
-func (q *quota) observe(h http.Header) {
-	if reset, spent := quotaReset(h); spent {
-		q.mu.Lock()
-		defer q.mu.Unlock()
-		if reset.After(q.cooldown) {
-			q.cooldown = reset
-		}
+func (q *quota) status(now time.Time) RateLimitStatus {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.statusLocked(now)
+}
+
+func (q *quota) statusLocked(now time.Time) RateLimitStatus {
+	paused := now.Before(q.cooldown)
+	st := RateLimitStatus{
+		Paused:    paused,
+		Observed:  q.observed,
+		Limit:     q.limitVal,
+		Remaining: q.remaining,
+		HasUsed:   q.hasUsed,
+		Used:      q.used,
+		ResetAt:   q.resetAt,
+		UpdatedAt: q.updatedAt,
 	}
+	if paused {
+		st.Until = q.cooldown
+	}
+	return st
+}
+
+// isCoreResource reports whether h belongs to GitHub's core REST rate-limit
+// bucket (X-RateLimit-Resource absent or "core"). Non-core resources such as
+// "search" or "graphql" have separate limits and must not update or pause core.
+func isCoreResource(h http.Header) bool {
+	if h == nil {
+		return true
+	}
+	res := strings.TrimSpace(h.Get("X-RateLimit-Resource"))
+	return res == "" || strings.EqualFold(res, "core")
+}
+
+// observeHeadersLocked records X-RateLimit-* headers from a core REST response,
+// returning the reset time and whether remaining reached 0 with a valid reset.
+func (q *quota) observeHeadersLocked(h http.Header, now time.Time) (time.Time, bool) {
+	if h == nil || !isCoreResource(h) {
+		return time.Time{}, false
+	}
+	rem, err := strconv.Atoi(h.Get("X-RateLimit-Remaining"))
+	if err != nil || rem < 0 {
+		return time.Time{}, false
+	}
+	var limitVal int
+	if v, err := strconv.Atoi(h.Get("X-RateLimit-Limit")); err == nil && v > 0 {
+		limitVal = v
+	}
+	var reset time.Time
+	if v, err := strconv.ParseInt(h.Get("X-RateLimit-Reset"), 10, 64); err == nil && v >= 0 && v <= maxUnix {
+		reset = time.Unix(v, 0).UTC()
+	}
+	usedVal := -1
+	if v, err := strconv.Atoi(h.Get("X-RateLimit-Used")); err == nil && v >= 0 {
+		usedVal = v
+	} else if limitVal > 0 && rem <= limitVal {
+		usedVal = limitVal - rem
+	}
+
+	switch {
+	case !q.observed || (!reset.IsZero() && reset.After(q.resetAt)) || (q.resetAt.IsZero() && reset.IsZero()):
+		q.observed = true
+		q.remaining = rem
+		q.limitVal = limitVal
+		if usedVal >= 0 {
+			q.used = usedVal
+			q.hasUsed = true
+		} else {
+			q.used = 0
+			q.hasUsed = false
+		}
+		if !reset.IsZero() {
+			q.resetAt = reset
+		}
+		q.updatedAt = now
+	case reset.Equal(q.resetAt):
+		// Responses in the same hourly window can finish out of order; keep
+		// the tightest observed remaining/used counts.
+		q.remaining = min(q.remaining, rem)
+		if limitVal > 0 {
+			q.limitVal = limitVal
+		}
+		if usedVal >= 0 {
+			if q.hasUsed {
+				q.used = max(q.used, usedVal)
+			} else {
+				q.used = usedVal
+				q.hasUsed = true
+			}
+		}
+		q.updatedAt = now
+	}
+	return reset, rem == 0 && !reset.IsZero()
+}
+
+// observe records primary rate-limit headers from h and pauses once a response
+// says it spent the last of the primary quota, rather than have the next
+// request refused. It reports whether the pause state transitioned.
+func (q *quota) observe(h http.Header, now time.Time) (RateLimitStatus, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if reset, spent := q.observeHeadersLocked(h, now); spent && reset.After(q.cooldown) {
+		q.cooldown = reset
+	}
+	if now.Before(q.cooldown) && (!q.pausedAnnounced || q.cooldown.After(q.announcedUntil)) {
+		q.pausedAnnounced = true
+		q.announcedUntil = q.cooldown
+		return q.statusLocked(now), true
+	}
+	return RateLimitStatus{}, false
 }
 
 // limit pauses every watch until GitHub's rate limit lifts. Without a time
 // from GitHub, its docs say to wait at least a minute and back off
 // exponentially. Concurrent hits during an active cooldown share one strike.
-func (q *quota) limit(rl *RateLimitError, now time.Time) *RateLimitError {
+// It also reports whether this call entered or extended the pause.
+func (q *quota) limit(rl *RateLimitError, now time.Time) (*RateLimitError, RateLimitStatus, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if !isCoreResource(rl.Header) {
+		return rl, RateLimitStatus{}, false
+	}
+	q.observeHeadersLocked(rl.Header, now)
 	until := rl.Until
 	if until.IsZero() {
 		if now.Before(q.cooldown) {
-			return &RateLimitError{Until: q.cooldown}
+			return &RateLimitError{Until: q.cooldown}, RateLimitStatus{}, false
 		}
 		q.strikes++
 		until = now.Add(backoff(q.strikes))
@@ -122,7 +254,15 @@ func (q *quota) limit(rl *RateLimitError, now time.Time) *RateLimitError {
 	if until.After(q.cooldown) {
 		q.cooldown = until
 	}
-	return &RateLimitError{Until: q.cooldown}
+	if now.Before(q.cooldown) && (!q.pausedAnnounced || q.cooldown.After(q.announcedUntil)) {
+		q.pausedAnnounced = true
+		q.announcedUntil = q.cooldown
+		if q.updatedAt.IsZero() || now.After(q.updatedAt) {
+			q.updatedAt = now
+		}
+		return &RateLimitError{Until: q.cooldown}, q.statusLocked(now), true
+	}
+	return &RateLimitError{Until: q.cooldown}, RateLimitStatus{}, false
 }
 
 // backoff is a minute, doubled for each strike after the first, up to the
@@ -135,11 +275,18 @@ func backoff(strikes int) time.Duration {
 }
 
 // succeeded ends the run of strikes, unless the poll that succeeded only
-// finished during a pause another one met.
-func (q *quota) succeeded(now time.Time) {
+// finished during a pause another one met. It reports whether a previously
+// announced pause has now lifted.
+func (q *quota) succeeded(now time.Time) (RateLimitStatus, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if !now.Before(q.cooldown) {
 		q.strikes = 0
+		if q.pausedAnnounced {
+			q.pausedAnnounced = false
+			q.announcedUntil = time.Time{}
+			return q.statusLocked(now), true
+		}
 	}
+	return RateLimitStatus{}, false
 }

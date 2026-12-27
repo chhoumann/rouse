@@ -353,6 +353,33 @@ targets:
 		t.Fatalf("version output = %q", out)
 	}
 
+	// In-place interval update via CLI preserves watch ID and updates interval/next_poll_at.
+	gh.SetIssue("acme/app#40", func(i *fakegithub.Issue) { i.Title = "slow watch" })
+	slow := watchJSON("watch", "issue", "acme/app#40", "--target", "wake", "--interval", "1h")
+	var patched api.Watch
+	if err := json.Unmarshal([]byte(must("update", slow.ID, "--interval", "50ms", "--json")), &patched); err != nil {
+		t.Fatal(err)
+	}
+	if patched.ID != slow.ID || patched.Spec.Interval != "50ms" {
+		t.Fatalf("update --json gave %+v, want id=%s interval=50ms", patched, slow.ID)
+	}
+	if !strings.Contains(must("show", slow.ID), "interval    50ms") {
+		t.Fatalf("show after update did not reflect 50ms:\n%s", must("show", slow.ID))
+	}
+	gh.SetIssue("acme/app#40", func(i *fakegithub.Issue) { i.Labels = []string{"urgent"} })
+	waitFor("updated watch to poll on new 50ms interval", func() bool {
+		return strings.Contains(must("events", "--subject", "github.issue:acme/app#40"), "labels changed")
+	})
+	if out, code := rouse("update", slow.ID, "--interval", "0s"); code != 2 {
+		t.Fatalf("update invalid interval: exit %d %q, want 2", code, out)
+	}
+	must("unwatch", slow.ID)
+
+	var st api.Status
+	if err := json.Unmarshal([]byte(must("status", "--json")), &st); err != nil || st.RateLimit.Paused {
+		t.Fatalf("status --json = %+v (err %v), want unpaused rate_limit", st, err)
+	}
+
 	serve.Process.Signal(syscall.SIGTERM)
 	select {
 	case err := <-served:

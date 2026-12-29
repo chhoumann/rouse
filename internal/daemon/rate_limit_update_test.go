@@ -287,3 +287,61 @@ targets:
 		t.Fatalf("status fabricated used=%d when X-RateLimit-Used and X-RateLimit-Limit were omitted", *st.RateLimit.Used)
 	}
 }
+
+// GitHub refuses one core endpoint while another, in a window that resets
+// later, still has quota. Status and the log must explain the pause.
+func TestStatusAndLogReportTheExhaustedCoreWindow(t *testing.T) {
+	t.Parallel()
+	spentReset := time.Now().UTC().Add(20 * time.Minute).Truncate(time.Second)
+	healthyReset := spentReset.Add(21 * time.Minute)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		remaining, reset, code, body := 0, spentReset, http.StatusForbidden, `{"message":"API rate limit exceeded"}`
+		if strings.Contains(r.URL.Path, "/commits/") {
+			remaining, reset, code, body = 4693, healthyReset, http.StatusOK, `{"sha":"abc"}`
+		}
+		w.Header().Set("X-RateLimit-Resource", "core")
+		w.Header().Set("X-RateLimit-Limit", "5000")
+		w.Header().Set("X-RateLimit-Remaining", fmt.Sprint(remaining))
+		w.Header().Set("X-RateLimit-Used", fmt.Sprint(5000-remaining))
+		w.Header().Set("X-RateLimit-Reset", fmt.Sprint(reset.Unix()))
+		w.WriteHeader(code)
+		w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	var logs syncBuffer
+	opts := quiet()
+	opts.Log = slog.New(slog.NewTextHandler(&logs, nil))
+	h := startIn(t, t.TempDir(), fmt.Sprintf(`
+github_api_url: %s
+targets:
+  a: {type: exec, command: ["true"]}
+`, srv.URL), opts)
+	h.watch(api.WatchSpec{
+		Kind:     "http.json",
+		Ref:      srv.URL + "/repos/acme/app/commits/main",
+		Fields:   map[string]string{"sha": "sha"},
+		Headers:  map[string]string{"Authorization": "Bearer test-token"},
+		Target:   "a",
+		Interval: "1h",
+	})
+	h.watchNoVerify(api.WatchSpec{Kind: "github.run", Ref: "acme/app#1", Target: "a", Interval: "1h"})
+
+	var rl api.RateLimitHealth
+	eventually(t, "status to report paused", func() bool {
+		st, err := h.client.Status(t.Context())
+		rl = st.RateLimit
+		return err == nil && rl.Paused
+	})
+	if rl.Remaining == nil || *rl.Remaining != 0 || rl.Used == nil || *rl.Used != 5000 || rl.Limit != 5000 ||
+		!rl.ResetAt.Equal(spentReset) || !rl.RateLimitedUntil.Equal(spentReset) {
+		raw, _ := json.Marshal(rl)
+		t.Errorf("paused rate_limit = %s, want the exhausted window that resets at %v", raw, spentReset)
+	}
+	at := spentReset.Format(time.RFC3339)
+	want := fmt.Sprintf(`msg="github rate limit paused" until=%s remaining=0 limit=5000 used=5000 reset_at=%s`, at, at)
+	eventually(t, "the pause to be logged", func() bool { return strings.Contains(logs.String(), "github rate limit paused") })
+	if !strings.Contains(logs.String(), want) {
+		t.Errorf("no log line with %s:\n%s", want, logs.String())
+	}
+}

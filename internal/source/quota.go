@@ -2,6 +2,7 @@ package source
 
 import (
 	"context"
+	"maps"
 	"math"
 	"net/http"
 	"strconv"
@@ -18,14 +19,15 @@ const (
 	pointsPerMinute = 900
 )
 
-// RateLimitStatus is a snapshot of the shared GitHub REST rate-limit state.
+// RateLimitStatus is a snapshot of the shared GitHub REST rate-limit state. Of
+// the windows that have yet to reset, it describes the one with the least left.
 type RateLimitStatus struct {
 	Paused    bool
 	Until     time.Time // non-zero only when Paused is true
-	Observed  bool      // true once any X-RateLimit-Remaining header has been observed
+	Observed  bool      // true while a window GitHub reported has yet to reset
 	Limit     int
 	Remaining int
-	HasUsed   bool // true when Used was observed or derived from Limit - Remaining in the current window
+	HasUsed   bool // true when Used was observed or derived from Limit - Remaining
 	Used      int
 	ResetAt   time.Time
 	UpdatedAt time.Time
@@ -46,13 +48,18 @@ type quota struct {
 	pausedAnnounced bool
 	announcedUntil  time.Time
 
-	observed  bool
-	limitVal  int
+	// GitHub counts some core endpoints separately, each in an hourly window of
+	// its own, and names them all "core". Only the reset time tells them apart.
+	windows   map[int64]window // by reset time in Unix seconds
+	updatedAt time.Time
+}
+
+// window is the tightest count seen of one primary quota window.
+type window struct {
+	limit     int
 	remaining int
 	hasUsed   bool
 	used      int
-	resetAt   time.Time
-	updatedAt time.Time
 }
 
 // acquire waits for a slot and then to spend a point. The caller releases the
@@ -127,15 +134,17 @@ func (q *quota) status(now time.Time) RateLimitStatus {
 
 func (q *quota) statusLocked(now time.Time) RateLimitStatus {
 	paused := now.Before(q.cooldown)
-	st := RateLimitStatus{
-		Paused:    paused,
-		Observed:  q.observed,
-		Limit:     q.limitVal,
-		Remaining: q.remaining,
-		HasUsed:   q.hasUsed,
-		Used:      q.used,
-		ResetAt:   q.resetAt,
-		UpdatedAt: q.updatedAt,
+	st := RateLimitStatus{Paused: paused, UpdatedAt: q.updatedAt}
+	for unix, w := range q.windows {
+		reset := time.Unix(unix, 0).UTC()
+		if !now.Before(reset) {
+			continue
+		}
+		// Of two equally tight windows, the later reset is the one to wait for.
+		if !st.Observed || w.remaining < st.Remaining || (w.remaining == st.Remaining && reset.After(st.ResetAt)) {
+			st.Observed, st.ResetAt = true, reset
+			st.Limit, st.Remaining, st.HasUsed, st.Used = w.limit, w.remaining, w.hasUsed, w.used
+		}
 	}
 	if paused {
 		st.Until = q.cooldown
@@ -154,65 +163,47 @@ func isCoreResource(h http.Header) bool {
 	return res == "" || strings.EqualFold(res, "core")
 }
 
-// observeHeadersLocked records X-RateLimit-* headers from a core REST response,
-// returning the reset time and whether remaining reached 0 with a valid reset.
+// observeHeadersLocked records the window that the X-RateLimit-* headers of a
+// core REST response describe and forgets those that have reset. It returns the
+// reset time and whether nothing remains until then.
 func (q *quota) observeHeadersLocked(h http.Header, now time.Time) (time.Time, bool) {
 	if h == nil || !isCoreResource(h) {
 		return time.Time{}, false
 	}
-	rem, err := strconv.Atoi(h.Get("X-RateLimit-Remaining"))
-	if err != nil || rem < 0 {
+	remaining, err := strconv.Atoi(h.Get("X-RateLimit-Remaining"))
+	if err != nil || remaining < 0 {
 		return time.Time{}, false
 	}
-	var limitVal int
-	if v, err := strconv.Atoi(h.Get("X-RateLimit-Limit")); err == nil && v > 0 {
-		limitVal = v
-	}
-	var reset time.Time
-	if v, err := strconv.ParseInt(h.Get("X-RateLimit-Reset"), 10, 64); err == nil && v >= 0 && v <= maxUnix {
-		reset = time.Unix(v, 0).UTC()
-	}
-	usedVal := -1
-	if v, err := strconv.Atoi(h.Get("X-RateLimit-Used")); err == nil && v >= 0 {
-		usedVal = v
-	} else if limitVal > 0 && rem <= limitVal {
-		usedVal = limitVal - rem
+	unix, err := strconv.ParseInt(h.Get("X-RateLimit-Reset"), 10, 64)
+	if err != nil || unix < 0 || unix > maxUnix {
+		return time.Time{}, false
 	}
 
-	switch {
-	case !q.observed || (!reset.IsZero() && reset.After(q.resetAt)) || (q.resetAt.IsZero() && reset.IsZero()):
-		q.observed = true
-		q.remaining = rem
-		q.limitVal = limitVal
-		if usedVal >= 0 {
-			q.used = usedVal
-			q.hasUsed = true
-		} else {
-			q.used = 0
-			q.hasUsed = false
+	maps.DeleteFunc(q.windows, func(unix int64, _ window) bool { return unix <= now.Unix() })
+	if unix > now.Unix() {
+		// Responses can finish out of order or omit headers, so each count only
+		// tightens and what is known of the window stays.
+		w, seen := q.windows[unix]
+		if !seen || remaining < w.remaining {
+			w.remaining = remaining
 		}
-		if !reset.IsZero() {
-			q.resetAt = reset
+		if v, err := strconv.Atoi(h.Get("X-RateLimit-Limit")); err == nil && v > 0 {
+			w.limit = v
 		}
-		q.updatedAt = now
-	case reset.Equal(q.resetAt):
-		// Responses in the same hourly window can finish out of order; keep
-		// the tightest observed remaining/used counts.
-		q.remaining = min(q.remaining, rem)
-		if limitVal > 0 {
-			q.limitVal = limitVal
+		if v, err := strconv.Atoi(h.Get("X-RateLimit-Used")); err == nil && v >= 0 {
+			w.used, w.hasUsed = max(w.used, v), true
 		}
-		if usedVal >= 0 {
-			if q.hasUsed {
-				q.used = max(q.used, usedVal)
-			} else {
-				q.used = usedVal
-				q.hasUsed = true
-			}
+		// The response with the least remaining may not be the one that said used.
+		if w.limit > 0 {
+			w.used, w.hasUsed = max(w.used, w.limit-w.remaining), true
 		}
-		q.updatedAt = now
+		if q.windows == nil {
+			q.windows = make(map[int64]window)
+		}
+		q.windows[unix] = w
 	}
-	return reset, rem == 0 && !reset.IsZero()
+	q.updatedAt = now
+	return time.Unix(unix, 0).UTC(), remaining == 0
 }
 
 // observe records primary rate-limit headers from h and pauses once a response

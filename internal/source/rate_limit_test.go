@@ -390,3 +390,96 @@ func TestGitHubObservesRateLimitHeadersOnStatusError(t *testing.T) {
 		t.Fatalf("404 StatusError did not update rate-limit status: %+v", st)
 	}
 }
+
+// GitHub counts some core endpoints in separate hourly windows. The exhausted
+// one is what pauses polling, whichever response arrives first, and the other
+// one is what is left once it resets.
+func TestQuotaReportsTheExhaustedOfTwoCoreWindows(t *testing.T) {
+	now := time.Date(2026, 12, 27, 17, 8, 1, 0, time.UTC)
+	spentReset := time.Date(2026, 12, 27, 17, 30, 18, 0, time.UTC)
+	healthyReset := time.Date(2026, 12, 27, 17, 51, 29, 0, time.UTC)
+	header := func(remaining int, reset time.Time) http.Header {
+		h := http.Header{}
+		h.Set("X-RateLimit-Resource", "core")
+		h.Set("X-RateLimit-Limit", "5000")
+		h.Set("X-RateLimit-Remaining", strconv.Itoa(remaining))
+		h.Set("X-RateLimit-Used", strconv.Itoa(5000-remaining))
+		h.Set("X-RateLimit-Reset", strconv.FormatInt(reset.Unix(), 10))
+		return h
+	}
+	for _, order := range []string{"healthy first", "exhausted first"} {
+		t.Run(order, func(t *testing.T) {
+			var q quota
+			if order == "healthy first" {
+				q.observe(header(4693, healthyReset), now)
+			}
+			_, announced, changed := q.limit(&RateLimitError{Until: spentReset, Header: header(0, spentReset)}, now)
+			if order == "exhausted first" {
+				q.observe(header(4693, healthyReset), now)
+			}
+			if !changed {
+				t.Fatal("the refusal announced no pause")
+			}
+			for name, st := range map[string]RateLimitStatus{"announced": announced, "current": q.status(now)} {
+				if !st.Paused || !st.Until.Equal(spentReset) || st.Limit != 5000 || st.Remaining != 0 || st.Used != 5000 || !st.ResetAt.Equal(spentReset) {
+					t.Errorf("%s status = %+v, want the exhausted window until %v", name, st, spentReset)
+				}
+			}
+
+			// An older response of the healthy window does not raise its count.
+			q.observe(header(4700, healthyReset), now)
+			if st := q.status(spentReset); st.Paused || st.Remaining != 4693 || st.Used != 307 || !st.ResetAt.Equal(healthyReset) {
+				t.Errorf("status once the exhausted window reset = %+v, want the healthy one", st)
+			}
+			// A late response of the exhausted window does not bring it back.
+			q.observe(header(0, spentReset), spentReset)
+			if st := q.status(spentReset); st.Paused || st.Remaining != 4693 {
+				t.Errorf("status after a late response = %+v, want the healthy window", st)
+			}
+			if st := q.status(healthyReset); st.Observed || !st.ResetAt.IsZero() {
+				t.Errorf("status once both windows reset = %+v, want no window", st)
+			}
+		})
+	}
+}
+
+// A response may omit the limit and used headers. What another response of the
+// same window said about them still holds, whichever arrives first.
+func TestQuotaMergesSparseHeadersOfOneWindow(t *testing.T) {
+	now := time.Date(2026, 12, 27, 9, 0, 0, 0, time.UTC)
+	reset := now.Add(time.Hour)
+	header := func(remaining, limit, used string) http.Header {
+		h := http.Header{}
+		h.Set("X-RateLimit-Reset", strconv.FormatInt(reset.Unix(), 10))
+		h.Set("X-RateLimit-Remaining", remaining)
+		if limit != "" {
+			h.Set("X-RateLimit-Limit", limit)
+		}
+		if used != "" {
+			h.Set("X-RateLimit-Used", used)
+		}
+		return h
+	}
+	for name, tc := range map[string]struct {
+		responses       []http.Header
+		remaining, used int
+	}{
+		"same remaining, sparse first": {[]http.Header{header("42", "", ""), header("42", "5000", "4958")}, 42, 4958},
+		"same remaining, full first":   {[]http.Header{header("42", "5000", "4958"), header("42", "", "")}, 42, 4958},
+		"decreasing, sparse first":     {[]http.Header{header("42", "", ""), header("41", "5000", "4959")}, 41, 4959},
+		"decreasing, full first":       {[]http.Header{header("42", "5000", "4958"), header("41", "", "")}, 41, 4959},
+		"older full response last":     {[]http.Header{header("41", "", ""), header("42", "5000", "4958")}, 41, 4959},
+		"spent, older full last":       {[]http.Header{header("0", "", ""), header("42", "5000", "4958")}, 0, 5000},
+		"used never sent":              {[]http.Header{header("41", "", ""), header("42", "5000", "")}, 41, 4959},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var q quota
+			for _, h := range tc.responses {
+				q.observe(h, now)
+			}
+			if st := q.status(now); st.Remaining != tc.remaining || st.Limit != 5000 || !st.HasUsed || st.Used != tc.used {
+				t.Errorf("status = %+v, want remaining=%d limit=5000 used=%d", st, tc.remaining, tc.used)
+			}
+		})
+	}
+}

@@ -230,11 +230,13 @@ To notice GitHub REST API rate-limit pauses or low remaining quota, read `rate_l
 |---|---|
 | `paused` | `true` while GitHub polling is paused for a primary or secondary rate limit |
 | `rate_limited_until` | when the active pause lifts; absent when not paused |
-| `limit` | last observed `X-RateLimit-Limit`; absent before observed |
-| `remaining` | last observed `X-RateLimit-Remaining`; absent before observed so `0` unambiguously means spent |
-| `used` | last observed `X-RateLimit-Used`; absent before observed |
-| `reset_at` | last observed `X-RateLimit-Reset`; absent before observed |
+| `limit` | observed `X-RateLimit-Limit`; absent when unknown |
+| `remaining` | lowest observed `X-RateLimit-Remaining`; absent when unknown so `0` unambiguously means spent |
+| `used` | observed `X-RateLimit-Used`, or `limit - remaining` when GitHub omits it; absent when unknown |
+| `reset_at` | observed `X-RateLimit-Reset`; absent when unknown |
 | `updated_at` | when the rate-limit state was last updated; absent before observed |
+
+GitHub counts some core endpoints in separate windows with their own reset times. `limit`, `remaining`, `used` and `reset_at` describe the window with the least remaining, and a window no longer counts once it resets. They are absent until a response reports a window that has yet to reset.
 
 Same-token `http.json` watches targeting core REST endpoints under `github_api_url` share the same GitHub REST quota and pause window (while keeping their own per-watch conditional-GET caches). Transitions into a rate-limit pause log one `level=WARN msg="github rate limit paused"` line, and recovery logs one `level=INFO msg="github rate limit resumed"` line, rather than spamming per watch.
 

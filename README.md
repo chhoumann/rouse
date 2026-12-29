@@ -145,7 +145,7 @@ curl -fsSL https://raw.githubusercontent.com/chhoumann/rouse/main/skills/rouse/S
 rouse is one static Go binary with SQLite built in. It runs on Linux and macOS, on amd64 and arm64. Download it from [Releases](https://github.com/chhoumann/rouse/releases) and check it against `SHA256SUMS`:
 
 ```sh
-V=v0.4.0
+V=$(basename "$(curl -fsSLo /dev/null -w '%{url_effective}' https://github.com/chhoumann/rouse/releases/latest)")
 OS=$(uname -s | tr '[:upper:]' '[:lower:]')
 ARCH=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
 F=rouse_${V}_${OS}_${ARCH}.tar.gz

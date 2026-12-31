@@ -223,7 +223,8 @@ func (w *Worker) runTarget(ctx context.Context, name string, wake <-chan struct{
 // next claims a wake that is due for the target. Without one, wait is how long
 // until one is, or negative if only a new wake or a finished delivery can bring it.
 func (w *Worker) next(ctx context.Context, name string) (claim *store.Claim, wait time.Duration, err error) {
-	if claim, err = w.claim(ctx, name); err != nil || claim != nil {
+	t := w.Targets[name] // Nil for inline webhooks.
+	if claim, err = w.Store.Claim(ctx, name, w.now(), t != nil && t.Coalesce); err != nil || claim != nil {
 		return claim, 0, err
 	}
 	at, ok, err := w.Store.NextAttemptAt(ctx, name)
@@ -231,14 +232,6 @@ func (w *Worker) next(ctx context.Context, name string) (claim *store.Claim, wai
 		return nil, -1, err
 	}
 	return nil, max(at.Sub(w.now()), 0), nil
-}
-
-func (w *Worker) claim(ctx context.Context, name string) (*store.Claim, error) {
-	t := w.Targets[name]
-	if t == nil && name != target.InlineWebhookName {
-		return nil, nil
-	}
-	return w.Store.Claim(ctx, name, w.now(), t != nil && t.Coalesce)
 }
 
 // What became of a hop, beyond the ok or error of its status.
@@ -260,16 +253,6 @@ func (w *Worker) logQueued(r store.OutboxRow, start time.Time, outcome string) t
 		Duration: start.Sub(r.CreatedAt), Outcome: outcome,
 	})
 	return span
-}
-
-// DeliverOne claims and delivers one group of rows for targetName. It reports
-// whether anything was claimed.
-func (w *Worker) DeliverOne(ctx context.Context, targetName string) (bool, error) {
-	claim, err := w.claim(ctx, targetName)
-	if err != nil || claim == nil {
-		return false, err
-	}
-	return true, w.deliver(ctx, claim)
 }
 
 // send makes one attempt at the wake env, which last is the newest row of.

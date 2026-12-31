@@ -318,17 +318,6 @@ routes:
 	}
 }
 
-func (s *stepped) deliverAll() {
-	s.t.Helper()
-	for {
-		if more, err := s.d.outbox.DeliverOne(context.Background(), "bot"); err != nil {
-			s.t.Fatal(err)
-		} else if !more {
-			return
-		}
-	}
-}
-
 // lastChain is the trace of the newest delivery.
 func (s *stepped) lastChain(parent string) []spanLine {
 	s.t.Helper()

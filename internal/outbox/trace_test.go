@@ -90,8 +90,8 @@ func (r *spanRig) setAnswer(code int) {
 
 func (r *spanRig) deliver() {
 	r.t.Helper()
-	if ok, err := r.w.DeliverOne(ctx, "bot"); err != nil || !ok {
-		r.t.Fatalf("DeliverOne = %v, %v", ok, err)
+	if !runDue(r.t, r.w, "bot") {
+		r.t.Fatal("no wake was due")
 	}
 }
 
@@ -200,11 +200,10 @@ func TestSpanOfADeliveryCutShort(t *testing.T) {
 	r := newSpanRig(t, target.Config{DeliveryConfig: target.DeliveryConfig{MaxAttempts: 1}})
 	r.enqueue(1, "bot")
 	r.setAnswer(0)
-	cctx, cancel := context.WithCancel(ctx)
+	cctx, cancel := context.WithTimeout(ctx, time.Minute) // Only if the bot never hangs.
+	defer cancel()
 	r.hung = cancel
-	if _, err := r.w.DeliverOne(cctx, "bot"); err != nil {
-		t.Fatal(err)
-	}
+	r.w.Run(cctx)
 	r.want("1 queue ok 0ms", "1 deliver error released")
 }
 

@@ -1,7 +1,6 @@
 package outbox
 
 import (
-	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -74,8 +73,8 @@ func (r *policyRig) enqueue(stream string, n int, path string) {
 
 func (r *policyRig) attempt() {
 	r.t.Helper()
-	if ok, err := r.w.DeliverOne(ctx, "bot"); !ok || err != nil {
-		r.t.Fatalf("DeliverOne = %v, %v", ok, err)
+	if !runDue(r.t, r.w, "bot") {
+		r.t.Fatal("no wake was due")
 	}
 }
 
@@ -93,12 +92,7 @@ func (r *policyRig) row(n int) store.OutboxRow {
 func (r *policyRig) run() (stop func()) {
 	r.w.Now = nil
 	r.s.SetNow(nil)
-	rctx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	go func() { defer close(done); r.w.Run(rctx) }()
-	stop = func() { cancel(); <-done }
-	r.t.Cleanup(stop)
-	return stop
+	return run(r.t, r.w)
 }
 
 // within waits long enough for a loaded machine with a slow disk: only a failure
@@ -154,8 +148,8 @@ func TestRetryAfterSchedulesTheNextAttempt(t *testing.T) {
 			}
 			if tc.wait > 0 {
 				r.now = r.now.Add(tc.wait - time.Millisecond)
-				if ok, err := r.w.DeliverOne(ctx, "bot"); ok || err != nil {
-					t.Fatalf("tried before the receiver asked: %v, %v", ok, err)
+				if runDue(t, r.w, "bot") {
+					t.Fatal("tried before the receiver asked")
 				}
 			}
 			status = http.StatusOK
@@ -290,8 +284,8 @@ func TestInlineWebhooksTakeTheirPolicy(t *testing.T) {
 	})
 	r.w.Inline = target.Delivery{Timeout: 50 * time.Millisecond, MaxAttempts: 1}
 	r.enqueue("s", 1, "/hangs")
-	if ok, err := r.w.DeliverOne(ctx, target.InlineWebhookName); !ok || err != nil {
-		t.Fatalf("DeliverOne = %v, %v", ok, err)
+	if !runDue(t, r.w, target.InlineWebhookName) {
+		t.Fatal("no attempt")
 	}
 	if row := r.row(0); row.Status != store.Dead || !strings.Contains(row.LastError, "deadline exceeded") {
 		t.Fatalf("row = %+v", row)
@@ -572,18 +566,9 @@ func TestRetryDoesNotPullInADeferredWake(t *testing.T) {
 				t.Fatal(err)
 			}
 			got = nil
-			drain := func() {
-				for {
-					if ok, err := r.w.DeliverOne(ctx, "bot"); err != nil {
-						t.Fatal(err)
-					} else if !ok {
-						return
-					}
-				}
-			}
-			drain()
+			runDue(t, r.w, "bot")
 			r.now = waits.Add(-time.Millisecond)
-			drain()
+			runDue(t, r.w, "bot")
 			if want := [][]int64{{1}}; !slices.EqualFunc(got, want, slices.Equal[[]int64]) {
 				t.Fatalf("before event 2 is due the target got %v, want %v", got, want)
 			}
@@ -591,7 +576,7 @@ func TestRetryDoesNotPullInADeferredWake(t *testing.T) {
 				t.Fatalf("next attempt at %v, %v, %v, want %v", at, ok, err, waits)
 			}
 			r.now = waits
-			drain()
+			runDue(t, r.w, "bot")
 			want := [][]int64{{1}, {2, 3}}
 			if !coalesce {
 				want = [][]int64{{1}, {2}, {3}}

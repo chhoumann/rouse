@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -107,18 +108,63 @@ func (r *rig) enqueue(status string) {
 	}
 }
 
+// run starts the worker, and stops it when the test ends if not before.
+func run(t *testing.T, w *Worker) (stop func()) {
+	rctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() { defer close(done); w.Run(rctx) }()
+	stop = func() { cancel(); <-done }
+	t.Cleanup(stop)
+	return stop
+}
+
+// runDue runs the worker until nothing is due for the target, and reports whether
+// it tried any wake. The worker's clock must stand still, and the target have no
+// concurrency limit.
+func runDue(t *testing.T, w *Worker, name string) (tried bool) {
+	t.Helper()
+	rows := func() []store.OutboxRow {
+		rows, _, err := w.Store.OutboxPage(ctx, "", store.Page{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rows
+	}
+	// Unbuffered, so the worker takes a wake only after a pass that claimed nothing.
+	wake := make(chan struct{})
+	w.wakeCh = map[string]chan struct{}{name: wake}
+	idle := func() {
+		select {
+		case wake <- struct{}{}:
+		case <-time.After(time.Minute):
+			t.Fatal("the worker takes no wake")
+		}
+	}
+	first := rows()
+	last := first
+	defer run(t, w)()
+	within(t, "the worker to go idle", func() bool {
+		last = rows()
+		idle()
+		idle() // A whole pass lies between the two, and a claim in it counts an attempt.
+		delivering := func(r store.OutboxRow) bool { return r.Status == store.Delivering }
+		return !slices.ContainsFunc(last, delivering) && reflect.DeepEqual(rows(), last)
+	})
+	return !reflect.DeepEqual(last, first)
+}
+
 // A new wake joining a coalesced backlog must not reset the backlog's
 // backoff to its first step.
 func TestCoalescedRetryKeepsTheBacklogsBackoff(t *testing.T) {
 	r := newRig(t, time.Minute)
 	r.enqueue("firing")
 	for range 4 {
-		r.w.DeliverOne(ctx, "bot")
+		runDue(t, r.w, "bot")
 		next, _, _ := r.s.NextAttemptAt(ctx, "bot")
 		r.now = next
 	}
 	r.enqueue("resolved")
-	r.w.DeliverOne(ctx, "bot")
+	runDue(t, r.w, "bot")
 	next, _, _ := r.s.NextAttemptAt(ctx, "bot")
 	if wait := next.Sub(r.now); wait < 8*time.Minute {
 		t.Fatalf("after the 5th failure the backlog waits %s, want at least half of 16m: a new row reset the backoff", wait)
@@ -130,12 +176,12 @@ func TestWorkerRetriesThenCoalescesBacklog(t *testing.T) {
 	s, rec, w, enqueue := r.s, r.rec, r.w, r.enqueue
 
 	enqueue("firing")
-	if ok, err := w.DeliverOne(ctx, "bot"); !ok || err != nil {
-		t.Fatalf("first attempt: claimed=%v err=%v", ok, err)
+	if !runDue(t, w, "bot") {
+		t.Fatal("no first attempt")
 	}
 	enqueue("resolved")
 	enqueue("firing")
-	if ok, _ := w.DeliverOne(ctx, "bot"); ok {
+	if runDue(t, w, "bot") {
 		t.Fatal("delivered during backoff")
 	}
 
@@ -143,14 +189,11 @@ func TestWorkerRetriesThenCoalescesBacklog(t *testing.T) {
 	rec.up = true
 	rec.mu.Unlock()
 	r.now = r.now.Add(time.Second)
-	if ok, err := w.DeliverOne(ctx, "bot"); !ok || err != nil {
-		t.Fatalf("after recovery: claimed=%v err=%v", ok, err)
+	if !runDue(t, w, "bot") {
+		t.Fatal("no attempt after recovery")
 	}
-	if ok, _ := w.DeliverOne(ctx, "bot"); ok {
-		t.Fatal("a second delivery followed the coalesced one")
-	}
-	if len(rec.got) != 1 {
-		t.Fatalf("target got %d deliveries, want 1", len(rec.got))
+	if rec.hits != 2 || len(rec.got) != 1 {
+		t.Fatalf("target took %d of %d deliveries, want 1 of 2", len(rec.got), rec.hits)
 	}
 	env := rec.got[0]
 	if env.Count != 3 || len(env.Coalesced) != 2 || env.State["status"] != "firing" || env.Summary != "cpu: status resolved -> firing (+2 earlier)" {
@@ -341,7 +384,7 @@ func TestPerTargetWorkersIsolateHeadOfLineBlocking(t *testing.T) {
 	}
 }
 
-func TestDeliverOneReleasesClaimOnCancel(t *testing.T) {
+func TestCancelReleasesTheClaim(t *testing.T) {
 	started, release := make(chan struct{}), make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		close(started)
@@ -376,16 +419,11 @@ func TestDeliverOneReleasesClaimOnCancel(t *testing.T) {
 	}
 
 	cctx, cancel := context.WithCancel(ctx)
-	done := make(chan error, 1)
-	go func() {
-		_, err := w.DeliverOne(cctx, "slow")
-		done <- err
-	}()
+	done := make(chan struct{})
+	go func() { defer close(done); w.Run(cctx) }()
 	<-started
 	cancel()
-	if err := <-done; err != nil {
-		t.Fatalf("DeliverOne after cancel: %v", err)
-	}
+	<-done
 
 	pending, _, err := s.OutboxPage(ctx, store.Pending, store.Page{Limit: 10})
 	if err != nil || len(pending) != 1 {
@@ -429,9 +467,12 @@ func TestZeroValueWorkerIsSafe(t *testing.T) {
 	if d := w.backoff(target.Delivery{}, 1); d <= 0 {
 		t.Fatalf("zero-value worker backoff = %s, want > 0", d)
 	}
-	if ok, err := w.DeliverOne(ctx, "bot"); !ok || err != nil {
-		t.Fatalf("zero-value worker DeliverOne: ok=%v err=%v", ok, err)
-	}
+	stop := run(t, w)
+	within(t, "the zero-value worker to deliver", func() bool {
+		rows, _, err := s.OutboxPage(ctx, store.Delivered, store.Page{})
+		return err == nil && len(rows) == 1
+	})
+	stop()
 	if rec.count() != 1 {
 		t.Fatalf("got %d deliveries, want 1", rec.count())
 	}
@@ -517,8 +558,8 @@ func TestInlineWebhookRetriesWithDeterministicIdempotencyAndRuntimeSecretResolut
 		Log: slog.New(slog.DiscardHandler),
 	}
 	// First attempt gets 503.
-	if ok, err := w.DeliverOne(ctx, target.InlineWebhookName); !ok || err != nil {
-		t.Fatalf("attempt 1: ok=%v err=%v", ok, err)
+	if !runDue(t, w, target.InlineWebhookName) {
+		t.Fatal("no attempt 1")
 	}
 	// Rotate secret on disk before retry to prove secret is resolved at delivery time.
 	if err := os.WriteFile(secFile, []byte("rotated-token\n"), 0o600); err != nil {
@@ -529,8 +570,8 @@ func TestInlineWebhookRetriesWithDeterministicIdempotencyAndRuntimeSecretResolut
 		t.Fatalf("NextAttemptAt = %v, %v, %v", next, ok, err)
 	}
 	now = next
-	if ok, err := w.DeliverOne(ctx, target.InlineWebhookName); !ok || err != nil {
-		t.Fatalf("attempt 2: ok=%v err=%v", ok, err)
+	if !runDue(t, w, target.InlineWebhookName) {
+		t.Fatal("no attempt 2")
 	}
 
 	mu.Lock()
@@ -583,8 +624,8 @@ func TestPermanentFailureGetsOneAttempt(t *testing.T) {
 				}
 				return drop(ctx, c, errMsg)
 			}
-			if ok, err := r.w.DeliverOne(ctx, "agent"); !ok || err != nil {
-				t.Fatalf("DeliverOne = %v, %v", ok, err)
+			if !runDue(t, r.w, "agent") {
+				t.Fatal("no attempt")
 			}
 			r.want(tc.status, 1, tc.spans...)
 			want := fmt.Sprintf(`level=%s msg="delivery failed" target=agent subject=pr event=2 watch_id=w attempt=1 permanent=%s exit_code=%d err=`, tc.level, tc.permanent, tc.code)
@@ -609,7 +650,8 @@ func TestShutdownDuringADrop(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newGoneRig(t, 67)
-			cctx, cancel := context.WithCancel(ctx)
+			cctx, cancel := context.WithTimeout(ctx, time.Minute) // Only without a drop.
+			defer cancel()
 			drop := r.w.Drop
 			r.w.Drop = func(ctx context.Context, c *store.Claim, errMsg string) (bool, error) {
 				if tc.early {
@@ -618,9 +660,7 @@ func TestShutdownDuringADrop(t *testing.T) {
 				defer cancel()
 				return drop(ctx, c, errMsg)
 			}
-			if ok, err := r.w.DeliverOne(cctx, "agent"); !ok || err != nil {
-				t.Fatalf("DeliverOne = %v, %v", ok, err)
-			}
+			r.w.Run(cctx)
 			r.want(tc.status, tc.attempts, tc.spans...)
 			if strings.Contains(r.log.String(), `level=WARN msg="delivery failed"`) == tc.early {
 				t.Errorf("log = %s with its wakes %s", r.log.String(), tc.status)

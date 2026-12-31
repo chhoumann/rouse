@@ -389,11 +389,11 @@ func TestClientTypedMethods(t *testing.T) {
 		t.Fatalf("DeleteWatch(nope): err = %v, want IsNotFound", err)
 	}
 
-	evs, err := c.Events(ctx, "github.pr:acme/app#1", 25)
+	evs, _, err := c.EventsPage(ctx, "github.pr:acme/app#1", Page{Limit: 25})
 	if err != nil || len(evs) != 1 || evs[0].Subject != "github.pr:acme/app#1" || evs[0].Summary != "limit=25" {
 		t.Fatalf("Events = %+v, %v", evs, err)
 	}
-	evsDefault, err := c.Events(ctx, "", 0)
+	evsDefault, _, err := c.EventsPage(ctx, "", Page{})
 	if err != nil || len(evsDefault) != 1 || evsDefault[0].Subject != "" || evsDefault[0].Summary != "limit=" {
 		t.Fatalf("Events(default) = %+v, %v", evsDefault, err)
 	}
@@ -403,11 +403,11 @@ func TestClientTypedMethods(t *testing.T) {
 		t.Fatalf("Routes = %+v, %v", rs, err)
 	}
 
-	rows, err := c.Outbox(ctx, "dead", 10)
+	rows, _, err := c.OutboxPage(ctx, "dead", Page{Limit: 10})
 	if err != nil || len(rows) != 1 || rows[0].Status != "dead" || rows[0].Summary != "limit=10" {
 		t.Fatalf("Outbox = %+v, %v", rows, err)
 	}
-	rowsDefault, err := c.Outbox(ctx, "", 0)
+	rowsDefault, _, err := c.OutboxPage(ctx, "", Page{})
 	if err != nil || len(rowsDefault) != 1 || rowsDefault[0].Status != "" || rowsDefault[0].Summary != "limit=" {
 		t.Fatalf("Outbox(default) = %+v, %v", rowsDefault, err)
 	}

@@ -132,7 +132,7 @@ routes:
 		}
 	})
 	repeat(10*time.Millisecond, func() {
-		rows, err := h.d.store.Outbox(ctx, store.Pending, 1)
+		rows, _, err := h.d.store.OutboxPage(ctx, store.Pending, store.Page{Limit: 1})
 		if err != nil {
 			t.Error(err)
 		}
@@ -178,7 +178,7 @@ routes:
 		t.Fatal(err)
 	}
 	defer st.Close()
-	events, err := st.Events(ctx, "", -1)
+	events, _, err := st.EventsPage(ctx, "", store.Page{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -250,7 +250,7 @@ routes:
 	}
 	h.d.mu.Unlock()
 
-	rows, err := st.Outbox(ctx, "", -1)
+	rows, _, err := st.OutboxPage(ctx, "", store.Page{})
 	if err != nil {
 		t.Fatal(err)
 	}

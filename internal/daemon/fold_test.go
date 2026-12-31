@@ -18,8 +18,8 @@ import (
 	"github.com/chhoumann/rouse/internal/target"
 )
 
-// stepped is a daemon whose loops never run. The test takes each poll and
-// delivery itself, so every interleaving below is exact.
+// stepped is a daemon whose loops run only when the test says so. It takes each
+// poll itself and has the outbox drained, so every interleaving below is exact.
 type stepped struct {
 	t     *testing.T
 	d     *Daemon
@@ -62,7 +62,7 @@ func newStepped(t *testing.T, policy api.PolicySpec) *stepped {
 	rc.Auth.Type, rc.Subject, rc.Fields = "none", "{{.subject}}", map[string]string{"s": "s"}
 	s.cfg = Config{
 		DB:      filepath.Join(t.TempDir(), "rouse.db"),
-		Targets: map[string]target.Config{"bot": {Type: "webhook", URL: bot.URL}},
+		Targets: map[string]target.Config{"bot": {Type: "webhook", URL: bot.URL, DeliveryConfig: target.DeliveryConfig{Concurrency: 1}}},
 		Routes:  []RouteConfig{rc},
 	}
 	s.open()
@@ -142,17 +142,25 @@ func (s *stepped) unwatch(w api.Watch) {
 	s.request("DELETE", "/api/v1/watches/"+w.ID, "", http.StatusNoContent)
 }
 
-func (s *stepped) wantRoute(want ...string) {
+// deliverAll runs the outbox until every wake is delivered.
+func (s *stepped) deliverAll() {
 	s.t.Helper()
-	for {
-		more, err := s.d.outbox.DeliverOne(context.Background(), "bot")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); s.d.outbox.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+	eventually(s.t, "every wake to be delivered", func() bool {
+		c, err := s.d.store.Counts(context.Background())
 		if err != nil {
 			s.t.Fatal(err)
 		}
-		if !more {
-			break
-		}
-	}
+		return c.Outbox[store.Pending]+c.Outbox[store.Delivering] == 0
+	})
+}
+
+func (s *stepped) wantRoute(want ...string) {
+	s.t.Helper()
+	s.deliverAll()
 	if !slices.Equal(s.got, want) {
 		s.t.Fatalf("the route delivered %q, want %q", s.got, want)
 	}

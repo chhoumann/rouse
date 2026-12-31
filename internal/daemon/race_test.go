@@ -119,7 +119,7 @@ func TestFoldedDeliveryReportedByItsWatchWakesOnce(t *testing.T) {
 	if err := h.client.DeleteWatch(context.Background(), w.ID); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := h.d.store.Outbox(context.Background(), "", 10)
+	rows, _, err := h.d.store.OutboxPage(context.Background(), "", store.Page{Limit: 10})
 	if err != nil || len(rows) != 1 || rows[0].WatchID != w.ID {
 		t.Fatalf("outbox = %+v (err %v), want only the watch's wake", rows, err)
 	}

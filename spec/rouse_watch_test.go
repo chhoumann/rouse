@@ -1,7 +1,6 @@
 package spec_test
 
 import (
-	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -232,8 +231,7 @@ type watchPoll struct {
 
 type delivery struct {
 	events []int64
-	cancel context.CancelFunc
-	done   chan error
+	stop   func() // stops the worker
 }
 
 func newWatchTrace(t *testing.T, coalesce bool) *watchTrace {
@@ -262,7 +260,7 @@ func newWatchTrace(t *testing.T, coalesce bool) *watchTrace {
 	t.Cleanup(r.target.Close)
 	r.open()
 	t.Cleanup(func() { r.store.Close() })
-	r.db, err = sql.Open("sqlite", r.path)
+	r.db, err = sql.Open("sqlite", r.path+"?_pragma=busy_timeout(5000)")
 	must(t, err)
 	t.Cleanup(func() { r.db.Close() })
 	_, _, err = r.store.InsertWatchWithBaseline(t.Context(), store.Watch{
@@ -436,12 +434,12 @@ func (r *watchTrace) claimByWorker() {
 	if r.byHand != nil || r.inFlight != nil {
 		return
 	}
-	ctx, cancel := context.WithCancel(r.t.Context())
-	d := &delivery{cancel: cancel, done: make(chan error, 1)}
-	go func() {
-		_, err := r.worker.DeliverOne(ctx, "bot")
-		d.done <- err
-	}()
+	at, ok, err := r.store.NextAttemptAt(r.t.Context(), "bot")
+	must(r.t, err)
+	if !ok || at.After(r.now()) {
+		return
+	}
+	d := &delivery{stop: start(r.t, r.worker)}
 	select {
 	case env := <-r.arrived:
 		for _, e := range env.Coalesced {
@@ -450,9 +448,8 @@ func (r *watchTrace) claimByWorker() {
 		d.events = append(d.events, env.EventID)
 		r.inFlight = d
 		r.step("claim")
-	case err := <-d.done: // Nothing was pending.
-		cancel()
-		must(r.t, err)
+	case <-time.After(time.Minute):
+		r.t.Fatal("the worker did not deliver a wake that is due")
 	}
 }
 
@@ -489,9 +486,7 @@ func (r *watchTrace) answer(outcome string) {
 		take(r.inFlight.events)
 		// A lost answer is a gateway that fails after the target took the wake.
 		code := map[string]int{"accepted": http.StatusOK, "refused": http.StatusServiceUnavailable, "rejected": http.StatusGone, "lost": http.StatusBadGateway}[outcome]
-		r.verdict <- code
-		must(r.t, <-r.inFlight.done)
-		r.inFlight.cancel()
+		finish(r.t, r.db, func() { r.verdict <- code }, r.inFlight.stop)
 		r.inFlight = nil
 		r.step("record")
 	}
@@ -524,8 +519,7 @@ func (r *watchTrace) shutdown() {
 	if r.inFlight == nil {
 		return
 	}
-	r.inFlight.cancel()
-	must(r.t, <-r.inFlight.done)
+	r.inFlight.stop()
 	<-r.gone // Until then the target could take the next delivery's verdict.
 	r.inFlight = nil
 	r.restart()
@@ -563,7 +557,7 @@ func (r *watchTrace) retry(rng *rand.Rand) {
 }
 
 func (r *watchTrace) rows() []store.OutboxRow {
-	rows, err := r.store.Outbox(r.t.Context(), "", -1)
+	rows, _, err := r.store.OutboxPage(r.t.Context(), "", store.Page{})
 	must(r.t, err)
 	slices.Reverse(rows)
 	return rows
@@ -600,7 +594,7 @@ func (r *watchTrace) step(action string, args ...any) {
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		t.Fatal(err)
 	}
-	events, err := r.store.Events(t.Context(), "", -1)
+	events, _, err := r.store.EventsPage(t.Context(), "", store.Page{})
 	must(t, err)
 	slices.Reverse(events)
 	log, accepted := []map[string]any{}, []int{}

@@ -2,6 +2,7 @@ package spec_test
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -202,7 +204,7 @@ func TestSpockUncappedNoisyWakes(t *testing.T) {
 		r.change(0, (i+1)%2)
 		r.poll()
 	}
-	if events, err := r.store.Events(t.Context(), "", 0); err != nil || len(events) != changes {
+	if events, _, err := r.store.EventsPage(t.Context(), "", store.Page{}); err != nil || len(events) != changes {
 		t.Fatalf("%d of %d noisy changes woke, %v", len(events), changes, err)
 	}
 	checkTrace(t, uncapped, r.lines, 0)
@@ -372,10 +374,12 @@ func (r *trace) apply(b store.Batch, obs transition.Observation) error {
 	return err
 }
 
-// Hold the HTTP response until we have observed the worker's committed claim.
+// deliver has the worker claim one wake for the target and answers it as wanted.
+// It holds the response until it has observed the worker's committed claim.
 func (r *trace) deliver(name, want string) {
 	t := r.t
 	arrived, release := make(chan struct{}), make(chan struct{})
+	answer := sync.OnceFunc(func() { close(release) })
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		close(arrived)
 		<-release
@@ -384,36 +388,79 @@ func (r *trace) deliver(name, want string) {
 		}
 	}))
 	defer srv.Close()
-	cfg := target.Config{Type: "webhook", URL: srv.URL, Coalesce: name == "t1"}
-	if want == store.Dead {
-		cfg.MaxAttempts = 1
-	}
-	dest, err := target.New(name, cfg)
-	must(t, err)
+	defer answer()
 	worker := outbox.Worker{
-		Store: r.store, Targets: map[string]*target.Target{name: dest},
+		Store: r.store, Targets: map[string]*target.Target{},
 		Now: func() time.Time { return r.now }, Log: slog.New(slog.DiscardHandler),
 	}
-	done := make(chan error, 1)
-	go func() {
-		_, err := worker.DeliverOne(t.Context(), name)
-		done <- err
-	}()
-	func() {
-		defer close(release)
-		select {
-		case <-arrived:
-			r.step("claim", name)
-		case err := <-done:
-			t.Fatalf("no request for %s: %v", name, err)
+	// The worker knows both targets, or it would bury the other's wakes.
+	for _, n := range []string{"t1", "t2"} {
+		cfg := target.Config{Type: "webhook", URL: srv.URL, Coalesce: n == "t1"}
+		if want == store.Dead {
+			cfg.MaxAttempts = 1
 		}
-	}()
-	must(t, <-done)
+		dest, err := target.New(n, cfg)
+		must(t, err)
+		worker.Targets[n] = dest
+	}
+	db, err := sql.Open("sqlite", r.path+"?_pragma=busy_timeout(5000)")
+	must(t, err)
+	defer db.Close()
+	allow := refuseClaims(t, db, "other", "NEW.target <> '"+name+"'")
+	stop := start(t, &worker)
+	select {
+	case <-arrived:
+		r.step("claim", name)
+	case <-time.After(time.Minute):
+		t.Fatalf("no request for %s", name)
+	}
+	finish(t, db, answer, stop)
+	allow()
 	if want == store.Delivered {
 		r.step("deliver", name)
 	} else {
 		r.step("fail", name, want)
 	}
+}
+
+// start runs the worker until stop.
+func start(t *testing.T, w *outbox.Worker) (stop func()) {
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { defer close(done); w.Run(ctx) }()
+	return func() { cancel(); <-done }
+}
+
+// refuseClaims has the database refuse to claim the rows that meet cond until allow.
+func refuseClaims(t *testing.T, db *sql.DB, name, cond string) (allow func()) {
+	t.Helper()
+	_, err := db.Exec(`CREATE TRIGGER ` + name + ` BEFORE UPDATE OF status ON outbox
+		WHEN NEW.status = 'delivering' AND ` + cond + ` BEGIN SELECT RAISE(ABORT, 'refused'); END`)
+	must(t, err)
+	return func() {
+		_, err := db.Exec(`DROP TRIGGER ` + name)
+		must(t, err)
+	}
+}
+
+// finish answers the delivery that a worker has in flight and stops the worker
+// once it has recorded the outcome, before it claims the next wake.
+func finish(t *testing.T, db *sql.DB, answer, stop func()) {
+	t.Helper()
+	allow := refuseClaims(t, db, "next", "true")
+	answer()
+	for deadline := time.Now().Add(time.Minute); ; time.Sleep(time.Millisecond) {
+		var delivering int
+		must(t, db.QueryRow(`SELECT COUNT(*) FROM outbox WHERE status = 'delivering'`).Scan(&delivering))
+		if delivering == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the worker did not record the outcome")
+		}
+	}
+	stop()
+	allow()
 }
 
 // Read the single stream back from SQLite. Spock infers the model-only history
@@ -433,7 +480,7 @@ func (r *trace) step(action string, args ...any) map[string][]string {
 		must(t, transition.Decode(raw, &snap))
 	}
 	must(t, db.QueryRow("SELECT json_group_array(delivery_id) FROM seen_deliveries").Scan(&seen))
-	events, err := r.store.Events(t.Context(), "", -1)
+	events, _, err := r.store.EventsPage(t.Context(), "", store.Page{})
 	must(t, err)
 	slices.Reverse(events)
 	log := []map[string]any{}
@@ -448,7 +495,7 @@ func (r *trace) step(action string, args ...any) map[string][]string {
 		}
 		log = append(log, map[string]any{"kind": tr.Kind, "prev": prev, "next": tr.State, "done": tr.Completed})
 	}
-	rows, err := r.store.Outbox(t.Context(), "", -1)
+	rows, _, err := r.store.OutboxPage(t.Context(), "", store.Page{})
 	must(t, err)
 	slices.Reverse(rows)
 	byTarget := map[string][]string{"t1": {}, "t2": {}}

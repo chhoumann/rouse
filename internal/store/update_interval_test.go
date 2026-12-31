@@ -65,7 +65,7 @@ func TestUpdateWatchInterval(t *testing.T) {
 	if cur, err := s.Cursor(ctx, WatchStream("w_api")); err != nil || string(cur) != `{"polled":true,"comment_mark":"2026-01-01T00:00:00Z"}` {
 		t.Fatalf("cursor changed after interval update: %s (err %v)", cur, err)
 	}
-	if evs, err := s.Events(ctx, "github.repo:acme/app", 10); err != nil || len(evs) != 1 {
+	if evs, _, err := s.EventsPage(ctx, "github.repo:acme/app", Page{Limit: 10}); err != nil || len(evs) != 1 {
 		t.Fatalf("events changed after interval update: %d (err %v)", len(evs), err)
 	}
 

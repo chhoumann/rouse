@@ -362,7 +362,7 @@ watches:
 	srcMu.Unlock()
 
 	eventually(t, "api_sink delivered after 5xx retries", func() bool {
-		rows, err := h.client.Outbox(ctx, store.Delivered, 10)
+		rows, _, err := h.client.OutboxPage(ctx, store.Delivered, api.Page{Limit: 10})
 		if err != nil {
 			return false
 		}
@@ -559,7 +559,7 @@ targets:
 		if wakes := rec.got(); len(wakes) != 1 || wakes[0].Kind != transition.Expired || wakes[0].State["status"] != "pending" {
 			t.Fatalf("wakes = %+v, want exactly 1 expired wake with baseline state pending", wakes)
 		}
-		evs, err := h.client.Events(ctx, w.Subject, 10)
+		evs, _, err := h.client.EventsPage(ctx, w.Subject, api.Page{Limit: 10})
 		if err != nil || len(evs) != 1 || evs[0].Kind != string(transition.Expired) {
 			t.Fatalf("events = %+v (err %v), want exactly 1 expired event", evs, err)
 		}
@@ -741,7 +741,7 @@ targets:
 		if wakes := rec.got(); len(wakes) != 0 {
 			t.Fatalf("cancelled watch emitted late wakes: %+v", wakes)
 		}
-		if evs, _ := h.client.Events(ctx, w.Subject, 10); len(evs) != 0 {
+		if evs, _, _ := h.client.EventsPage(ctx, w.Subject, api.Page{Limit: 10}); len(evs) != 0 {
 			t.Fatalf("cancelled watch wrote late events: %+v", evs)
 		}
 	})

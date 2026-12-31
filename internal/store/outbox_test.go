@@ -85,10 +85,10 @@ func TestClaimCoalescesBacklogAndPreservesNewArrivals(t *testing.T) {
 	if err := s.Delivered(ctx, c, t0); err != nil {
 		t.Fatal(err)
 	}
-	if rows, _ := s.Outbox(ctx, Delivered, 10); len(rows) != 3 {
+	if rows, _, _ := s.OutboxPage(ctx, Delivered, Page{Limit: 10}); len(rows) != 3 {
 		t.Fatalf("%d rows delivered, want 3", len(rows))
 	}
-	pending, _ := s.Outbox(ctx, Pending, 10)
+	pending, _, _ := s.OutboxPage(ctx, Pending, Page{Limit: 10})
 	if len(pending) != 1 || stateV(t, pending[0]) != "4" {
 		t.Fatalf("pending rows = %+v, want v=4 untouched", pending)
 	}
@@ -121,7 +121,7 @@ func TestClaimUpdatesDoNotTouchNewlyArrivedPendingRows(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			pending, err := s.Outbox(ctx, Pending, 10)
+			pending, _, err := s.OutboxPage(ctx, Pending, Page{Limit: 10})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -166,7 +166,7 @@ func TestCrashRecoveryAndDeadLetter(t *testing.T) {
 	if err := s.Failed(ctx, c, t0.Add(2*time.Minute), 2, time.Time{}, "boom"); err != nil {
 		t.Fatal(err)
 	}
-	dead, _ := s.Outbox(ctx, Dead, 10)
+	dead, _, _ := s.OutboxPage(ctx, Dead, Page{Limit: 10})
 	if len(dead) != 1 || dead[0].LastError != "boom" {
 		t.Fatalf("dead rows = %+v", dead)
 	}
@@ -216,7 +216,7 @@ func TestOutboxSurvivesCrashes(t *testing.T) {
 				stream := []string{"a", "b"}[rng.IntN(2)]
 				value++
 				enqueueFor(t, s, stream, targets, value, now)
-				evs, _ := s.Events(ctx, stream, 1)
+				evs, _, _ := s.EventsPage(ctx, stream, Page{Limit: 1})
 				for _, tgt := range targets {
 					newestEvent[key{stream, tgt}] = evs[0].ID
 					expected = append(expected, eventTarget{evs[0].ID, tgt})
@@ -407,11 +407,11 @@ func TestDeliveredFailedReleaseRejectEmptyClaim(t *testing.T) {
 		}
 	}
 
-	delivering, err := s.Outbox(ctx, Delivering, 10)
+	delivering, _, err := s.OutboxPage(ctx, Delivering, Page{Limit: 10})
 	if err != nil || len(delivering) != 1 || delivering[0].LastError != "" {
 		t.Fatalf("delivering rows mutated by empty claim: %+v (err %v)", delivering, err)
 	}
-	dead, err := s.Outbox(ctx, Dead, 10)
+	dead, _, err := s.OutboxPage(ctx, Dead, Page{Limit: 10})
 	if err != nil || len(dead) != 1 || dead[0].LastError != "boom" {
 		t.Fatalf("dead rows mutated by empty claim: %+v (err %v)", dead, err)
 	}
@@ -491,11 +491,11 @@ func TestFailUnknownTargets(t *testing.T) {
 			t.Fatalf("failed row = %+v, want its trace and creation time", r)
 		}
 	}
-	pending, _ := s.Outbox(ctx, Pending, 10)
+	pending, _, _ := s.OutboxPage(ctx, Pending, Page{Limit: 10})
 	if len(pending) != 1 || pending[0].Target != "known" {
 		t.Fatalf("pending = %+v, want only known", pending)
 	}
-	dead, _ := s.Outbox(ctx, Dead, 10)
+	dead, _, _ := s.OutboxPage(ctx, Dead, Page{Limit: 10})
 	if len(dead) != 2 {
 		t.Fatalf("dead = %+v, want 2 rows", dead)
 	}
@@ -505,7 +505,7 @@ func TestFailUnknownTargets(t *testing.T) {
 			t.Fatalf("dead row for %s has last_error %q, want %q", r.Target, r.LastError, wantErr)
 		}
 	}
-	delivered, _ := s.Outbox(ctx, Delivered, 10)
+	delivered, _, _ := s.OutboxPage(ctx, Delivered, Page{Limit: 10})
 	if len(delivered) != 1 || delivered[0].Target != "gone1" {
 		t.Fatalf("delivered rows modified: %+v", delivered)
 	}
@@ -629,7 +629,7 @@ func TestConcurrentClaimsPreserveFIFOAndMutualExclusion(t *testing.T) {
 			if len(deliveredRows) != totalRows {
 				t.Fatalf("delivered %d unique rows, want %d", len(deliveredRows), totalRows)
 			}
-			rows, err := s.Outbox(ctx, Delivered, totalRows+10)
+			rows, _, err := s.OutboxPage(ctx, Delivered, Page{Limit: totalRows + 10})
 			if err != nil || len(rows) != totalRows {
 				t.Fatalf("store delivered count = %d (err %v), want %d", len(rows), err, totalRows)
 			}
@@ -881,7 +881,7 @@ func TestDeliveryHealth(t *testing.T) {
 	fail(c, 2)
 	want("dead", DeliveryHealth{LastDeadAt: now})
 
-	dead, err := s.Outbox(ctx, Dead, 1)
+	dead, _, err := s.OutboxPage(ctx, Dead, Page{Limit: 1})
 	if err != nil || len(dead) != 1 {
 		t.Fatalf("dead rows = %+v, %v", dead, err)
 	}
@@ -991,7 +991,7 @@ func TestDrop(t *testing.T) {
 			if err := s.db.QueryRow(`SELECT COUNT(*) FROM snapshots`).Scan(&snapshots); err != nil || (snapshots == 0) != (tc.status == "") {
 				t.Errorf("%d snapshots, %v, of a watch with status %q", snapshots, err, tc.status)
 			}
-			rows, err := s.Outbox(ctx, "", 0)
+			rows, _, err := s.OutboxPage(ctx, "", Page{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1011,7 +1011,7 @@ func TestDrop(t *testing.T) {
 			if err := s.Retry(ctx, r.ID, now); err != nil {
 				t.Fatal(err)
 			}
-			if rows, err = s.Outbox(ctx, Pending, 0); err != nil || !slices.ContainsFunc(rows, func(p OutboxRow) bool { return p.ID == r.ID && p.Attempts == 0 && p.LastError == "" }) {
+			if rows, _, err = s.OutboxPage(ctx, Pending, Page{}); err != nil || !slices.ContainsFunc(rows, func(p OutboxRow) bool { return p.ID == r.ID && p.Attempts == 0 && p.LastError == "" }) {
 				t.Errorf("pending after a retry by hand = %+v, %v", rows, err)
 			}
 		})
@@ -1039,7 +1039,7 @@ func TestDropIsAtomic(t *testing.T) {
 			if w, err := s.Watch(ctx, "w"); err != nil || w.Status != Active {
 				t.Errorf("watch = %+v, %v; want it active", w, err)
 			}
-			if rows, err := s.Outbox(ctx, Delivering, 0); err != nil || len(rows) != 1 {
+			if rows, _, err := s.OutboxPage(ctx, Delivering, Page{}); err != nil || len(rows) != 1 {
 				t.Errorf("delivering = %+v, %v; want the claimed row", rows, err)
 			}
 			if _, err := s.db.Exec(`DROP TRIGGER refuse`); err != nil {
@@ -1089,7 +1089,7 @@ func TestDropRacesAPollAndAnUnwatch(t *testing.T) {
 			}
 		}
 	}
-	rows, err := s.Outbox(ctx, "", 0)
+	rows, _, err := s.OutboxPage(ctx, "", Page{})
 	if err != nil || len(rows) < 50 || slices.ContainsFunc(rows, func(r OutboxRow) bool { return r.Status != Dropped }) {
 		t.Errorf("%d rows, %v, want all dropped: %+v", len(rows), err, rows)
 	}

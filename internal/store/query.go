@@ -69,13 +69,6 @@ func cutPage[T any](rows []T, p Page) ([]T, bool) {
 	return rows, false
 }
 
-// Events lists events newest first, optionally only those for subject. A limit
-// below 1 means none.
-func (s *Store) Events(ctx context.Context, subject string, limit int) ([]Event, error) {
-	events, _, err := s.EventsPage(ctx, subject, Page{Limit: limit})
-	return events, err
-}
-
 // EventsPage lists the events in p, optionally only those for subject, and
 // reports whether the page left any out.
 func (s *Store) EventsPage(ctx context.Context, subject string, p Page) ([]Event, bool, error) {

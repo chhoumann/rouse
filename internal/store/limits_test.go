@@ -144,7 +144,7 @@ func TestWritesWaitForALockUntilTheirContextEnds(t *testing.T) {
 		}
 		claims = append(claims, claim)
 	}
-	pending, err := s.Outbox(ctx, Pending, 0)
+	pending, _, err := s.OutboxPage(ctx, Pending, Page{})
 	if err != nil || len(pending) != 1 {
 		t.Fatal(pending, err)
 	}
@@ -189,7 +189,7 @@ func TestWritesWaitForALockUntilTheirContextEnds(t *testing.T) {
 			t.Errorf("%v: %v", ended.Err(), err)
 		}
 	}
-	if rows, _ := s.Outbox(ctx, Delivered, 0); len(rows) != 2 {
+	if rows, _, _ := s.OutboxPage(ctx, Delivered, Page{}); len(rows) != 2 {
 		t.Fatalf("%d delivered rows, want 2", len(rows))
 	}
 }
@@ -211,7 +211,7 @@ func TestPruneToSize(t *testing.T) {
 	if err != nil || used > full/2 || used < full/2-20_000 {
 		t.Fatalf("pruned to %d of %d, want %d: %v", used, full, full/2, err)
 	}
-	left, err := s.Events(ctx, "", 0)
+	left, _, err := s.EventsPage(ctx, "", Page{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,7 +221,7 @@ func TestPruneToSize(t *testing.T) {
 	if _, used, err = s.PruneToSize(ctx, 1); err != nil || used <= 1 {
 		t.Fatalf("%d used, %v", used, err)
 	}
-	if left, _ = s.Events(ctx, "", 0); len(left) != 1 || left[0].ID != 1 {
+	if left, _, _ = s.EventsPage(ctx, "", Page{}); len(left) != 1 || left[0].ID != 1 {
 		t.Fatalf("an impossible budget left %d events, want the one with a pending wake", len(left))
 	}
 }
@@ -268,7 +268,7 @@ func TestUpgradeFromV9(t *testing.T) {
 				t.Errorf("%s: %s, %v; want %s", id, w.Spec, err, want)
 			}
 		}
-		if rows, err := s.Outbox(ctx, Pending, 0); err != nil || len(rows) != 1 || rows[0].Summary != "old" {
+		if rows, _, err := s.OutboxPage(ctx, Pending, Page{}); err != nil || len(rows) != 1 || rows[0].Summary != "old" {
 			t.Errorf("outbox = %+v, %v", rows, err)
 		}
 		if _, err := s.Apply(ctx, t0, Batch{Route: "r", DeliveryID: "d"}); !errors.Is(err, ErrDuplicate) {
@@ -350,11 +350,11 @@ func TestPruneToSizeStopsAtTheFirstEventThatFits(t *testing.T) {
 	if err != nil || st != (PruneStats{Outbox: 1, Events: 1}) || used > full-page {
 		t.Errorf("one page over the budget: %+v, %d of %d used, %v; want one event and its wake gone", st, used, full, err)
 	}
-	events, err := s.Events(ctx, "", 0)
+	events, _, err := s.EventsPage(ctx, "", Page{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	wakes, err := s.Outbox(ctx, "", 0)
+	wakes, _, err := s.OutboxPage(ctx, "", Page{})
 	if err != nil {
 		t.Fatal(err)
 	}

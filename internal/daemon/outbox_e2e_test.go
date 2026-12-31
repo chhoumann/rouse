@@ -111,7 +111,7 @@ routes:
 		t.Fatalf("post: %d %v", code, out)
 	}
 	eventually(t, "both targets attempted and pending", func() bool {
-		rows, _ := h.client.Outbox(context.Background(), "pending", 0)
+		rows, _, _ := h.client.OutboxPage(context.Background(), "pending", api.Page{})
 		return len(rows) == 2 && rows[0].Attempts >= 1 && rows[1].Attempts >= 1
 	})
 	h.stop()
@@ -121,7 +121,7 @@ routes:
 	if err != nil {
 		t.Fatal(err)
 	}
-	rows, err := s.Outbox(context.Background(), store.Pending, 10)
+	rows, _, err := s.OutboxPage(context.Background(), store.Pending, store.Page{Limit: 10})
 	if err != nil || len(rows) != 2 {
 		s.Close()
 		t.Fatalf("pending rows = %+v (err %v), want 2", rows, err)
@@ -157,7 +157,7 @@ routes:
 		t.Fatalf("t1 recovered wake = %+v", got)
 	}
 	eventually(t, "removed target t2 row dead-lettered", func() bool {
-		dead, _ := h.client.Outbox(context.Background(), "dead", 0)
+		dead, _, _ := h.client.OutboxPage(context.Background(), "dead", api.Page{})
 		return len(dead) == 1 && dead[0].Target == "t2" && dead[0].LastError == `no target named "t2" in config`
 	})
 }
@@ -190,7 +190,7 @@ targets:
 	expired := watch("expired", api.WatchSpec{TTL: "1s"})
 	value.Store(1)
 	eventually(t, "every wake to be under way", func() bool {
-		rows, err := h.client.Outbox(ctx, "delivering", 0)
+		rows, _, err := h.client.OutboxPage(ctx, "delivering", api.Page{})
 		return err == nil && len(rows) == 4
 	})
 	if err := h.client.DeleteWatch(ctx, unwatched); err != nil {
@@ -208,13 +208,13 @@ targets:
 	if err != nil || s.Outbox["dead"] != 0 || !s.Delivery.LastDeadAt.IsZero() || s.Outbox["dropped"] != 4 {
 		t.Fatalf("outbox %v, delivery %+v, %v; want 4 dropped wakes and none dead", s.Outbox, s.Delivery, err)
 	}
-	if rows, err := h.client.Outbox(ctx, "dropped", 0); err != nil || len(rows) != 4 || rows[0].Status != "dropped" || rows[0].Attempts != 1 {
+	if rows, _, err := h.client.OutboxPage(ctx, "dropped", api.Page{}); err != nil || len(rows) != 4 || rows[0].Status != "dropped" || rows[0].Attempts != 1 {
 		t.Errorf("dropped rows = %+v, %v", rows, err)
 	}
-	if rows, err := h.client.Outbox(ctx, "dead", 0); err != nil || len(rows) != 0 {
+	if rows, _, err := h.client.OutboxPage(ctx, "dead", api.Page{}); err != nil || len(rows) != 0 {
 		t.Errorf("dead rows = %+v, %v", rows, err)
 	}
-	if _, err := h.client.Outbox(ctx, "bogus", 0); err == nil || !strings.Contains(err.Error(), "dropped") {
+	if _, _, err := h.client.OutboxPage(ctx, "bogus", api.Page{}); err == nil || !strings.Contains(err.Error(), "dropped") {
 		t.Errorf("unknown status: %v, want an error that lists dropped", err)
 	}
 	if _, err := h.client.Watch(ctx, active); !api.IsNotFound(err) {
@@ -271,7 +271,7 @@ routes:
 	})
 	eventually(t, "its poller to go", func() bool { return !h.hasPoller(gone) })
 	eventually(t, "the other wakes to settle", func() bool {
-		dead, _ := h.client.Outbox(context.Background(), store.Dead, 0)
+		dead, _, _ := h.client.OutboxPage(context.Background(), store.Dead, api.Page{})
 		return len(dead) == 4 && len(bot.got()) == 1
 	})
 	for why, id := range kept {
@@ -279,7 +279,7 @@ routes:
 			t.Errorf("watch %s is %s, want active", why, w.Status)
 		}
 	}
-	dead, err := h.client.Outbox(context.Background(), store.Dead, 0)
+	dead, _, err := h.client.OutboxPage(context.Background(), store.Dead, api.Page{})
 	if err != nil {
 		t.Fatal(err)
 	}

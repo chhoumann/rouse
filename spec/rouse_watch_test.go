@@ -563,7 +563,7 @@ func (r *watchTrace) retry(rng *rand.Rand) {
 }
 
 func (r *watchTrace) rows() []store.OutboxRow {
-	rows, err := r.store.Outbox(r.t.Context(), "", -1)
+	rows, _, err := r.store.OutboxPage(r.t.Context(), "", store.Page{})
 	must(r.t, err)
 	slices.Reverse(rows)
 	return rows
@@ -600,7 +600,7 @@ func (r *watchTrace) step(action string, args ...any) {
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		t.Fatal(err)
 	}
-	events, err := r.store.Events(t.Context(), "", -1)
+	events, _, err := r.store.EventsPage(t.Context(), "", store.Page{})
 	must(t, err)
 	slices.Reverse(events)
 	log, accepted := []map[string]any{}, []int{}

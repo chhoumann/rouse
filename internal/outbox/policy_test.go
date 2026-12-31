@@ -82,7 +82,7 @@ func (r *policyRig) attempt() {
 // row is the row that was queued nth, from 0.
 func (r *policyRig) row(n int) store.OutboxRow {
 	r.t.Helper()
-	rows, err := r.s.Outbox(ctx, "", 1000)
+	rows, _, err := r.s.OutboxPage(ctx, "", store.Page{Limit: 1000})
 	if err != nil || len(rows) <= n {
 		r.t.Fatalf("%d rows, %v", len(rows), err)
 	}
@@ -334,7 +334,7 @@ func TestSlowStreamDoesNotBlockOthers(t *testing.T) {
 				r.w.Notify()
 			}
 			within(t, "the fast stream", func() bool {
-				rows, _ := r.s.Outbox(ctx, store.Delivered, 100)
+				rows, _, _ := r.s.OutboxPage(ctx, store.Delivered, store.Page{Limit: 100})
 				return len(rows) == 3
 			})
 			if n := hanging.Load(); n != slow {
@@ -396,7 +396,7 @@ func TestStreamsStayInOrderWhileTheyOverlap(t *testing.T) {
 		}
 	}()
 	within(t, "every wake", func() bool {
-		rows, _ := r.s.Outbox(ctx, store.Delivered, 1000)
+		rows, _, _ := r.s.OutboxPage(ctx, store.Delivered, store.Page{Limit: 1000})
 		return len(rows) == streams*wakes
 	})
 	mu.Lock()
@@ -432,12 +432,12 @@ func TestConcurrencyCapsATarget(t *testing.T) {
 			within(t, "the target to fill up", func() bool { return inFlight.Load() == limit })
 			r.w.Notify()
 			time.Sleep(100 * time.Millisecond) // Room for one too many.
-			if rows, err := r.s.Outbox(ctx, store.Delivering, 100); err != nil || len(rows) != int(limit) {
+			if rows, _, err := r.s.OutboxPage(ctx, store.Delivering, store.Page{Limit: 100}); err != nil || len(rows) != int(limit) {
 				t.Errorf("%d wakes claimed, %v, want %d", len(rows), err, limit)
 			}
 			free()
 			within(t, "every wake", func() bool {
-				rows, _ := r.s.Outbox(ctx, store.Delivered, 100)
+				rows, _, _ := r.s.OutboxPage(ctx, store.Delivered, store.Page{Limit: 100})
 				return len(rows) == 6
 			})
 		})

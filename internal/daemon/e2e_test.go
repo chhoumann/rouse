@@ -239,7 +239,7 @@ func (h *harness) pass(d time.Duration) {
 // events lists a subject's events oldest first.
 func (h *harness) events(subject string) []api.Event {
 	h.t.Helper()
-	out, err := h.client.Events(context.Background(), subject, 1000)
+	out, _, err := h.client.EventsPage(context.Background(), subject, api.Page{Limit: 1000})
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -1083,14 +1083,14 @@ routes:
 		}
 	}
 	eventually(t, "a failed attempt with the backlog queued", func() bool {
-		rows, _ := h.client.Outbox(context.Background(), "pending", 0)
+		rows, _, _ := h.client.OutboxPage(context.Background(), "pending", api.Page{})
 		return len(rows) == 3 && rows[2].Attempts >= 1 && rows[2].LastError != ""
 	})
 
 	laptop.setDown(false)
 	eventually(t, "the coalesced wake", func() bool { return len(laptop.got()) == 1 })
 	eventually(t, "the backlog to be marked delivered", func() bool {
-		rows, err := h.client.Outbox(context.Background(), "delivered", 0)
+		rows, _, err := h.client.OutboxPage(context.Background(), "delivered", api.Page{})
 		return err == nil && len(rows) == 3
 	})
 	time.Sleep(300 * time.Millisecond)
@@ -1101,7 +1101,7 @@ routes:
 	if w := wakes[0]; w.Count != 3 || w.State["version"] != "v3" || len(w.Coalesced) != 2 {
 		t.Fatalf("wake = %+v", w)
 	}
-	rows, err := h.client.Outbox(context.Background(), "delivered", 0)
+	rows, _, err := h.client.OutboxPage(context.Background(), "delivered", api.Page{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2442,7 +2442,7 @@ routes:
 		t.Fatalf("post: %d %v", code, out)
 	}
 	eventually(t, "pending outbox row", func() bool {
-		rows, _ := h.client.Outbox(context.Background(), "pending", 0)
+		rows, _, _ := h.client.OutboxPage(context.Background(), "pending", api.Page{})
 		return len(rows) == 1 && rows[0].Attempts >= 1
 	})
 	h.stop()
@@ -2525,7 +2525,7 @@ func TestControlPlaneValidationAndBounds(t *testing.T) {
 	h := start(t, "targets:\n  a: {type: exec, command: [\"true\"]}\n")
 
 	// Typo in outbox status query param returns 400 listing valid values.
-	_, err := h.client.Outbox(context.Background(), "pendng", 0)
+	_, _, err := h.client.OutboxPage(context.Background(), "pendng", api.Page{})
 	var apiErr *api.APIError
 	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusBadRequest {
 		t.Fatalf("bad outbox status: err = %v, want 400", err)
@@ -3241,11 +3241,11 @@ targets:
 		t.Fatalf("no-verify error delivery = %q, want error||...poll error:...", line)
 	}
 
-	pending, err := h.client.Outbox(context.Background(), "pending", 50)
+	pending, _, err := h.client.OutboxPage(context.Background(), "pending", api.Page{Limit: 50})
 	if err != nil {
 		t.Fatal(err)
 	}
-	dead, err := h.client.Outbox(context.Background(), "dead", 50)
+	dead, _, err := h.client.OutboxPage(context.Background(), "dead", api.Page{Limit: 50})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3384,7 +3384,7 @@ targets:
 	var rows []api.OutboxRow
 	eventually(t, "initial wake recorded delivered", func() bool {
 		var err error
-		rows, err = h.client.Outbox(context.Background(), store.Delivered, 10)
+		rows, _, err = h.client.OutboxPage(context.Background(), store.Delivered, api.Page{Limit: 10})
 		return err == nil && len(rows) == 1
 	})
 	if !w1.LastPollAt.Equal(initStart) {
@@ -3414,7 +3414,7 @@ targets:
 
 	eventually(t, "poll transition wake recorded delivered", func() bool {
 		var err error
-		rows, err = h.client.Outbox(context.Background(), store.Delivered, 10)
+		rows, _, err = h.client.OutboxPage(context.Background(), store.Delivered, api.Page{Limit: 10})
 		return err == nil && len(rows) == 2
 	})
 	// Newest row is rows[0].

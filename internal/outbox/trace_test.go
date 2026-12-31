@@ -162,7 +162,7 @@ func TestSpansOfRetriesAndDeath(t *testing.T) {
 	r.deliver()
 	r.want("1 queue ok 3000ms", "1 deliver error 418 dead")
 	// An operator's retry stays in the trace.
-	rows, err := r.s.Outbox(ctx, store.Dead, 1)
+	rows, _, err := r.s.OutboxPage(ctx, store.Dead, store.Page{Limit: 1})
 	if err != nil || len(rows) != 1 {
 		t.Fatalf("dead rows = %+v, %v", rows, err)
 	}

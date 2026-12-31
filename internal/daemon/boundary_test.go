@@ -49,7 +49,7 @@ func TestRevokedInlinePrefixStopsExistingAPIWatches(t *testing.T) {
 	status.Store("b")
 	// Stopping before the row is marked delivered would send it again.
 	eventually(t, "a callback under the allowed prefix", func() bool {
-		rows, err := h.client.Outbox(ctx, store.Delivered, 1)
+		rows, _, err := h.client.OutboxPage(ctx, store.Delivered, api.Page{Limit: 1})
 		return err == nil && len(rows) == 1
 	})
 	h.stop()
@@ -58,7 +58,7 @@ func TestRevokedInlinePrefixStopsExistingAPIWatches(t *testing.T) {
 	status.Store("c")
 	var row api.OutboxRow
 	eventually(t, "the callback after the revocation to be attempted", func() bool {
-		rows, err := h.client.Outbox(ctx, "", 1)
+		rows, _, err := h.client.OutboxPage(ctx, "", api.Page{Limit: 1})
 		if err != nil || len(rows) == 0 || rows[0].ID < 2 {
 			return false
 		}
@@ -98,7 +98,7 @@ func TestInlineWakeKeepsItsPolicyAfterItsWatchIsGone(t *testing.T) {
 	}))
 	defer cb.Close()
 	rows := func(h *harness) map[string]store.OutboxRow {
-		list, err := h.d.store.Outbox(ctx, "", 10)
+		list, _, err := h.d.store.OutboxPage(ctx, "", store.Page{Limit: 10})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -247,7 +247,7 @@ routes:
 	}
 	var row api.OutboxRow
 	eventually(t, "the second wake to be attempted", func() bool {
-		rows, err := h.client.Outbox(context.Background(), "", 1)
+		rows, _, err := h.client.OutboxPage(context.Background(), "", api.Page{Limit: 1})
 		if err != nil || len(rows) == 0 || rows[0].ID != 2 {
 			return false
 		}

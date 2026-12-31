@@ -64,7 +64,7 @@ func TestOpenIsIdempotent(t *testing.T) {
 	}
 	s.Close()
 	s = open(t, path)
-	events, err := s.Events(ctx, "", 10)
+	events, _, err := s.EventsPage(ctx, "", Page{Limit: 10})
 	if err != nil || len(events) != 1 {
 		t.Fatalf("after reopen: %d events, err %v", len(events), err)
 	}
@@ -85,7 +85,7 @@ func TestApplyDedupesDeliveries(t *testing.T) {
 	if _, err := s.Apply(ctx, t0, b); !errors.Is(err, ErrDuplicate) {
 		t.Fatalf("replayed delivery: err = %v, want ErrDuplicate", err)
 	}
-	if rows, _ := s.Outbox(ctx, "", 10); len(rows) != 1 {
+	if rows, _, _ := s.OutboxPage(ctx, "", Page{Limit: 10}); len(rows) != 1 {
 		t.Fatalf("replayed delivery queued wakes: %d rows", len(rows))
 	}
 	routes, _ := s.Routes(ctx)
@@ -116,7 +116,7 @@ func TestApplyIsAllOrNothing(t *testing.T) {
 	if _, err := s.Apply(cctx, t0, b); err == nil {
 		t.Fatal("apply with a cancelled context succeeded")
 	}
-	if events, _ := s.Events(ctx, "", 10); len(events) != 0 {
+	if events, _, _ := s.EventsPage(ctx, "", Page{Limit: 10}); len(events) != 0 {
 		t.Fatalf("failed batch left %d events", len(events))
 	}
 	b.Updates = []Update{observe("a", transition.Observation{"v": 1}, "bot")}
@@ -336,7 +336,7 @@ func TestFolds(t *testing.T) {
 			if err := tc.poll(s); err != nil {
 				t.Fatal(err)
 			}
-			rows, err := s.Outbox(ctx, "", 10)
+			rows, _, err := s.OutboxPage(ctx, "", Page{Limit: 10})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -373,7 +373,7 @@ func TestFoldLeavesAWatchThatStartsOver(t *testing.T) {
 	if err := s.Reconcile(ctx, routes, []Watch{w}, t0); err != nil {
 		t.Fatal(err)
 	}
-	if rows, err := s.Outbox(ctx, "", 10); err != nil || len(rows) != 1 {
+	if rows, _, err := s.OutboxPage(ctx, "", Page{Limit: 10}); err != nil || len(rows) != 1 {
 		t.Fatalf("%d wakes (err %v), want the folded delivery's", len(rows), err)
 	}
 }
@@ -408,7 +408,7 @@ func TestFoldsStayInOrderAcrossAHold(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	evs, err := s.Events(ctx, "x", 10)
+	evs, _, err := s.EventsPage(ctx, "x", Page{Limit: 10})
 	if err != nil || len(evs) != 2 {
 		t.Fatalf("%d events (err %v), want 2", len(evs), err)
 	}
@@ -691,7 +691,7 @@ func TestOpenMigratesV1ToCurrentPreservingRows(t *testing.T) {
 	}
 
 	// Verify all four rows survived intact.
-	outboxRows, err := s.Outbox(ctx, "", 10)
+	outboxRows, _, err := s.OutboxPage(ctx, "", Page{Limit: 10})
 	if err != nil || len(outboxRows) != 4 {
 		t.Fatalf("outbox rows after migration = %+v (err %v), want 4", outboxRows, err)
 	}
@@ -775,7 +775,7 @@ func TestCursorPersistsAtomicallyWithSnapshot(t *testing.T) {
 	if cur, err = s.Cursor(ctx, stream); err != nil || string(cur) != string(u2.Cursor) {
 		t.Fatalf("after rolled-back batch: cursor = %q, err %v; want %q", cur, err, u2.Cursor)
 	}
-	if events, _ := s.Events(ctx, "github.repo:acme/app", 10); len(events) != 2 {
+	if events, _, _ := s.EventsPage(ctx, "github.repo:acme/app", Page{Limit: 10}); len(events) != 2 {
 		t.Fatalf("after rolled-back batch: %d events, want 2", len(events))
 	}
 
@@ -938,7 +938,7 @@ func TestInsertWatchWithBaseline(t *testing.T) {
 	if err != nil || stored.Status != Completed || !stored.LastPollAt.Equal(t0) {
 		t.Fatalf("stored terminal watch = %+v, err %v", stored, err)
 	}
-	if rows, _ := s.Outbox(ctx, "", 10); len(rows) != 1 {
+	if rows, _, _ := s.OutboxPage(ctx, "", Page{Limit: 10}); len(rows) != 1 {
 		t.Fatalf("outbox rows = %d, want 1", len(rows))
 	}
 }
@@ -979,7 +979,7 @@ func TestRecordPollFailurePermanentTransientAndRecovery(t *testing.T) {
 		t.Fatalf("after first permanent failure: %+v", w)
 	}
 	// Error event carries the watch's last known snapshot fields.
-	evs, _ := s.Events(ctx, "github.pr:a/b#1", 10)
+	evs, _, _ := s.EventsPage(ctx, "github.pr:a/b#1", Page{Limit: 10})
 	var errTr transition.Transition
 	if len(evs) != 1 || json.Unmarshal(evs[0].Transition, &errTr) != nil || errTr.State["state"] != "open" {
 		t.Fatalf("permanent error event did not preserve last snapshot state: events=%+v tr=%+v", evs, errTr)
@@ -1018,7 +1018,7 @@ func TestRecordPollFailurePermanentTransientAndRecovery(t *testing.T) {
 	if err != nil || !emitted {
 		t.Fatalf("post-recovery permanent failure: emitted=%v err=%v", emitted, err)
 	}
-	evs, _ = s.Events(ctx, "github.pr:a/b#1", 10)
+	evs, _, _ = s.EventsPage(ctx, "github.pr:a/b#1", Page{Limit: 10})
 	if len(evs) != 2 || evs[0].Kind != string(transition.Error) || evs[1].Kind != string(transition.Error) {
 		t.Fatalf("events = %+v, want 2 error events", evs)
 	}
@@ -1057,7 +1057,7 @@ func TestRecordPollFailurePermanentTransientAndRecovery(t *testing.T) {
 		}
 		at = tw.NextPollAt
 	}
-	evs, _ = s.Events(ctx, "http.json:http://x", 10)
+	evs, _, _ = s.EventsPage(ctx, "http.json:http://x", Page{Limit: 10})
 	if len(evs) != 1 || evs[0].Kind != string(transition.Error) {
 		t.Fatalf("transient events = %+v, want 1 error event", evs)
 	}
@@ -1288,7 +1288,7 @@ func TestOpenHandlesSpecialPathCharacters(t *testing.T) {
 	}
 
 	s = open(t, path)
-	events, err := s.Events(ctx, "", 10)
+	events, _, err := s.EventsPage(ctx, "", Page{Limit: 10})
 	if err != nil || len(events) != 1 {
 		t.Fatalf("after reopen of special path: %d events, err %v", len(events), err)
 	}
@@ -1323,7 +1323,7 @@ func TestOpenMemoryDatabase(t *testing.T) {
 	for err := range errCh {
 		t.Fatalf("concurrent :memory: error: %v", err)
 	}
-	events, err := s.Events(ctx, "", workers*perWorker+10)
+	events, _, err := s.EventsPage(ctx, "", Page{Limit: workers*perWorker + 10})
 	if err != nil || len(events) != workers*perWorker {
 		t.Fatalf(":memory: events = %d (err %v), want %d", len(events), err, workers*perWorker)
 	}
@@ -1453,7 +1453,7 @@ func TestPruneHistory(t *testing.T) {
 		t.Fatalf("PruneHistory deleted %+v, want 4 outbox, 4 events", st)
 	}
 
-	remainingOutbox, err := s.Outbox(ctx, "", 50)
+	remainingOutbox, _, err := s.OutboxPage(ctx, "", Page{Limit: 50})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1479,7 +1479,7 @@ func TestPruneHistory(t *testing.T) {
 		}
 	}
 
-	remainingEvents, err := s.Events(ctx, "", 50)
+	remainingEvents, _, err := s.EventsPage(ctx, "", Page{Limit: 50})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1909,11 +1909,11 @@ func TestUpgradeFromV5ToV6PreservesRowsAndAddsRefExpiryWebhook(t *testing.T) {
 	if w.Ref != "" || !w.ExpiresAt.IsZero() || w.Status != Active {
 		t.Fatalf("upgraded watch = %+v", w)
 	}
-	evs, err := s.Events(ctx, "github.pr:acme/app#1", 10)
+	evs, _, err := s.EventsPage(ctx, "github.pr:acme/app#1", Page{Limit: 10})
 	if err != nil || len(evs) != 1 || evs[0].WatchRef != "" {
 		t.Fatalf("upgraded events = %+v (err %v)", evs, err)
 	}
-	rows, err := s.Outbox(ctx, Pending, 10)
+	rows, _, err := s.OutboxPage(ctx, Pending, Page{Limit: 10})
 	if err != nil || len(rows) != 1 || len(rows[0].Webhook) != 0 || rows[0].WatchRef != "" {
 		t.Fatalf("upgraded outbox = %+v (err %v)", rows, err)
 	}
@@ -1942,7 +1942,7 @@ func TestUpgradeFromV6RecordsTheOriginOfQueuedWakes(t *testing.T) {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
-	rows, err := open(t, path).Outbox(ctx, Pending, 10)
+	rows, _, err := open(t, path).OutboxPage(ctx, Pending, Page{Limit: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2029,7 +2029,7 @@ func TestWatchExpiryRetiresAtomicallyAndStopsPolling(t *testing.T) {
 	// Verify atomic expired event and outbox rows (both named target and @webhook).
 	// Note: the non-nudged fold route fell through and emitted an event on the
 	// same subject, so the newest event (evs[0]) is w_exp's expired event.
-	evs, err := s.Events(ctx, "http.json:https://example.com/a", 10)
+	evs, _, err := s.EventsPage(ctx, "http.json:https://example.com/a", Page{Limit: 10})
 	if err != nil || len(evs) < 1 || evs[0].WatchID != "w_exp" || evs[0].Kind != string(transition.Expired) || evs[0].WatchRef != "job-exp" {
 		t.Fatalf("expired events = %+v (err %v)", evs, err)
 	}
@@ -2037,7 +2037,7 @@ func TestWatchExpiryRetiresAtomicallyAndStopsPolling(t *testing.T) {
 	if err := transition.Decode(evs[0].Transition, &tr); err != nil || tr.State["status"] != "waiting" {
 		t.Fatalf("expired transition = %+v (err %v), want last snapshot state preserved", tr, err)
 	}
-	rows, err := s.Outbox(ctx, Pending, 10)
+	rows, _, err := s.OutboxPage(ctx, Pending, Page{Limit: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2224,7 +2224,7 @@ func TestLateWritesAfterExpiryAreDropped(t *testing.T) {
 	if w, _ := s.Watch(ctx, "w_late_apply"); w.Status != Active || !w.LastPollAt.IsZero() {
 		t.Fatalf("late Apply mutated watch: %+v", w)
 	}
-	if evs, _ := s.Events(ctx, "http.json:https://example.com/1", 10); len(evs) != 0 {
+	if evs, _, _ := s.EventsPage(ctx, "http.json:https://example.com/1", Page{Limit: 10}); len(evs) != 0 {
 		t.Fatalf("late Apply wrote %d events, want 0", len(evs))
 	}
 
@@ -2262,7 +2262,7 @@ func TestLateWritesAfterExpiryAreDropped(t *testing.T) {
 	if w, _ := s.Watch(ctx, "w_late_init"); w.Status != Expired || !w.LastPollAt.IsZero() {
 		t.Fatalf("late init watch = %+v, want expired with zero LastPollAt", w)
 	}
-	evs, _ := s.Events(ctx, wInit.Subject, 10)
+	evs, _, _ := s.EventsPage(ctx, wInit.Subject, Page{Limit: 10})
 	if len(evs) != 1 || evs[0].Kind != string(transition.Expired) || evs[0].WatchRef != "late-2" {
 		t.Fatalf("late init events = %+v, want 1 expired event", evs)
 	}
@@ -2354,7 +2354,7 @@ func TestSQLiteWriteLockContentionAcrossDeadline(t *testing.T) {
 	if err != nil || len(expired) != 1 || expired[0].ID != "w_lock_poll" {
 		t.Fatalf("ExpireWatches after blocked Apply = %+v (err %v)", expired, err)
 	}
-	evs, _ := s.Events(ctx, "http.json:https://example.com/lock-poll", 10)
+	evs, _, _ := s.EventsPage(ctx, "http.json:https://example.com/lock-poll", Page{Limit: 10})
 	if len(evs) != 1 || evs[0].Kind != string(transition.Expired) {
 		t.Fatalf("lock-poll events = %+v, want exactly 1 expired event", evs)
 	}
@@ -2395,7 +2395,7 @@ func TestSQLiteWriteLockContentionAcrossDeadline(t *testing.T) {
 	if w, _ := s.Watch(ctx, "w_lock_init"); w.Status != Expired || !w.LastPollAt.IsZero() {
 		t.Fatalf("lock-init watch = %+v, want expired with zero LastPollAt", w)
 	}
-	evs2, _ := s.Events(ctx, "http.json:https://example.com/lock-init", 10)
+	evs2, _, _ := s.EventsPage(ctx, "http.json:https://example.com/lock-init", Page{Limit: 10})
 	if len(evs2) != 1 || evs2[0].Kind != string(transition.Expired) {
 		t.Fatalf("lock-init events = %+v, want exactly 1 expired event", evs2)
 	}

@@ -156,7 +156,7 @@ func TestWorkerRetriesThenCoalescesBacklog(t *testing.T) {
 	if env.Count != 3 || len(env.Coalesced) != 2 || env.State["status"] != "firing" || env.Summary != "cpu: status resolved -> firing (+2 earlier)" {
 		t.Fatalf("envelope = %+v", env)
 	}
-	if rows, _ := s.Outbox(ctx, store.Delivered, 10); len(rows) != 3 {
+	if rows, _, _ := s.OutboxPage(ctx, store.Delivered, store.Page{Limit: 10}); len(rows) != 3 {
 		t.Fatalf("%d rows marked delivered, want 3", len(rows))
 	}
 }
@@ -201,7 +201,7 @@ func TestWorkerRunDeadLettersUnknownTargetsWithEmptyTargets(t *testing.T) {
 
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		dead, _ := s.Outbox(ctx, store.Dead, 10)
+		dead, _, _ := s.OutboxPage(ctx, store.Dead, store.Page{Limit: 10})
 		if len(dead) == 1 {
 			// Also test manual Retry + Notify dead-letters again cleanly.
 			if err := s.Retry(ctx, dead[0].ID, time.Now()); err != nil {
@@ -216,7 +216,7 @@ func TestWorkerRunDeadLettersUnknownTargetsWithEmptyTargets(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	for {
-		dead, _ := s.Outbox(ctx, store.Dead, 10)
+		dead, _, _ := s.OutboxPage(ctx, store.Dead, store.Page{Limit: 10})
 		if len(dead) == 1 {
 			break
 		}
@@ -323,7 +323,7 @@ func TestPerTargetWorkersIsolateHeadOfLineBlocking(t *testing.T) {
 
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		rows, _ := s.Outbox(ctx, store.Delivered, 10)
+		rows, _, _ := s.OutboxPage(ctx, store.Delivered, store.Page{Limit: 10})
 		if len(rows) == 2 {
 			break
 		}
@@ -387,7 +387,7 @@ func TestDeliverOneReleasesClaimOnCancel(t *testing.T) {
 		t.Fatalf("DeliverOne after cancel: %v", err)
 	}
 
-	pending, err := s.Outbox(ctx, store.Pending, 10)
+	pending, _, err := s.OutboxPage(ctx, store.Pending, store.Page{Limit: 10})
 	if err != nil || len(pending) != 1 {
 		t.Fatalf("pending rows = %+v (err %v), want 1", pending, err)
 	}
@@ -547,7 +547,7 @@ func TestInlineWebhookRetriesWithDeterministicIdempotencyAndRuntimeSecretResolut
 	if attempts[0].auth != "Bearer initial-token" || attempts[1].auth != "Bearer rotated-token" {
 		t.Fatalf("secret not resolved at delivery time: %+v", attempts)
 	}
-	if rows, _ := s.Outbox(ctx, store.Delivered, 10); len(rows) != 1 {
+	if rows, _, _ := s.OutboxPage(ctx, store.Delivered, store.Page{Limit: 10}); len(rows) != 1 {
 		t.Fatalf("delivered rows = %d, want 1", len(rows))
 	}
 }
@@ -673,7 +673,7 @@ func newGoneRig(t *testing.T, code int) *goneRig {
 // want checks both rows, and the spans, each as "op status outcome".
 func (r *goneRig) want(status string, attempts int, spans ...string) {
 	r.t.Helper()
-	rows, err := r.s.Outbox(ctx, "", 10)
+	rows, _, err := r.s.OutboxPage(ctx, "", store.Page{Limit: 10})
 	if err != nil || len(rows) != 2 {
 		r.t.Fatalf("rows = %+v, %v", rows, err)
 	}

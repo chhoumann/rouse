@@ -34,7 +34,7 @@ func TestInlineWebhookPolicyFromConfig(t *testing.T) {
 	h.polled(w.ID)
 	value.Store(1)
 	eventually(t, "the callback to die", func() bool {
-		dead, _ := h.client.Outbox(t.Context(), store.Dead, 0)
+		dead, _, _ := h.client.OutboxPage(t.Context(), store.Dead, api.Page{})
 		return len(dead) == 1 && dead[0].Attempts == 1 && calls.Load() == 1
 	})
 }

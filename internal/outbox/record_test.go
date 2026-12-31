@@ -69,7 +69,7 @@ func TestWorkerRecordsOutcomeAfterDatabaseWriteFailure(t *testing.T) {
 			r.rec.mu.Unlock()
 			r.w.Notify()
 			for deadline := time.Now().Add(15 * time.Second); ; time.Sleep(time.Millisecond) {
-				rows, err := r.s.Outbox(ctx, "", 10)
+				rows, _, err := r.s.OutboxPage(ctx, "", store.Page{Limit: 10})
 				if err != nil {
 					t.Fatal(err)
 				}

@@ -202,7 +202,7 @@ func TestSpockUncappedNoisyWakes(t *testing.T) {
 		r.change(0, (i+1)%2)
 		r.poll()
 	}
-	if events, err := r.store.Events(t.Context(), "", 0); err != nil || len(events) != changes {
+	if events, _, err := r.store.EventsPage(t.Context(), "", store.Page{}); err != nil || len(events) != changes {
 		t.Fatalf("%d of %d noisy changes woke, %v", len(events), changes, err)
 	}
 	checkTrace(t, uncapped, r.lines, 0)
@@ -433,7 +433,7 @@ func (r *trace) step(action string, args ...any) map[string][]string {
 		must(t, transition.Decode(raw, &snap))
 	}
 	must(t, db.QueryRow("SELECT json_group_array(delivery_id) FROM seen_deliveries").Scan(&seen))
-	events, err := r.store.Events(t.Context(), "", -1)
+	events, _, err := r.store.EventsPage(t.Context(), "", store.Page{})
 	must(t, err)
 	slices.Reverse(events)
 	log := []map[string]any{}
@@ -448,7 +448,7 @@ func (r *trace) step(action string, args ...any) map[string][]string {
 		}
 		log = append(log, map[string]any{"kind": tr.Kind, "prev": prev, "next": tr.State, "done": tr.Completed})
 	}
-	rows, err := r.store.Outbox(t.Context(), "", -1)
+	rows, _, err := r.store.OutboxPage(t.Context(), "", store.Page{})
 	must(t, err)
 	slices.Reverse(rows)
 	byTarget := map[string][]string{"t1": {}, "t2": {}}

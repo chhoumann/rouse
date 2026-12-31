@@ -307,13 +307,6 @@ func (s *Store) NextAttemptAt(ctx context.Context, target string) (at time.Time,
 	return fromMS(v.Int64), v.Valid, err
 }
 
-// Outbox lists rows, newest first, optionally filtered by status. A limit below
-// 1 means none.
-func (s *Store) Outbox(ctx context.Context, status string, limit int) ([]OutboxRow, error) {
-	rows, _, err := s.OutboxPage(ctx, status, Page{Limit: limit})
-	return rows, err
-}
-
 // OutboxPage lists the rows in p, optionally filtered by status, and reports
 // whether the page left any out.
 func (s *Store) OutboxPage(ctx context.Context, status string, p Page) ([]OutboxRow, bool, error) {

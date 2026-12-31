@@ -47,7 +47,7 @@ func TestUpgradeFromV8KeepsRowsWithoutATrace(t *testing.T) {
 	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != len(migrations) || version < 9 {
 		t.Fatalf("user_version = %d (err %v), want %d", version, err, len(migrations))
 	}
-	rows, err := s.Outbox(ctx, "", 10)
+	rows, _, err := s.OutboxPage(ctx, "", Page{Limit: 10})
 	if err != nil || len(rows) != 4 {
 		t.Fatalf("outbox = %+v (err %v), want the 4 rows", rows, err)
 	}
@@ -76,7 +76,7 @@ func TestUpgradeFromV8KeepsRowsWithoutATrace(t *testing.T) {
 	if err := s.ResetOrphanedDeliveries(ctx, t0); err != nil {
 		t.Fatal(err)
 	}
-	rows, err = s.Outbox(ctx, "", 1)
+	rows, _, err = s.OutboxPage(ctx, "", Page{Limit: 1})
 	if err != nil || len(rows) != 1 || rows[0].Route != "hook" || !rows[0].Trace.Valid() || rows[0].Trace.SpanID != "" {
 		t.Fatalf("released fold = %+v (err %v), want a new trace without a parent", rows, err)
 	}
@@ -99,7 +99,7 @@ func TestEventsKeepTheirTrace(t *testing.T) {
 	s.SetNow(func() time.Time { return t0 })
 	newest := func() trace.Context {
 		t.Helper()
-		rows, err := s.Outbox(ctx, Pending, 1)
+		rows, _, err := s.OutboxPage(ctx, Pending, Page{Limit: 1})
 		if err != nil || len(rows) != 1 {
 			t.Fatalf("outbox = %+v, %v", rows, err)
 		}
@@ -112,7 +112,7 @@ func TestEventsKeepTheirTrace(t *testing.T) {
 	if _, err := s.Apply(ctx, t0, Batch{Updates: []Update{u}}); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := s.Outbox(ctx, Pending, 10)
+	rows, _, err := s.OutboxPage(ctx, Pending, Page{Limit: 10})
 	if err != nil || len(rows) != 2 || rows[0].Trace != tr || rows[1].Trace != tr {
 		t.Fatalf("outbox = %+v (err %v), want both rows in %+v", rows, err, tr)
 	}

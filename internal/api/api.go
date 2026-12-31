@@ -506,11 +506,6 @@ func parseNext(h http.Header) (Next, error) {
 	return n, nil
 }
 
-func (c *Client) Events(ctx context.Context, subject string, limit int) ([]Event, error) {
-	events, _, err := c.EventsPage(ctx, subject, Page{Limit: limit})
-	return events, err
-}
-
 func (c *Client) EventsPage(ctx context.Context, subject string, p Page) ([]Event, Next, error) {
 	q := p.query()
 	if subject != "" {
@@ -533,11 +528,6 @@ func (c *Client) Routes(ctx context.Context) ([]Route, error) {
 	var out []Route
 	err := c.do(ctx, http.MethodGet, "/api/v1/routes", nil, nil, &out)
 	return out, err
-}
-
-func (c *Client) Outbox(ctx context.Context, status string, limit int) ([]OutboxRow, error) {
-	rows, _, err := c.OutboxPage(ctx, status, Page{Limit: limit})
-	return rows, err
 }
 
 func (c *Client) OutboxPage(ctx context.Context, status string, p Page) ([]OutboxRow, Next, error) {

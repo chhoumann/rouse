@@ -494,7 +494,7 @@ func (d *Daemon) apiEvents(w http.ResponseWriter, r *http.Request) {
 	if more {
 		setNext(w, page, out[len(out)-1].ID)
 	}
-	writeJSON(w, http.StatusOK, out)
+	writeRows(w, out)
 }
 
 func (d *Daemon) apiRoutes(w http.ResponseWriter, r *http.Request) {
@@ -543,7 +543,7 @@ func (d *Daemon) apiOutbox(w http.ResponseWriter, r *http.Request) {
 	if more {
 		setNext(w, page, out[len(out)-1].ID)
 	}
-	writeJSON(w, http.StatusOK, out)
+	writeRows(w, out)
 }
 
 func (d *Daemon) apiRetry(w http.ResponseWriter, r *http.Request) {
@@ -665,6 +665,24 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
 	json.NewEncoder(w).Encode(v)
+}
+
+// writeRows is writeJSON for a page of rows, which may be the whole history. An
+// Encoder holds each value in memory until all of it is encoded, so it gets one
+// row at a time.
+func writeRows[T any](w http.ResponseWriter, rows []T) {
+	w.Header().Set("Content-Type", "application/json")
+	enc := json.NewEncoder(w)
+	io.WriteString(w, "[")
+	for i, row := range rows {
+		if i > 0 {
+			io.WriteString(w, ",")
+		}
+		if err := enc.Encode(row); err != nil {
+			return
+		}
+	}
+	io.WriteString(w, "]\n")
 }
 
 func writeError(w http.ResponseWriter, code int, err error) {

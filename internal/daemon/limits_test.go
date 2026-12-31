@@ -149,6 +149,48 @@ func TestHistoryPagesOverTheAPI(t *testing.T) {
 	}
 }
 
+type writeRecorder struct {
+	*httptest.ResponseRecorder
+	largest int
+}
+
+func (w *writeRecorder) Write(p []byte) (int, error) {
+	w.largest = max(w.largest, len(p))
+	return w.ResponseRecorder.Write(p)
+}
+
+// A client may ask for the whole history, which must not be encoded in memory
+// before the first of it is sent.
+func TestHistoryIsSentRowByRow(t *testing.T) {
+	t.Parallel()
+	h := start(t, "targets:\n  a: {type: exec, command: [\"true\"]}\n")
+	const n = 100
+	seedEvents(h, n)
+	for name, tc := range map[string]struct {
+		handler http.HandlerFunc
+		none    string
+	}{
+		"events": {h.d.apiEvents, "subject=none"},
+		"outbox": {h.d.apiOutbox, "status=" + store.Dead},
+	} {
+		w := &writeRecorder{ResponseRecorder: httptest.NewRecorder()}
+		tc.handler(w, httptest.NewRequest("GET", "/?limit=0", nil))
+		size := w.Body.Len()
+		var rows []map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &rows); err != nil || len(rows) != n {
+			t.Fatalf("%s: %d rows, %v; want %d", name, len(rows), err, n)
+		}
+		if w.largest > 2*size/n {
+			t.Errorf("%s: %d of the %d bytes for %d rows were in memory at once", name, w.largest, size, n)
+		}
+		w = &writeRecorder{ResponseRecorder: httptest.NewRecorder()}
+		tc.handler(w, httptest.NewRequest("GET", "/?"+tc.none, nil))
+		if got := w.Body.String(); got != "[]\n" {
+			t.Errorf("%s: no rows are %q, want an empty array", name, got)
+		}
+	}
+}
+
 // Only GitHub documents a limit on what it sends. Other bodies are as large as
 // their sender makes them, unless the operator sets a limit.
 func TestBodySizes(t *testing.T) {

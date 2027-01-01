@@ -2,8 +2,10 @@
 package redact
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/base64"
+	"encoding/json"
 	"html"
 	"net/http"
 	"net/url"
@@ -50,9 +52,9 @@ func parse(raw string) (*url.URL, bool) {
 }
 
 // URLSecrets are the forms in which a server can quote the credentials of
-// the URL raw it was sent: the secret values of its query, raw, decoded and
-// escaped for HTML, and its user info, also as the Basic credential it is sent
-// as. Values on their own catch a server that quotes the query in another order.
+// the URL raw it was sent: the secret values of its query, raw and decoded, and
+// its user info, also as the Basic credential it is sent as. Values on their own
+// catch a server that quotes the query in another order.
 func URLSecrets(raw string) []string {
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -62,15 +64,58 @@ func URLSecrets(raw string) []string {
 	for _, p := range params(u.RawQuery) {
 		if p.secret {
 			decoded, _ := url.QueryUnescape(p.value)
-			secrets = append(secrets, p.value, decoded, html.EscapeString(p.value), html.EscapeString(decoded))
+			secrets = append(secrets, p.value, decoded)
 		}
 	}
-	if u.User == nil {
-		return secrets
+	if u.User != nil {
+		password, _ := u.User.Password()
+		if info := userInfoSecrets(u.User.Username(), password); info != nil {
+			secrets = append(append(secrets, info...), u.User.String())
+		}
 	}
-	password, _ := u.User.Password()
-	basic := base64.StdEncoding.EncodeToString([]byte(u.User.Username() + ":" + password))
-	return append(secrets, u.User.String(), password, basic)
+	return escaped(secrets)
+}
+
+// userInfoSecrets are both together, the password, and the Basic credential they
+// are sent as. A user without a password is a token.
+func userInfoSecrets(user, password string) []string {
+	if user == "" && password == "" {
+		return nil
+	}
+	both := user + ":" + password
+	return []string{both, cmp.Or(password, user), base64.StdEncoding.EncodeToString([]byte(both))}
+}
+
+var percentEscape = regexp.MustCompile(`%[0-9A-F]{2}`)
+
+// escaped adds to secrets each of them as a server writes it into JSON, a URL or HTML.
+func escaped(secrets []string) []string {
+	out := slices.Clone(secrets)
+	for _, secret := range secrets {
+		var b bytes.Buffer
+		enc := json.NewEncoder(&b)
+		enc.SetEscapeHTML(false)
+		enc.Encode(secret)
+		inJSON := strings.Trim(b.String(), "\n")
+		inJSON = inJSON[1 : len(inJSON)-1]
+		// The last three are as Go, Gson and .NET write it.
+		out = append(out, inJSON, strings.ReplaceAll(inJSON, "/", `\/`),
+			strings.NewReplacer("&", `\u0026`, "<", `\u003c`, ">", `\u003e`).Replace(inJSON),
+			strings.NewReplacer("&", `\u0026`, "<", `\u003c`, ">", `\u003e`, "=", `\u003d`, "'", `\u0027`).Replace(inJSON),
+			strings.NewReplacer(`\\`, `\\`, `\"`, `\u0022`, "&", `\u0026`, "<", `\u003C`, ">", `\u003E`, "+", `\u002B`, "'", `\u0027`, "`", `\u0060`).Replace(inJSON))
+
+		query := url.QueryEscape(secret)
+		path := strings.ReplaceAll(query, "+", "%20")
+		for _, percent := range []string{query, path, strings.ReplaceAll(path, "%2F", "/"), url.PathEscape(secret)} {
+			out = append(out, percent, percentEscape.ReplaceAllStringFunc(percent, strings.ToLower))
+		}
+
+		// Go, PHP and Python write quotes each in their own way.
+		page := html.EscapeString(secret)
+		out = append(out, page, strings.NewReplacer("&#34;", "&quot;", "&#39;", "&#039;").Replace(page),
+			strings.NewReplacer("&#34;", "&quot;", "&#39;", "&#x27;").Replace(page))
+	}
+	return out
 }
 
 var urlPattern = regexp.MustCompile(`(?i)https?://[^\s"'<>]+`)
@@ -82,8 +127,9 @@ var protocolHeaders = map[string]bool{
 	"X-Github-Api-Version": true,
 }
 
-// HeaderSecrets returns every non-protocol request header value, plus the
-// credential after an auth scheme such as "Bearer ".
+// HeaderSecrets are the forms in which a server can quote every non-protocol
+// request header value, the credential after an auth scheme such as "Bearer ",
+// and the user info in a Basic one.
 func HeaderSecrets(h http.Header) []string {
 	var secrets []string
 	for name, vs := range h {
@@ -91,11 +137,15 @@ func HeaderSecrets(h http.Header) []string {
 			continue
 		}
 		for _, v := range vs {
-			_, credential, _ := strings.Cut(v, " ")
+			scheme, credential, _ := strings.Cut(v, " ")
 			secrets = append(secrets, v, credential)
+			if info, err := base64.RawStdEncoding.DecodeString(strings.TrimRight(credential, "=")); err == nil && strings.EqualFold(scheme, "Basic") {
+				user, password, _ := strings.Cut(string(info), ":")
+				secrets = append(secrets, userInfoSecrets(user, password)...)
+			}
 		}
 	}
-	return secrets
+	return escaped(secrets)
 }
 
 // Secrets redacts s, text quoted from elsewhere such as an error body. Each

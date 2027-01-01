@@ -1,7 +1,11 @@
 package redact
 
 import (
+	"encoding/base64"
+	"encoding/json"
+	"html"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -152,5 +156,55 @@ func TestURLSecretsOfAnySpelling(t *testing.T) {
 	}
 	if strings.Count(got, "plain") != 2 {
 		t.Errorf("a harmless value was redacted: %s", got)
+	}
+}
+
+// A server may answer with what it was sent, escaped for the format it writes.
+func TestEscapedSecretsAreRedacted(t *testing.T) {
+	const secret = `pa/ss+w"o'r<d>&=\u0026`
+	goJSON, _ := json.Marshal(secret)
+	for name, quoted := range map[string]string{
+		"json":           `pa/ss+w\"o'r<d>&=\\u0026`,
+		"json with \\/":  `pa\/ss+w\"o'r<d>&=\\u0026`,
+		"json of go":     strings.Trim(string(goJSON), `"`),
+		"json of .net":   `pa/ss\u002Bw\u0022o\u0027r\u003Cd\u003E\u0026=\\u0026`,
+		"json of gson":   `pa/ss+w\"o\u0027r\u003cd\u003e\u0026\u003d\\u0026`,
+		"query":          url.QueryEscape(secret),
+		"path of python": "pa/ss%2Bw%22o%27r%3Cd%3E%26%3D%5Cu0026",
+		"path":           url.PathEscape(secret),
+		"lower case hex": "pa%2fss%2bw%22o%27r%3cd%3e%26%3d%5cu0026",
+		"html":           html.EscapeString(secret),
+		"html of php":    `pa/ss+w&quot;o&#039;r&lt;d&gt;&amp;=\u0026`,
+		"html of python": `pa/ss+w&quot;o&#x27;r&lt;d&gt;&amp;=\u0026`,
+	} {
+		got := Secrets("bad "+quoted+"; try again", HeaderSecrets(http.Header{"X-Api-Key": {secret}})...)
+		if want := "bad [redacted]; try again"; got != want {
+			t.Errorf("%s: a header leaked: got %q, want %q", name, got, want)
+		}
+		got = Secrets("bad "+quoted+"; try again", URLSecrets("https://h/?pw="+url.QueryEscape(secret))...)
+		if want := "bad [redacted]; try again"; got != want {
+			t.Errorf("%s: a query value leaked: got %q, want %q", name, got, want)
+		}
+	}
+}
+
+func TestDecodedUserInfoIsRedacted(t *testing.T) {
+	basic := func(info string) http.Header {
+		return http.Header{"Authorization": {"basic " + base64.StdEncoding.EncodeToString([]byte(info))}}
+	}
+	for name, tc := range map[string]struct {
+		secrets      []string
+		quoted, want string
+	}{
+		"header":            {HeaderSecrets(basic("user:hunter2")), "no user:hunter2 or hunter2", "no [redacted] or [redacted]"},
+		"without padding":   {HeaderSecrets(http.Header{"Authorization": {"Basic dXNlcjpodW50ZXIyMg"}}), "no hunter22", "no [redacted]"},
+		"token as the user": {HeaderSecrets(basic("tok3n:")), "no tok3n", "no [redacted]"},
+		"url":               {URLSecrets("https://user:hunt%2Fer2@h/"), "no user:hunt/er2 or hunt%2Fer2", "no [redacted] or [redacted]"},
+		"url as written":    {URLSecrets("https://u:a,b%2Fc@h/"), "no u:a,b%2Fc", "no [redacted]"},
+		"empty":             {append(HeaderSecrets(basic(":")), URLSecrets("https://:@h/")...), "401: denied", "401: denied"},
+	} {
+		if got := Secrets(tc.quoted, tc.secrets...); got != tc.want {
+			t.Errorf("%s: the credential leaked: got %q, want %q", name, got, tc.want)
+		}
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/chhoumann/rouse/internal/diagnostic"
+	"github.com/chhoumann/rouse/internal/redact"
 )
 
 // Unicode lowercases İ (U+0130) to a plain "i", but IDNA, which picks the host
@@ -222,6 +223,18 @@ func TestReadErrorBodyDropsASplitURL(t *testing.T) {
 		got := readErrorBody(strings.NewReader(strings.Repeat("x", pad)+" https://"+cred+":pw@git.example.com/a "+strings.Repeat("y", 9000)), []string{"some-secret-of-30-bytes-length"})
 		if strings.Contains(got, cred[:8]) {
 			t.Fatalf("a URL that starts after %d bytes shows its credentials: %q", pad, got[len(got)-80:])
+		}
+	}
+}
+
+// An escaped copy of a secret is longer than the secret.
+func TestReadErrorBodyDropsASplitEscapedSecret(t *testing.T) {
+	const secret = "////////////////S3cret"
+	quoted := strings.ReplaceAll(secret, "/", `\/`)
+	for pad := diagnostic.Max - len(quoted); pad < diagnostic.Max+4*len(secret); pad++ {
+		got := readErrorBody(strings.NewReader(strings.Repeat("x", pad)+quoted+strings.Repeat("y", 9000)), redact.HeaderSecrets(http.Header{"X-Api-Key": {secret}}))
+		if strings.Contains(got, "/") || strings.Contains(got, "S3cret") {
+			t.Fatalf("a secret that starts after %d bytes leaked in part: %q", pad, got[len(got)-80:])
 		}
 	}
 }

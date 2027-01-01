@@ -20,7 +20,7 @@ var sensitiveParts = []string{
 var sensitiveEndings = []string{"auth", "jwt", "key", "keys", "pwd", "sig"}
 
 // sensitiveWords mark a parameter name only as a whole word of it.
-var sensitiveWords = []string{"code", "otp", "pass", "sid", "sign"}
+var sensitiveWords = []string{"code", "otp", "pass", "pw", "sid", "sign"}
 
 // notSecretCodes are names whose word "code" says what happened or where.
 var notSecretCodes = []string{"country", "currency", "error", "exit", "language", "postal", "status", "zip"}

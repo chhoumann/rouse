@@ -718,8 +718,8 @@ func isValidEnvName(s string) bool {
 	return true
 }
 
-// isValidHeaderName checks RFC 7230 token characters for HTTP header field names.
-func isValidHeaderName(s string) bool {
+// ValidHeaderName checks RFC 7230 token characters for HTTP header field names.
+func ValidHeaderName(s string) bool {
 	if s == "" {
 		return false
 	}
@@ -966,7 +966,7 @@ func validateSignatureHeader(name string) error {
 	if name == "" {
 		return nil
 	}
-	if !isValidHeaderName(name) {
+	if !ValidHeaderName(name) {
 		return fmt.Errorf("signature_header: invalid name %q", name)
 	}
 	if reservedSignatureHeaders[http.CanonicalHeaderKey(name)] {
@@ -1001,7 +1001,7 @@ func NormalizeAndValidateWebhookSpec(spec *WebhookSpec, resolveSecrets bool) err
 
 	seenHeaders := map[string]bool{}
 	for name, val := range spec.Headers {
-		if !isValidHeaderName(name) {
+		if !ValidHeaderName(name) {
 			return fmt.Errorf("webhook header: invalid name %q", name)
 		}
 		if hasHeaderControlChar(val) {
@@ -1037,7 +1037,7 @@ func NormalizeAndValidateWebhookSpec(spec *WebhookSpec, resolveSecrets bool) err
 	}
 
 	for name, ref := range spec.SecretHeaders {
-		if !isValidHeaderName(name) {
+		if !ValidHeaderName(name) {
 			return fmt.Errorf("webhook secret_header: invalid name %q", name)
 		}
 		canon := foldHeader(name)
@@ -1131,7 +1131,7 @@ func (t *Target) ValidateWatchWebhook(spec *WebhookSpec) error {
 	}
 	seenHeaders := map[string]bool{}
 	for name, val := range spec.Headers {
-		if !isValidHeaderName(name) {
+		if !ValidHeaderName(name) {
 			return fmt.Errorf("webhook header: invalid name %q", name)
 		}
 		if hasHeaderControlChar(val) {
@@ -1550,7 +1550,7 @@ func webhookTarget(cfg Config) (*webhookTargetState, func(context.Context, []byt
 	headers := make(http.Header, len(cfg.Headers))
 	reserved := map[string]bool{}
 	for k, v := range cfg.Headers {
-		if !isValidHeaderName(k) {
+		if !ValidHeaderName(k) {
 			return nil, nil, fmt.Errorf("header: invalid name %q", k)
 		}
 		val, err := ExpandEnv(v)
@@ -1584,7 +1584,7 @@ func webhookTarget(cfg Config) (*webhookTargetState, func(context.Context, []byt
 		reserved["Authorization"] = true
 	}
 	for k, ref := range cfg.SecretHeaders {
-		if !isValidHeaderName(k) {
+		if !ValidHeaderName(k) {
 			return nil, nil, fmt.Errorf("secret_header: invalid name %q", k)
 		}
 		canon := http.CanonicalHeaderKey(k)

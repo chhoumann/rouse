@@ -2790,6 +2790,19 @@ func TestRegistrationVerificationFailsFastAndRedactsSecrets(t *testing.T) {
 		t.Errorf("the log does not say why the watch was refused:\n%s", log)
 	}
 
+	// A credential typed into the name of a header is refused without quoting it.
+	before := len(logs.String())
+	_, err = h.client.AddWatch(context.Background(), api.WatchSpec{
+		Kind: "http.json", Ref: srv.URL + "/x", Fields: map[string]string{"s": "s"}, Target: "a",
+		Headers: map[string]string{"Authorization Bearer name-secret-789": "x"},
+	}, api.AddWatchOptions{})
+	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusBadRequest {
+		t.Errorf("invalid header name: err = %v, want 400", err)
+	}
+	if said := fmt.Sprint(err, logs.String()[before:]); strings.Contains(said, "name-secret-789") {
+		t.Errorf("the name of a header leaked: %s", said)
+	}
+
 	// A client that leaves early gets no answer, so only the log has the reason.
 	ctx, leave := context.WithCancel(context.Background())
 	go func() {

@@ -1,7 +1,11 @@
 package redact
 
 import (
+	"encoding/base64"
+	"encoding/json"
+	"html"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -20,6 +24,10 @@ func TestURLRedactsCredentials(t *testing.T) {
 		"http://user:pass@bad host/path?k=v":                     "<invalid url>",
 		"https:user:pass@example.com/hook?k=v":                   "<invalid url>",
 		"user:pass@example.com/hook":                             "<invalid url>",
+		"http://h/proxy/http://user:pass@in/x":                   "http://h/proxy/http://in/x",
+		"http://h/proxy/http://user:p@ss@in/x?a=1":               "http://h/proxy/http://in/x?a=1",
+		"http://h/proxy/http%3A%2F%2Fuser%3Apass%40in%2Fx":       "http://h/proxy/http%3A%2F%2Fin%2Fx",
+		"http://h/proxy/http://in/@scope/a%2Fb":                  "http://h/proxy/http://in/@scope/a%2Fb",
 	}
 	for in, want := range cases {
 		if got := URL(in); got != want {
@@ -152,5 +160,67 @@ func TestURLSecretsOfAnySpelling(t *testing.T) {
 	}
 	if strings.Count(got, "plain") != 2 {
 		t.Errorf("a harmless value was redacted: %s", got)
+	}
+}
+
+func marshal(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b[1 : len(b)-1])
+}
+
+// A server may answer with what it was sent, escaped for the format it writes.
+func TestSecretsInEveryEscaping(t *testing.T) {
+	secret := `pa/ss+w"o'r<d>&=%25\é𝄞 x`
+	for name, escape := range map[string]func(string) string{
+		"none":          func(s string) string { return s },
+		"json":          marshal,
+		"json with \\/": func(s string) string { return strings.ReplaceAll(marshal(s), "/", `\/`) },
+		"json in ascii": func(s string) string {
+			return strings.NewReplacer("é", `\u00e9`, "𝄞", `\uD834\uDD1E`).Replace(marshal(s))
+		},
+		"query": url.QueryEscape,
+		"path":  url.PathEscape,
+		"lower case hex": func(s string) string {
+			return strings.NewReplacer("%2F", "%2f", "%2B", "%2b").Replace(url.QueryEscape(s))
+		},
+		"html": html.EscapeString,
+		"html of php": func(s string) string {
+			return strings.ReplaceAll(strings.ReplaceAll(html.EscapeString(s), "&#39;", "&#039;"), "&#34;", "&quot;")
+		},
+		"html hexadecimal": func(s string) string { return strings.ReplaceAll(html.EscapeString(s), "&#39;", "&#x27;") },
+	} {
+		got := Secrets("bad "+escape(secret)+"; try again", "other", secret)
+		if want := "bad [redacted]; try again"; got != want {
+			t.Errorf("%s: the secret leaked: got %q, want %q", name, got, want)
+		}
+		if n := len(escape(secret)); n > MaxQuoted*len(secret) {
+			t.Errorf("%s: a copy of %d bytes is longer than MaxQuoted allows", name, n)
+		}
+	}
+	if got := Secrets("pa/ss and PA%2FSS+w", secret); got != "pa/ss and PA%2FSS+w" {
+		t.Errorf("text that is not the secret was redacted: %q", got)
+	}
+}
+
+func TestBasicCredentialsAreSecretDecoded(t *testing.T) {
+	basic := func(info string) string { return base64.StdEncoding.EncodeToString([]byte(info)) }
+	for name, tc := range map[string]struct {
+		secrets      []string
+		quoted, want string
+	}{
+		"header": {HeaderSecrets(http.Header{"Authorization": {"basic " + basic("user:hunter2")}}),
+			"no user:hunter2, hunter2 or " + basic("user:hunter2"), "no [redacted], [redacted] or [redacted]"},
+		"token as the user": {HeaderSecrets(http.Header{"Authorization": {"Basic " + basic("tok3n:")}}),
+			"no tok3n", "no [redacted]"},
+		"url": {URLSecrets("https://user:hunt%2Fer2@h/"),
+			"no user:hunt/er2, hunt%2Fer2 or " + basic("user:hunt/er2"), "no [redacted], [redacted] or [redacted]"},
+		"url in the path": {URLSecrets("https://h/proxy/http://user:hunter2@in/"),
+			"no user:hunter2, hunter2 or " + basic("user:hunter2"), "no [redacted], [redacted] or [redacted]"},
+		"empty": {append(HeaderSecrets(http.Header{"Authorization": {"Basic "}}), URLSecrets("https://@h/http://@in")...),
+			"401: denied", "401: denied"},
+	} {
+		if got := Secrets(tc.quoted, tc.secrets...); got != tc.want {
+			t.Errorf("%s: the credential leaked: got %q, want %q", name, got, tc.want)
+		}
 	}
 }

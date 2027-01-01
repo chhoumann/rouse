@@ -226,6 +226,18 @@ func TestReadErrorBodyDropsASplitURL(t *testing.T) {
 	}
 }
 
+// An escaped copy of a secret is longer than the secret.
+func TestReadErrorBodyDropsASplitEscapedSecret(t *testing.T) {
+	const secret = "////////////////S3cret"
+	escaped := strings.ReplaceAll(secret, "/", `\u002f`)
+	for pad := diagnostic.Max - len(escaped); pad < diagnostic.Max+8*len(secret); pad++ {
+		got := readErrorBody(strings.NewReader(strings.Repeat("x", pad)+escaped+strings.Repeat("y", 9000)), []string{secret})
+		if strings.Contains(got, "u002f") || strings.Contains(got, "S3cret") {
+			t.Fatalf("a secret that starts after %d bytes shows in part: %q", pad, got[len(got)-80:])
+		}
+	}
+}
+
 // A secret can contain another one. Cutting between them must not leave the
 // outer one in part.
 func TestReadErrorBodyWithNestedSecrets(t *testing.T) {

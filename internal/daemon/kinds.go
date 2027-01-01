@@ -14,6 +14,7 @@ import (
 	"github.com/chhoumann/rouse/internal/api"
 	"github.com/chhoumann/rouse/internal/redact"
 	"github.com/chhoumann/rouse/internal/source"
+	"github.com/chhoumann/rouse/internal/target"
 	"github.com/chhoumann/rouse/internal/transition"
 )
 
@@ -282,6 +283,11 @@ func (k httpJSONKind) Subject(spec api.WatchSpec) (string, error) {
 		}
 		if name == "prev" {
 			return "", errors.New(`http.json field name "prev" is reserved`)
+		}
+	}
+	for name := range spec.Headers {
+		if !target.ValidHeaderName(name) { // It may hold a credential, so do not quote it.
+			return "", errors.New("http.json headers: a name holds characters that HTTP does not allow there")
 		}
 	}
 	return "http.json:" + redact.Endpoint(spec.Ref), nil

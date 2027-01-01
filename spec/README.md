@@ -60,22 +60,24 @@ A poll is claimed and answered in one step and committed in a later one. A deliv
 ## Run TLC
 
 ```sh
-curl -sSLo tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+curl -sSLo tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
 for run in RouseCore:RouseCore RouseCore:RouseBudget RouseWatch:RouseWatch RouseWatch:RouseWatchFifo; do
     java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers auto -cleanup -config "${run#*:}.cfg" "${run%:*}.tla"
 done
 ```
 
-Last run of each module (TLC 1.7.4; `RouseCore` with 3 workers per run, `RouseWatch` with 8 on a faster but busy machine), with no error found and 0 states left on the queue in each. `TestSpockModel` in [rouse_core_test.go](rouse_core_test.go) holds the distinct state counts and depths, which TLC and Spock agree on.
+Upstream replaces the jar of this release with every commit, so its checksum does not stay the same. Any TLC 1.8.0 jar you already have will do.
+
+Last run of each module on 1 January 2027 (TLC 1.8.0 of commit `52a6ba2`, 4 workers), with no error found and 0 states left on the queue in each. TLC 1.7.4 found the same states on the same machine, and so did the jar of commit `7695719`. `TestSpockModel` in [rouse_core_test.go](rouse_core_test.go) holds the distinct state counts and depths, which TLC and Spock agree on.
 
 | Config | Spock model | Time |
 |---|---|---|
-| `RouseCore.cfg` | `rouse_core` | 15min 05s |
-| `RouseBudget.cfg` | `budget` | 5min 08s |
-| `RouseWatch.cfg` | `coalesce` | 3min 35s |
-| `RouseWatchFifo.cfg` | `fifo` | 2min 19s |
+| `RouseCore.cfg` | `rouse_core` | 38s |
+| `RouseBudget.cfg` | `budget` | 14s |
+| `RouseWatch.cfg` | `coalesce` | 30s |
+| `RouseWatchFifo.cfg` | `fifo` | 25s |
 
-Each `RouseCore` property was also checked against a mutant that breaks it. TLC reported the violation, or Spock where marked:
+Each `RouseCore` property was also checked against a mutant that breaks it. TLC reported the violation, or Spock where marked. Those for `DedupWithinTTL`, `FIFOPerTarget`, `CompletedIsFinal` and `EventuallySettled` ran again on TLC 1.8.0, the others only on older versions:
 
 | Mutant | Violation |
 |---|---|
@@ -92,7 +94,7 @@ Each `RouseCore` property was also checked against a mutant that breaks it. TLC 
 | a substantive change that does not complete stays silent (Spock, `budget`) | `ChangesWake` |
 | a noisy change within the budget stays silent (Spock, `budget`) | `ChangesWake` |
 
-The `RouseWatch` mutants ran on Spock:
+The `RouseWatch` mutants ran on Spock 0.18.0 or older, except `law_waits_are_kept`, which runs with every check. The two that drop fairness also ran on TLC 1.8.0:
 
 | Mutant | Violation |
 |---|---|

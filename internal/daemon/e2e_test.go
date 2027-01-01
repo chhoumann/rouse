@@ -2743,13 +2743,22 @@ func TestRegistrationVerificationFailsFastAndRedactsSecrets(t *testing.T) {
 	t.Setenv("ROUSE_TOKEN", "tok")
 
 	var status atomic.Int32
+	asked := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/slow" {
+			close(asked)
+			<-r.Context().Done()
+			return
+		}
 		w.WriteHeader(int(status.Load()))
 		fmt.Fprintf(w, "denied auth=%s url=http://%s%s query=%s", r.Header.Get("Authorization"), r.Host, r.URL, r.URL.RawQuery)
 	}))
 	defer srv.Close()
 
-	h := start(t, fmt.Sprintf("github_api_url: %s\ntargets:\n  a: {type: exec, command: [\"true\"]}\n", gh.URL))
+	var logs syncBuffer
+	opts := quiet()
+	opts.Log = slog.New(slog.NewTextHandler(&logs, nil))
+	h := startIn(t, t.TempDir(), fmt.Sprintf("github_api_url: %s\ntargets:\n  a: {type: exec, command: [\"true\"]}\n", gh.URL), opts)
 
 	// Missing GitHub PR fails fast with 422 and is not persisted.
 	_, err := h.client.AddWatch(context.Background(),
@@ -2773,7 +2782,28 @@ func TestRegistrationVerificationFailsFastAndRedactsSecrets(t *testing.T) {
 		if strings.Contains(apiErr.Message, secret) {
 			t.Errorf("registration error %q leaked %q", apiErr.Message, secret)
 		}
+		if strings.Contains(logs.String(), secret) {
+			t.Errorf("the log leaked %q:\n%s", secret, logs.String())
+		}
 	}
+	if log := logs.String(); !strings.Contains(log, "subject=http.json:"+srv.URL+"/x?redacted err=") || !strings.Contains(log, " 401 denied auth=[redacted]") {
+		t.Errorf("the log does not say why the watch was refused:\n%s", log)
+	}
+
+	// A client that leaves early gets no answer, so only the log has the reason.
+	ctx, leave := context.WithCancel(context.Background())
+	go func() {
+		<-asked
+		leave()
+	}()
+	if _, err = h.client.AddWatch(ctx, api.WatchSpec{
+		Kind: "http.json", Ref: srv.URL + "/slow", Fields: map[string]string{"s": "s"}, Target: "a",
+	}, api.AddWatchOptions{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("client that left: err = %v, want context canceled", err)
+	}
+	eventually(t, "the log of a watch whose client left", func() bool {
+		return strings.Contains(logs.String(), "GET "+srv.URL+"/slow: context canceled")
+	})
 
 	// 500 http.json fails fast with 502.
 	status.Store(http.StatusInternalServerError)

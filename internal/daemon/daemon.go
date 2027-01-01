@@ -669,8 +669,10 @@ func (d *Daemon) addWatch(ctx context.Context, spec api.WatchSpec, w store.Watch
 		started = d.now()
 		obs, nextCursor, changed, cache, err = d.pollWatch(pollCtx, k, nil, nil, spec, policy, w.Interval)
 		if err != nil {
-			msg := fmt.Sprintf("verify watch %s: %s", w.Subject, redact.Secrets(err.Error()))
-			return api.Watch{}, &verifyError{code: verifyErrorCode(err), msg: msg, err: err}
+			reason := redact.Secrets(err.Error())
+			// The client may have left, and then only the log has the reason.
+			d.log.Warn("watch refused", "subject", w.Subject, "err", reason)
+			return api.Watch{}, &verifyError{code: verifyErrorCode(err), msg: fmt.Sprintf("verify watch %s: %s", w.Subject, reason), err: err}
 		}
 		observed = d.now()
 		w.LastPollAt = started

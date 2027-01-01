@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-version=0.18.0
+version=0.20.0
 bin=${SPOCK_BIN:-$(command -v spock || true)}
 # Another version on PATH is fine: the pinned one is used instead.
 if [[ -z "${SPOCK_BIN:-}" && ( -z "$bin" || "$("$bin" --version 2>/dev/null)" != "spock $version" ) ]]; then
@@ -11,16 +11,16 @@ if [[ -z "${SPOCK_BIN:-}" && ( -z "$bin" || "$("$bin" --version 2>/dev/null)" !=
         case "$(uname -s)-$(uname -m)" in
             Linux-x86_64)
                 triple=x86_64-unknown-linux-musl
-                sha=f7ae5ca79a7386361ebc39b60920ed438e6a8679867cfeaae2e8efba856f08ee ;;
+                sha=1a340d6e62b2861c67018a0dba00c7e1afe1aaca6a65d5e81927e3b14e1d0151 ;;
             Linux-aarch64)
                 triple=aarch64-unknown-linux-musl
-                sha=a376ca271aed22c96e4f0fa9ac8600385dcd2c19b7c4e568f46ba27d8978a972 ;;
+                sha=910fc671e42103ea1623d83df58a1ee0df08b1677aef2236a6e3f6d60daf9fc0 ;;
             Darwin-arm64)
                 triple=aarch64-apple-darwin
-                sha=cb3fd0a39edd98c1d041ace0ef5afedc836e6079f7145d88aea2ce55d37ec4c0 ;;
+                sha=3de22befdc92687bcd90a7bc61b884babae7e89f07fba2b0e5b7a50f7125d84b ;;
             Darwin-x86_64)
                 triple=x86_64-apple-darwin
-                sha=ba2502f7e40ccceae4c48b4b1503f4e3addae9ec8d038f0e507ed60f7f79dab5 ;;
+                sha=3a9839ef5301e7b1cee0e3086492eef687cde2a7380cf34c754323db06cae3bd ;;
             *) echo "Set SPOCK_BIN to a spock $version executable" >&2; exit 1 ;;
         esac
         mkdir -p "$cache"

@@ -167,7 +167,10 @@ func TestEscapedSecretsAreRedacted(t *testing.T) {
 		"json":           `pa/ss+w\"o'r<d>&=\\u0026`,
 		"json with \\/":  `pa\/ss+w\"o'r<d>&=\\u0026`,
 		"json of go":     strings.Trim(string(goJSON), `"`),
+		"json of .net":   `pa/ss\u002Bw\u0022o\u0027r\u003Cd\u003E\u0026=\\u0026`,
+		"json of gson":   `pa/ss+w\"o\u0027r\u003cd\u003e\u0026\u003d\\u0026`,
 		"query":          url.QueryEscape(secret),
+		"path of python": "pa/ss%2Bw%22o%27r%3Cd%3E%26%3D%5Cu0026",
 		"path":           url.PathEscape(secret),
 		"lower case hex": "pa%2fss%2bw%22o%27r%3cd%3e%26%3d%5cu0026",
 		"html":           html.EscapeString(secret),
@@ -197,7 +200,8 @@ func TestDecodedUserInfoIsRedacted(t *testing.T) {
 		"without padding":   {HeaderSecrets(http.Header{"Authorization": {"Basic dXNlcjpodW50ZXIyMg"}}), "no hunter22", "no [redacted]"},
 		"token as the user": {HeaderSecrets(basic("tok3n:")), "no tok3n", "no [redacted]"},
 		"url":               {URLSecrets("https://user:hunt%2Fer2@h/"), "no user:hunt/er2 or hunt%2Fer2", "no [redacted] or [redacted]"},
-		"empty":             {append(HeaderSecrets(basic(":")), URLSecrets("https://@h/")...), "401: denied", "401: denied"},
+		"url as written":    {URLSecrets("https://u:a,b%2Fc@h/"), "no u:a,b%2Fc", "no [redacted]"},
+		"empty":             {append(HeaderSecrets(basic(":")), URLSecrets("https://:@h/")...), "401: denied", "401: denied"},
 	} {
 		if got := Secrets(tc.quoted, tc.secrets...); got != tc.want {
 			t.Errorf("%s: the credential leaked: got %q, want %q", name, got, tc.want)

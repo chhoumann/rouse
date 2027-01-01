@@ -69,7 +69,9 @@ func URLSecrets(raw string) []string {
 	}
 	if u.User != nil {
 		password, _ := u.User.Password()
-		secrets = append(secrets, userInfoSecrets(u.User.Username(), password)...)
+		if info := userInfoSecrets(u.User.Username(), password); info != nil {
+			secrets = append(append(secrets, info...), u.User.String())
+		}
 	}
 	return escaped(secrets)
 }
@@ -96,11 +98,15 @@ func escaped(secrets []string) []string {
 		enc.Encode(secret)
 		inJSON := strings.Trim(b.String(), "\n")
 		inJSON = inJSON[1 : len(inJSON)-1]
+		// The last three are as Go, Gson and .NET write it.
 		out = append(out, inJSON, strings.ReplaceAll(inJSON, "/", `\/`),
-			strings.NewReplacer("&", `\u0026`, "<", `\u003c`, ">", `\u003e`).Replace(inJSON))
+			strings.NewReplacer("&", `\u0026`, "<", `\u003c`, ">", `\u003e`).Replace(inJSON),
+			strings.NewReplacer("&", `\u0026`, "<", `\u003c`, ">", `\u003e`, "=", `\u003d`, "'", `\u0027`).Replace(inJSON),
+			strings.NewReplacer(`\\`, `\\`, `\"`, `\u0022`, "&", `\u0026`, "<", `\u003C`, ">", `\u003E`, "+", `\u002B`, "'", `\u0027`, "`", `\u0060`).Replace(inJSON))
 
 		query := url.QueryEscape(secret)
-		for _, percent := range []string{query, strings.ReplaceAll(query, "+", "%20"), url.PathEscape(secret)} {
+		path := strings.ReplaceAll(query, "+", "%20")
+		for _, percent := range []string{query, path, strings.ReplaceAll(path, "%2F", "/"), url.PathEscape(secret)} {
 			out = append(out, percent, percentEscape.ReplaceAllStringFunc(percent, strings.ToLower))
 		}
 

@@ -47,7 +47,6 @@ func readErrorBody(body io.Reader, secrets []string) string {
 	for _, s := range secrets {
 		longest = max(longest, len(s))
 	}
-	longest *= redact.MaxQuoted
 	limit := diagnostic.Max + longest
 	data, err := io.ReadAll(io.LimitReader(body, int64(limit)+1))
 	raw := string(data)
@@ -64,12 +63,15 @@ var openURL = regexp.MustCompile(`(?i)https?://[^\s"'<>]*$`)
 // wholeSecrets moves the cut of raw at end back until it splits neither a secret
 // nor a URL, whose credentials redaction finds only in the whole URL.
 func wholeSecrets(raw string, end int, secrets []string) int {
-	quoted := redact.Quoted(raw, secrets...)
 	for {
 		before := end
-		for _, span := range quoted {
-			if span[0] < end && end < span[1] {
-				end = span[0]
+		for _, s := range secrets {
+			// The only place for a copy of s with end inside it.
+			from, to := max(end-len(s)+1, 0), min(end+len(s)-1, len(raw))
+			if from < to {
+				if i := strings.Index(raw[from:to], s); s != "" && i >= 0 {
+					end = from + i
+				}
 			}
 		}
 		if loc := openURL.FindStringIndex(raw[:end]); loc != nil {
